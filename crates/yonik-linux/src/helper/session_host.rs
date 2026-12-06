@@ -9,7 +9,7 @@ use crate::helper::session_supervisor::SessionSupervisor;
 use crate::helper::{
     SessionNetworkPlan, SystemWorkerSupervisor, TrustedRegistry, WorkerLiveness, WorkerTicket,
     memory::{ByteLease, config_budget},
-    service::SystemProfileRequest,
+    service::{SystemProfileRequest, UnsupportedReason},
     session_fake_dns::{self, ActiveFakeDns, PreparedFakeDns, PublicationHorizon},
     session_network::{
         ExternalTopologyCheck, FIRST_RESOLVER_RULE, FIRST_THROW_ROUTE, LAST_RESOLVER_RULE,
@@ -416,8 +416,9 @@ impl ResolvedTlsEgress {
         }
         // Нативный DoT скрывает имя запроса от реле. При исчезновении
         // маршрута приватной зоны resolved может отправить её публичному DNS.
+        let refused = ServiceError::Refused(UnsupportedReason::ResolverTls);
         if !fake_dns.private_dns_zones().is_empty() {
-            return Err(ServiceError::Unsupported);
+            return Err(refused);
         }
         let daemon = fake_dns.tls_daemon().ok_or(ServiceError::Unavailable)?;
         let mut routes = Vec::with_capacity(peers.len());
@@ -430,19 +431,20 @@ impl ResolvedTlsEgress {
             let (route, capture) = lookup_route_captured(query, cancel, DEADLINE)
                 .await
                 .map_err(unavailable)?;
-            let index = checked_route(&route, owner, plan.routing_table())?;
+            let index = checked_route(&route, owner, plan.routing_table())
+                .map_err(|error| error.with_reason(UnsupportedReason::ResolverTls))?;
             if route_link.is_some_and(|expected| expected != index)
                 || !session_fake_dns::usable_resolver_link(baseline, index)
             {
-                return Err(ServiceError::Unsupported);
+                return Err(refused);
             }
             let link = baseline
                 .links
                 .iter()
                 .find(|link| link.index == index)
-                .ok_or(ServiceError::Unsupported)?;
+                .ok_or(refused)?;
             let name = String::from_utf8(link.name.clone()).map_err(unavailable)?;
-            let table = route.table.ok_or(ServiceError::Unsupported)?;
+            let table = route.table.ok_or(refused)?;
             endpoints.push((peer, transport, index, name));
             rules.push((peer, transport, table));
             routes.push((route, capture));
@@ -1150,14 +1152,27 @@ fn parse_worker_uid(bytes: &[u8]) -> Result<u32, ServiceError> {
     result.ok_or(ServiceError::Unavailable)
 }
 
+/// Только явный отказ ядра на конфиге — свойство профиля. Сбой юнита,
+/// сокета, sandbox или таймаут — инфраструктура, а не неподдерживаемый режим.
+fn worker_check_error(error: crate::helper::WorkerSupervisorError) -> ServiceError {
+    match error {
+        crate::helper::WorkerSupervisorError::ConfigRejected => {
+            ServiceError::Refused(UnsupportedReason::EngineConfigRejected)
+        }
+        crate::helper::WorkerSupervisorError::Cancelled => ServiceError::Cancelled,
+        _ => ServiceError::Unavailable,
+    }
+}
+
 fn endpoint(
     server: &yonik_import::ParsedServer,
 ) -> Result<(Option<IpAddr>, crate::TransportProtocol), ServiceError> {
+    let refused = ServiceError::Refused(UnsupportedReason::ServerEndpoint);
     let address = server.endpoint().host().parse().ok();
     if address.is_some_and(|ip| !crate::host::valid_proxy_ip(ip)) {
-        return Err(ServiceError::Unsupported);
+        return Err(refused);
     }
-    let protocol = crate::system_proxy_transport(server).ok_or(ServiceError::Unsupported)?;
+    let protocol = crate::system_proxy_transport(server).ok_or(refused)?;
     Ok((address, protocol))
 }
 
@@ -1187,12 +1202,12 @@ fn checked_route(route: &KernelRoute, owner: Ownership, table: u32) -> Result<u3
                 .map(|value| (value.kind, value.value.len()))
                 .collect::<Vec<_>>()
         );
-        return Err(ServiceError::Unsupported);
+        return Err(ServiceError::Refused(UnsupportedReason::ProxyRoute));
     }
     route
         .output_interface
         .map(|index| index.get())
-        .ok_or(ServiceError::Unsupported)
+        .ok_or(ServiceError::Refused(UnsupportedReason::ProxyRoute))
 }
 
 /// Прямой выход worker в физическую сеть для Direct-правил политики.
@@ -1992,7 +2007,7 @@ impl Backend {
             request.fake_dns_domains.is_some() || (!attribution_required && bundle.is_none());
         // Без прямого выхода worker Direct по имени был бы молча сброшен nft.
         if !direct_egress_supported && policy.as_deref().is_some_and(has_named_direct) {
-            return Err(ServiceError::Unsupported);
+            return Err(ServiceError::Refused(UnsupportedReason::Policy));
         }
         let resolved_cidrs = request.fake_dns_domains.is_some()
             && request.fake_dns_policy_resolver.is_some()
@@ -2007,24 +2022,23 @@ impl Backend {
                 });
         if let Some(suffixes) = &request.fake_dns_domains {
             if attribution_required || bundle.is_some() {
-                return Err(ServiceError::Unsupported);
+                return Err(ServiceError::Refused(UnsupportedReason::Policy));
             }
             if let Some(policy) = policy.as_ref().filter(|_| !resolved_cidrs) {
                 yonik_engine::validate_scoped_fake_dns_policy(policy.policy(), suffixes)
-                    .map_err(|_| ServiceError::Unsupported)?;
+                    .map_err(|_| ServiceError::Refused(UnsupportedReason::Policy))?;
             }
             self.fake_dns.check_cold_start()?;
         }
         if attribution_required {
-            self.ensure_peer_attestation(
-                Arc::clone(request.peer.as_ref().ok_or(ServiceError::Unsupported)?),
-                cancel,
-            )
-            .await?;
-            let admission_uid = worker_uid().map_err(|_| ServiceError::Unsupported)?;
+            let refused = ServiceError::Refused(UnsupportedReason::AttributionUnavailable);
+            self.ensure_peer_attestation(Arc::clone(request.peer.as_ref().ok_or(refused)?), cancel)
+                .await
+                .map_err(|error| error.or_reason(UnsupportedReason::AttributionUnavailable))?;
+            let admission_uid = worker_uid().map_err(|_| refused)?;
             crate::attribution::preflight(true, request.peer.as_deref(), admission_uid)
                 .await
-                .map_err(|_| ServiceError::Unsupported)?;
+                .map_err(|_| refused)?;
         }
         let server = request
             .server
@@ -2065,13 +2079,15 @@ impl Backend {
         }
         .map_err(unavailable)?;
         let direct_egress = match &policy {
+            // Direct-правила, которые нельзя обслужить на этой сети, — свойство политики.
             Some(policy) if direct_egress_supported => direct_egress(
                 policy,
                 &baseline,
                 worker_uid,
                 plan.socket_mark(),
                 fake_dns_requested,
-            )?,
+            )
+            .map_err(|error| error.or_reason(UnsupportedReason::Policy))?,
             _ => DirectEgress::default(),
         };
         let fake_dns = match request.fake_dns_domains {
@@ -2093,13 +2109,16 @@ impl Backend {
                     policy.as_ref().filter(|_| resolved_cidrs).cloned(),
                     cancel,
                 )
-                .await?;
+                .await
+                .map_err(|error| error.or_reason(UnsupportedReason::ResolverLayout))?;
                 Some(Arc::new(prepared))
             }
             None => None,
         };
         let (plan, resolver_tls) = if let Some(fake_dns) = &fake_dns {
-            ResolvedTlsEgress::prepare(fake_dns, plan, &baseline, owner, cancel).await?
+            ResolvedTlsEgress::prepare(fake_dns, plan, &baseline, owner, cancel)
+                .await
+                .map_err(|error| error.or_reason(UnsupportedReason::ResolverTls))?
         } else {
             (plan, None)
         };
@@ -2116,7 +2135,7 @@ impl Backend {
                     .iter()
                     .any(|zone| zone.domain.matches(&name))
             }) {
-                return Err(ServiceError::Unsupported);
+                return Err(ServiceError::Refused(UnsupportedReason::Policy));
             }
             let saved = self
                 .private_dns_zones
@@ -2178,7 +2197,8 @@ impl Backend {
                 Err(_) => cancel.check().map_err(|_| ServiceError::Cancelled)?,
             }
         }
-        let (endpoint, route, route_capture) = selected.ok_or(ServiceError::Unsupported)?;
+        let (endpoint, route, route_capture) =
+            selected.ok_or(ServiceError::Refused(UnsupportedReason::ProxyRoute))?;
         let config = if let Some(policy) = policy.as_ref() {
             let probe =
                 TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).map_err(unavailable)?;
@@ -2274,12 +2294,13 @@ impl Backend {
                 let (route, capture) = lookup_route_captured(query, cancel, DEADLINE)
                     .await
                     .map_err(unavailable)?;
-                let index = checked_route(&route, owner, plan.routing_table())?;
+                let index = checked_route(&route, owner, plan.routing_table())
+                    .map_err(|error| error.with_reason(UnsupportedReason::DnsRoute))?;
                 if expected_link.is_some_and(|expected| expected != index)
                     || fake_dns.uses_resolve1()
                         && !session_fake_dns::usable_resolver_link(&baseline, index)
                 {
-                    return Err(ServiceError::Unsupported);
+                    return Err(ServiceError::Refused(UnsupportedReason::DnsRoute));
                 }
                 routes.push(ProfileRoute {
                     dns: true,
@@ -2345,15 +2366,18 @@ impl Backend {
                 self.worker_uncertain = false;
             }
             cancel.check().map_err(|_| ServiceError::Cancelled)?;
-            if result.is_none() {
-                self.snapshot()?;
-                return Err(if self.worker_uncertain || !watch.is_open() {
-                    ServiceError::Unavailable
-                } else {
-                    stale()
-                });
-            }
-            return Err(ServiceError::Unsupported);
+            return Err(match result {
+                None => {
+                    self.snapshot()?;
+                    if self.worker_uncertain || !watch.is_open() {
+                        ServiceError::Unavailable
+                    } else {
+                        stale()
+                    }
+                }
+                Some(Err(error)) => worker_check_error(error),
+                Some(Ok(())) => ServiceError::Unavailable,
+            });
         }
         self.worker_uncertain = false;
         if let Some(bootstrap) = &bootstrap {

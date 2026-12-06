@@ -1164,7 +1164,12 @@ async fn production_helper_ip_only_direct_rejects_protected_prefixes() -> Result
                 .prepare_profile_policy(&server, engine, false, &policy, deadline(), cancel.clone())
                 .await;
             require(
-                matches!(result, Err(ClientError::Unsupported(_))),
+                matches!(
+                    result,
+                    Err(ClientError::Unsupported(Some(
+                        yonik_linux::system_client::UnsupportedReason::Policy
+                    )))
+                ),
                 "Direct разрешил пересечение с защищённым маршрутом WireGuard",
             )?;
             require(

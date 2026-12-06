@@ -180,6 +180,30 @@ impl ServiceError {
             _ => None,
         }
     }
+
+    /// Уточняет только отказ без причины; прочие ошибки и уже известная
+    /// причина сохраняются. Применяется на границе подсистемы.
+    pub(super) fn or_reason(self, reason: UnsupportedReason) -> Self {
+        match self {
+            Self::Unsupported => Self::Refused(reason),
+            Self::Prepared(PreparedError::Unsupported) => {
+                Self::Prepared(PreparedError::Refused(reason))
+            }
+            other => other,
+        }
+    }
+
+    /// Заменяет причину любого отказа `unsupported`: общий шаг (например,
+    /// проверка маршрута) получает смысл по месту вызова.
+    pub(super) fn with_reason(self, reason: UnsupportedReason) -> Self {
+        match self {
+            Self::Unsupported | Self::Refused(_) => Self::Refused(reason),
+            Self::Prepared(PreparedError::Unsupported | PreparedError::Refused(_)) => {
+                Self::Prepared(PreparedError::Refused(reason))
+            }
+            other => other,
+        }
+    }
 }
 
 /// Тело D-Bus ошибки: `reason` присутствует только у уточнённого отказа.

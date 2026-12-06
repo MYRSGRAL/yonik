@@ -5,7 +5,7 @@ use crate::{
     Cancellation, KernelRoute, LinuxTopology, RouteQuery, TransportProtocol,
     attribution::broker::kernel::{Listener, tcp_server_socket},
     helper::{
-        ServiceError, memory::ByteBudget, resolver_stub::CaptureCredits,
+        ServiceError, UnsupportedReason, memory::ByteBudget, resolver_stub::CaptureCredits,
         systemd_network_service::Daemon,
     },
     managed_network::Ownership,
@@ -62,14 +62,30 @@ impl BootstrapAddress {
         table: u32,
         cancel: &mut Cancellation,
     ) -> Result<Self, ServiceError> {
-        if !permits_name(name, private)
-            || baseline
-                .links
-                .iter()
-                .any(|link| link.kind.as_deref() == Some(b"wireguard"))
-        {
-            return Err(ServiceError::Unsupported);
+        // Локальное или приватное имя нельзя подтверждать штатным DNS.
+        if !permits_name(name, private) {
+            return Err(ServiceError::Refused(UnsupportedReason::ServerEndpoint));
         }
+        // Ответ DNS при WireGuard мог бы прийти через туннель другого VPN.
+        if baseline
+            .links
+            .iter()
+            .any(|link| link.kind.as_deref() == Some(b"wireguard"))
+        {
+            return Err(ServiceError::Refused(UnsupportedReason::VpnConflict));
+        }
+        Self::resolve_with_host_dns(name, baseline, owner, table, cancel)
+            .await
+            .map_err(|error| error.or_reason(UnsupportedReason::ResolverLayout))
+    }
+
+    async fn resolve_with_host_dns(
+        name: &DomainName,
+        baseline: &LinuxTopology,
+        owner: Ownership,
+        table: u32,
+        cancel: &mut Cancellation,
+    ) -> Result<Self, ServiceError> {
         let mut stop = cancel.clone();
         tokio::select! {
             biased;
@@ -120,7 +136,11 @@ impl BootstrapAddress {
 
     pub(super) async fn verify(&self, cancel: &mut Cancellation) -> Result<(), ServiceError> {
         self.check_fresh()?;
-        if read_source(cancel).await? != self.source {
+        if read_source(cancel)
+            .await
+            .map_err(|error| error.or_reason(UnsupportedReason::ResolverLayout))?
+            != self.source
+        {
             return Err(stale());
         }
         for route in &self.routes {
@@ -278,11 +298,13 @@ impl BoundRoute {
         let (kernel, capture) = reread_changed_route(query, cancel, DEADLINE)
             .await
             .map_err(unavailable)?;
-        let index = checked_route(&kernel, owner, table)?;
+        let refused = ServiceError::Refused(UnsupportedReason::DnsRoute);
+        let index = checked_route(&kernel, owner, table)
+            .map_err(|error| error.with_reason(UnsupportedReason::DnsRoute))?;
         if !super::session_fake_dns::usable_resolver_link(baseline, index) {
-            return Err(ServiceError::Unsupported);
+            return Err(refused);
         }
-        let index = NonZeroU32::new(index).ok_or(ServiceError::Unsupported)?;
+        let index = NonZeroU32::new(index).ok_or(refused)?;
         Ok(Self {
             kernel,
             capture,
@@ -296,7 +318,7 @@ impl BoundRoute {
             != (self.kernel.namespace.device, self.kernel.namespace.inode)
             || rustix::fs::fstat(socket).map_err(unavailable)?.st_uid != 0
         {
-            return Err(ServiceError::Unsupported);
+            return Err(ServiceError::Refused(UnsupportedReason::DnsRoute));
         }
         bind_unconnected_private_dns_socket(socket, self.index, 0).map_err(unavailable)
     }

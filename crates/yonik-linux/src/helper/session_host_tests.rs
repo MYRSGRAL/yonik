@@ -1,6 +1,7 @@
 use super::{
-    DirectEgress, RecoveryFailure, RecoveryHost, ServiceError, endpoint, keep_after_stop,
-    parse_worker_uid, recover_ordered, same_link_contract,
+    DirectEgress, RecoveryFailure, RecoveryHost, ServiceError, UnsupportedReason, checked_route,
+    endpoint, keep_after_stop, parse_worker_uid, recover_ordered, same_link_contract,
+    worker_check_error,
 };
 
 struct StartupJournal(std::path::PathBuf);
@@ -600,7 +601,15 @@ fn only_a_literal_address_can_skip_bootstrap() {
         ),
         (
             "vless://11111111-1111-1111-1111-111111111111@127.0.0.1:443",
-            Err(ServiceError::Unsupported),
+            Err(ServiceError::Refused(UnsupportedReason::ServerEndpoint)),
+        ),
+        (
+            "vless://11111111-1111-1111-1111-111111111111@[fe80::1]:443",
+            Err(ServiceError::Refused(UnsupportedReason::ServerEndpoint)),
+        ),
+        (
+            "vless://11111111-1111-1111-1111-111111111111@169.254.1.1:443",
+            Err(ServiceError::Refused(UnsupportedReason::ServerEndpoint)),
         ),
     ] {
         let mut report = yonik_import::import_bytes(value.as_bytes().to_vec()).unwrap();
@@ -671,7 +680,142 @@ fn supported_tcp_underlays_share_endpoint_but_unbound_udp_is_rejected() {
         assert!(endpoint(&report.servers[0]).is_ok());
     }
     let report = yonik_import::import_bytes(b"socks5://192.0.2.5:1080".to_vec()).unwrap();
-    assert_eq!(endpoint(&report.servers[0]), Err(ServiceError::Unsupported));
+    assert_eq!(
+        endpoint(&report.servers[0]),
+        Err(ServiceError::Refused(UnsupportedReason::ServerEndpoint))
+    );
+}
+
+fn proxy_kernel_route(owner: crate::managed_network::Ownership) -> crate::KernelRoute {
+    let (device, inode) = owner.namespace();
+    crate::KernelRoute {
+        namespace: crate::NetworkNamespace { device, inode },
+        query: crate::RouteQuery::new("192.0.2.5".parse().unwrap(), 969),
+        table: Some(254),
+        output_interface: std::num::NonZeroU32::new(2),
+        gateway: Some("192.0.2.1".parse().unwrap()),
+        preferred_source: None,
+        kind: crate::RouteKind::Unicast,
+        flags: 0,
+        nexthop_id: None,
+        attributes: vec![],
+        incomplete: vec![],
+    }
+}
+
+#[test]
+fn proxy_route_refusals_carry_proxy_route_reason() {
+    let owner = crate::managed_network::Ownership::new(1000, 77, 1, 1, 2).unwrap();
+    let route = proxy_kernel_route(owner);
+    assert_eq!(checked_route(&route, owner, 987), Ok(2));
+    let refused = Err(ServiceError::Refused(UnsupportedReason::ProxyRoute));
+    // nexthop-объект (типично для маршрутов другого VPN) нельзя закрепить.
+    let mut nexthop = route.clone();
+    nexthop.nexthop_id = Some(7);
+    assert_eq!(checked_route(&nexthop, owner, 987), refused);
+    let mut no_oif = route.clone();
+    no_oif.output_interface = None;
+    assert_eq!(checked_route(&no_oif, owner, 987), refused);
+    // Маршрут в собственной таблице сессии означает петлю через TUN.
+    assert_eq!(checked_route(&route, owner, 254), refused);
+    let mut foreign = route;
+    foreign.namespace.inode = 3;
+    assert_eq!(checked_route(&foreign, owner, 987), refused);
+}
+
+#[test]
+fn refusal_reason_refinement_keeps_other_errors() {
+    use crate::helper::PreparedError;
+    let dns = UnsupportedReason::DnsRoute;
+    assert_eq!(
+        ServiceError::Unsupported.or_reason(dns),
+        ServiceError::Refused(dns)
+    );
+    // Уже известная причина важнее общей причины подсистемы.
+    let tls = ServiceError::Refused(UnsupportedReason::ResolverTls);
+    assert_eq!(tls.or_reason(dns), tls);
+    assert_eq!(tls.with_reason(dns), ServiceError::Refused(dns));
+    assert_eq!(
+        ServiceError::Prepared(PreparedError::Unsupported).or_reason(dns),
+        ServiceError::Prepared(PreparedError::Refused(dns))
+    );
+    for other in [
+        ServiceError::Unavailable,
+        ServiceError::Busy,
+        ServiceError::Cancelled,
+        ServiceError::InvalidRequest,
+        ServiceError::Prepared(PreparedError::Stale),
+    ] {
+        assert_eq!(other.or_reason(dns), other);
+        assert_eq!(other.with_reason(dns), other);
+    }
+}
+
+#[test]
+fn worker_check_separates_engine_rejection_from_infrastructure() {
+    use crate::helper::WorkerSupervisorError as E;
+    assert_eq!(
+        worker_check_error(E::ConfigRejected),
+        ServiceError::Refused(UnsupportedReason::EngineConfigRejected)
+    );
+    assert_eq!(worker_check_error(E::Cancelled), ServiceError::Cancelled);
+    for infrastructure in [
+        E::Busy,
+        E::Unavailable,
+        E::Untrusted,
+        E::Timeout,
+        E::Protocol,
+        E::Stale,
+        E::NotEmpty,
+        E::RecoveryRequired,
+        E::UnitProofGap,
+    ] {
+        assert_eq!(
+            worker_check_error(infrastructure),
+            ServiceError::Unavailable,
+            "{infrastructure:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn bootstrap_refuses_wireguard_and_private_names_before_any_dns() {
+    let owner = crate::managed_network::Ownership::new(1000, 77, 1, 1, 2).unwrap();
+    let (_keep, mut cancel) = crate::Cancellation::new();
+    let private = std::collections::BTreeSet::new();
+    let topology = egress_topology(false);
+    assert!(
+        topology
+            .links
+            .iter()
+            .any(|link| link.kind.as_deref() == Some(b"wireguard"))
+    );
+    let result = super::BootstrapAddress::resolve(
+        &"proxy.example".parse().unwrap(),
+        &private,
+        &topology,
+        owner,
+        987,
+        &mut cancel,
+    )
+    .await;
+    assert_eq!(
+        result.err(),
+        Some(ServiceError::Refused(UnsupportedReason::VpnConflict))
+    );
+    let result = super::BootstrapAddress::resolve(
+        &"proxy.local".parse().unwrap(),
+        &private,
+        &topology,
+        owner,
+        987,
+        &mut cancel,
+    )
+    .await;
+    assert_eq!(
+        result.err(),
+        Some(ServiceError::Refused(UnsupportedReason::ServerEndpoint))
+    );
 }
 
 #[test]
@@ -1217,7 +1361,9 @@ async fn app_policy_denied_before_backend_resources() {
             .prepare_profile(1000, request, &mut cancel)
             .await
             .err(),
-        Some(ServiceError::Unsupported)
+        Some(ServiceError::Refused(
+            UnsupportedReason::AttributionUnavailable
+        ))
     );
     assert!(backend.journal.is_none());
     assert!(backend.registry.is_none());

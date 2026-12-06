@@ -266,7 +266,7 @@ impl StandaloneSupervisor {
             identity.transfer(credentials, &cgroup(mode), || {
                 payload
                     .send_output_before(&stream, mode, output, deadline.into_std())
-                    .map_err(|_| Error::Protocol)
+                    .map_err(super::systemd_worker::transfer_error)
             })
         }));
         wait_owned(&mut job.transfer, cancel, deadline).await?

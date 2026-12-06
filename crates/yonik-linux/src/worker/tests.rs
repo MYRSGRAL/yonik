@@ -1,6 +1,30 @@
 use super::*;
 
 #[test]
+fn rejection_ack_is_distinct_from_checked_and_accepted() {
+    use std::io::Read;
+    let statuses = [ACK_CHECKED, ACK_ACCEPTED, ACK_REJECTED];
+    assert_eq!(
+        statuses.len(),
+        statuses
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+    );
+    let (mut worker, mut helper) = UnixStream::pair().unwrap();
+    write_ack(&mut worker, ACK_REJECTED).unwrap();
+    drop(worker);
+    let mut ack = Vec::new();
+    helper.read_to_end(&mut ack).unwrap();
+    assert_eq!(&ack[..4], b"YNKA");
+    assert_eq!(
+        u32::from_be_bytes(ack[4..8].try_into().unwrap()),
+        std::process::id()
+    );
+    assert_eq!(ack[8..], [ACK_REJECTED]);
+}
+
+#[test]
 fn streaming_config_bounds_hash_and_seals_the_only_plaintext_copy() {
     let mut writer = BoundedConfig::new().unwrap();
     let chunk = [b'x'; 8192];
