@@ -2746,14 +2746,10 @@ impl Actor {
             return Err(DesktopError("profile_unavailable").into());
         }
         let name = self.state.selected_name.clone().unwrap_or_default();
-        let fastest = crate::full_profile_servers::fastest(
-            &profile,
-            id,
-            &name,
-            self.state.engine.engine(),
-        )
-        .await
-        .ok_or(DesktopError("engine_config"))?;
+        let fastest =
+            crate::full_profile_servers::fastest(&profile, id, &name, self.state.engine.engine())
+                .await
+                .ok_or(DesktopError("engine_config"))?;
         fence()?;
         self.selected = Some(fastest);
         Ok(())

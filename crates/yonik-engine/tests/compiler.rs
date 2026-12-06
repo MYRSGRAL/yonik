@@ -537,7 +537,6 @@ fn hysteria2_uri_compiles_to_xray_quic_with_transport_auth() {
         "insecure=1",
         "allowInsecure=0",
         "type=quic",
-        "alpn=h3",
         "security=tls",
     ] {
         assert_eq!(
@@ -549,6 +548,12 @@ fn hysteria2_uri_compiles_to_xray_quic_with_transport_auth() {
         config(Engine::Xray, &uri.replace("verify.example", "bad%0Aname")),
         Err(CompileError::InvalidParameter)
     );
+    // ALPN и uTLS-отпечаток Hysteria2 задают провайдеры полных профилей Xray.
+    let tls = config(Engine::Xray, &format!("{uri}&alpn=h3&fp=chrome"))
+        .expect("Hysteria2 с ALPN и fp")["outbounds"][0]["streamSettings"]["tlsSettings"]
+        .clone();
+    assert_eq!(tls["alpn"], json!(["h3"]));
+    assert_eq!(tls["fingerprint"], "chrome");
 }
 
 #[test]
