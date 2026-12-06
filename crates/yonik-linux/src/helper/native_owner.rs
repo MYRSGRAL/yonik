@@ -102,6 +102,7 @@ impl<A, Q, R> NativeOwnerState<A, Q, R> {
         }
         Ok(())
     }
+    #[cfg(test)]
     fn activate_checked(
         &mut self,
         run: R,
@@ -266,6 +267,7 @@ impl super::Backend {
         }
         Ok(())
     }
+    #[cfg(test)]
     fn activate_native_owner(&mut self, run: AuthorizedRun) -> Result<(), ServiceError> {
         let validation = (|| {
             if self.worker_uncertain || self.active.is_some() {

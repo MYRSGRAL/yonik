@@ -116,7 +116,8 @@ pub(crate) struct AuthorizedRun {
     ticket: WorkerTicket,
     lease: AuthorizedLease,
 }
-#[allow(dead_code)]
+// Production issuer удалён; проверки owner остаются как unit-контракт lifecycle.
+#[cfg(test)]
 impl AuthorizedRun {
     pub(super) fn validate_owner(
         &self,
@@ -231,7 +232,8 @@ impl BootstrapUnitObservation {
     }
     /// Только transport observation: NS_GET_NSTYPE/kernel attestation обязательны
     /// отдельно. Возвращаемое значение не может активировать attribution.
-    pub fn exchange(
+    #[cfg(test)]
+    fn exchange(
         self,
         stream: &std::os::unix::net::UnixStream,
         digest: [u8; 32],
@@ -249,22 +251,6 @@ impl BootstrapUnitObservation {
         .map_err(|_| WorkerSupervisorError::Protocol)?;
         self.validate_identity()?;
         Ok(witness)
-    }
-    /// Canonical issuer до закрытого kernel gate. Observation и namespace FD
-    /// уничтожаются при отказе; payload и роли ещё не отправлены.
-    pub fn probe_run_role_gate(
-        self,
-        stream: &std::os::unix::net::UnixStream,
-        digest: [u8; 32],
-        session: [u8; 16],
-        generation: u64,
-    ) -> Result<()> {
-        let observation = self.exchange(stream, digest, session, generation)?;
-        let result = crate::worker::role_handoff::ProductionPermit::mint()
-            .map(|_| ())
-            .map_err(|_| WorkerSupervisorError::UnitProofGap);
-        drop(observation);
-        result
     }
     fn validate_state(&self, state: &WorkerState) -> Result<()> {
         if state.active != "active" || state.pid != self.pid || state.invocation != self.invocation
@@ -316,6 +302,7 @@ impl InvocationBinding {
         }
         self.observation.validate_identity()
     }
+    #[cfg(test)]
     fn validate_owner(&self, owner: &RunAuthority, payload: &Arc<WorkerPayload>) -> Result<()> {
         self.authorization
             .validate_owner(owner)
@@ -1072,22 +1059,6 @@ impl SystemWorkerSupervisor {
         self.start_inner(payload, None, output, cancel)
             .await
             .map(|(ticket, _)| ticket)
-    }
-    /// Только helper owner; разрешение не заменяет kernel namespace admission.
-    #[allow(dead_code)] // W4 подключает issuer отдельно.
-    pub(crate) async fn start_authorized(
-        &mut self,
-        payload: Arc<WorkerPayload>,
-        authorization: RunAuthorization,
-        cancel: &mut Cancellation,
-    ) -> Result<AuthorizedRun> {
-        let (ticket, lease) = self
-            .start_inner(payload, Some(authorization), None, cancel)
-            .await?;
-        Ok(AuthorizedRun {
-            ticket,
-            lease: lease.ok_or(WorkerSupervisorError::Protocol)?,
-        })
     }
     async fn start_inner(
         &mut self,
