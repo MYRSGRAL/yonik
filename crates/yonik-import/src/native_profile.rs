@@ -30,6 +30,11 @@ impl NativeProfile {
     pub fn source(&self) -> &SecretText {
         &self.root
     }
+    /// Прокси-outbound'ы профиля как отдельные серверы в исходном порядке.
+    /// Маршрутизация, DNS и балансировщик профиля в них не переносятся.
+    pub fn candidate_servers(&self) -> Vec<ParsedServer> {
+        crate::xray::candidate_servers(self.root.expose(), self.name.expose())
+    }
     pub fn write_sensitive(&self, mut writer: impl Write) -> Result<(), std::io::Error> {
         writer.write_all(self.root.expose().as_bytes())
     }

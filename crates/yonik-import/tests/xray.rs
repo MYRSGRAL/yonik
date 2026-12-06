@@ -357,18 +357,24 @@ fn grpc_gun_mode_is_preserved_without_accepting_unknown_siblings() {
 }
 
 #[test]
-fn grpc_boolean_mode_stays_visible_but_cannot_activate() {
-    for mode in [false, true] {
+fn grpc_boolean_mode_false_is_gun_and_true_cannot_activate() {
+    // В Xray grpcSettings нет поля mode: false совпадает с обычным gun,
+    // а true в клиентских расширениях может означать multiMode.
+    for (mode, blocked) in [(false, false), (true, true)] {
         let mut node = outbound();
         node["streamSettings"]["network"] = json!("grpc");
         node["streamSettings"]["grpcSettings"] = json!({"mode":mode});
         let report = parse(json!({"outbounds":[node]}));
         assert_eq!(report.servers.len(), 1);
-        assert!(
-            report.servers[0]
+        let server = &report.servers[0];
+        assert_eq!(
+            server
                 .review_flags()
-                .contains(&ReviewFlag::UnsupportedOption)
+                .contains(&ReviewFlag::UnsupportedOption),
+            blocked
         );
+        let uri = url::Url::parse(server.source().expose()).unwrap();
+        assert!(uri.query_pairs().all(|(k, _)| k != "mode"));
         assert!(report.native_json.is_some());
     }
 }
