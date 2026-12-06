@@ -4,19 +4,31 @@
 import argparse
 import hashlib
 import json
+import re
 import shlex
 import subprocess
 import tarfile
 from pathlib import Path, PurePosixPath
 
 MAX_PKGINFO = 64 * 1024
+RECIPE = "packaging/arch/PKGBUILD"
+# Данные снимка исходников: bump ревизии меняет только их, исполняемый shell
+# остаётся под seal. Каждое значение — одна строка с начала строки в строгом
+# формате, без подстановок и пробелов; группа 1 — само значение.
+SNAPSHOT_FIELDS = {
+    b"pkgver": re.compile(rb"(0\.1\.0\.r[0-9]{8})"),
+    b"pkgrel": re.compile(rb"([1-9][0-9]*)"),
+    b"_revision": re.compile(rb"([0-9a-f]{40})"),
+    b"sha256sums": re.compile(rb"\('([0-9a-f]{64})'\)"),
+}
+SNAPSHOT_PLACEHOLDER = b"@SNAPSHOT@"
 
 
 def validate_pkginfo(content: bytes, root: Path) -> None:
     """Сверяет metadata с уже проверенным seal рецептом, не исполняя shell."""
     if len(content) > MAX_PKGINFO:
         raise ValueError("Превышен лимит .PKGINFO")
-    recipe = root / "packaging/arch/PKGBUILD"
+    recipe = root / RECIPE
     validate_recipe(recipe)
     fields = {}
     for line in recipe.read_text().splitlines():
@@ -190,18 +202,57 @@ def validate_archive(
                 raise ValueError("Ошибка декомпрессии")
 
 
+def normalize_recipe(content: bytes) -> tuple[bytes, dict[str, str]]:
+    """Заменяет значения снимка плейсхолдером и возвращает их после проверки.
+
+    Bash разделяет строки только LF, поэтому и здесь делим только по b"\n":
+    CR, VT и Unicode separators остаются частью строки и не проходят regex.
+    """
+    lines = content.split(b"\n")
+    values: dict[str, str] = {}
+    for index, line in enumerate(lines):
+        key, separator, value = line.partition(b"=")
+        pattern = SNAPSHOT_FIELDS.get(key)
+        if not separator or pattern is None:
+            continue
+        name = key.decode()
+        if name in values:
+            raise ValueError(f"Повторное присваивание {name} в рецепте")
+        match = pattern.fullmatch(value)
+        if match is None:
+            raise ValueError(f"Недопустимый формат {name} в рецепте")
+        values[name] = match.group(1).decode()
+        lines[index] = key + b"=" + SNAPSHOT_PLACEHOLDER
+    missing = {key.decode() for key in SNAPSHOT_FIELDS} - values.keys()
+    if missing:
+        raise ValueError(f"В рецепте нет {', '.join(sorted(missing))}")
+    return b"\n".join(lines), values
+
+
+def recipe_values(path: Path) -> dict[str, str]:
+    """Значения снимка из рецепта без исполнения shell."""
+    return normalize_recipe(path.read_bytes())[1]
+
+
+def recipe_revision(root: Path) -> str:
+    """Закреплённая ревизия source из рецепта без исполнения shell."""
+    return recipe_values(root / RECIPE)["_revision"]
+
+
 def validate_recipe(path: Path) -> None:
     """Fail-closed seal: любое изменение исполняемого shell требует нового review.
 
     Не пытаемся распознавать произвольный Bash через blacklist: подстановки,
     функции и aliases делают такой анализ ненадёжным. Hash фиксирует целиком
-    рецепт без hooks, автозапуска и сетевой установки engine.
+    рецепт без hooks, автозапуска и сетевой установки engine. Вне hash остаются
+    только значения снимка (`SNAPSHOT_FIELDS`), каждое под строгим regex:
+    целостность самого архива обеспечивает `sha256sums`.
     """
     approved = {
-        "07fb40b269f664ce2b1a73de26cf630ba1f7bcc4e78a1bffa171b4ae25516414",
-        "3d58f0fd4765d3d93cd27f84ccd2d4cd14a876fcb45aa7d5db89dafe9aa47bf4",
+        "04be4323ef84d07d5506693a1db4035c4582e72e80cdd04732ff72736be52310",
     }
-    if hashlib.sha256(path.read_bytes()).hexdigest() not in approved:
+    normalized, _ = normalize_recipe(path.read_bytes())
+    if hashlib.sha256(normalized).hexdigest() not in approved:
         raise ValueError(
             "Изменён рецепт: требуется независимая проверка и обновление seal"
         )
@@ -212,7 +263,7 @@ def main() -> None:
     parser.add_argument("archive", type=Path, nargs="?")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
-    validate_recipe(root / "packaging/arch/PKGBUILD")
+    validate_recipe(root / RECIPE)
     if args.archive:
         validate_archive(args.archive, root)
 

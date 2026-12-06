@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
 import compile_notices as notices
+from check_arch_package import recipe_revision
 
 
 class NoticesTests(unittest.TestCase):
@@ -89,7 +90,7 @@ class NoticesTests(unittest.TestCase):
             source.mkdir()
             (source / "yonik-notices").symlink_to(output, target_is_directory=True)
             recipe = root / "packaging/arch/PKGBUILD"
-            revision = "6cf65a4cf9760a7df68b8eee10f012770b38604d"
+            revision = recipe_revision(root)
             (source / ("yonik-" + revision)).symlink_to(root, target_is_directory=True)
             package = output.parent / "pkg"
             (package / "usr/share/applications").mkdir(parents=True)
