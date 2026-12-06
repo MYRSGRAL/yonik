@@ -25,6 +25,12 @@ UID, пути, ifindex, argv, policy JSON и сетевые команды кл�
 - `Capabilities`: `{version:1}` сообщает `public_protection:true`,
   `system_tun:false`, `allow_lan:false`.
 
+«Свежая авторизация» означает новый запрос polkit на каждый мутирующий вызов,
+а не диалог пароля. По умолчанию оба действия разрешены активной локальной
+сессии без пароля (`allow_active=yes`); неактивные и удалённые сессии получают
+отказ (`allow_inactive=no`, `allow_any=no`). Администратор ужесточает это
+правилом `rules.d`, см. [неявные разрешения](helper-authorization.md#неявные-разрешения).
+
 Состояния: `no_managed_policy`, `verified_rules`, `recovery_required`, `unknown`.
 `verified_rules` означает совпадение правил и актуальность bindings текущего
 процесса; оно не подтверждает полноценную TUN/DNS-сессию. После перезапуска
