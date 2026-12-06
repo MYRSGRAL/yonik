@@ -298,7 +298,8 @@ ApplicationWindow {
             }
             const newSubscription = subscriptionImport && next.source_id !== null
                 && next.source_id !== subscriptionImportPreviousSource
-            if (next.pending && !next.busy && !importAutoConfirmed) {
+            // approve_refresh отменяет устанавливающееся системное подключение: ждём его итога.
+            if (next.pending && !next.busy && !next.system_busy && !importAutoConfirmed) {
                 // Подтверждение без окна: та же команда и тот же commit backend, что у ручного
                 // сохранения, поэтому проверки generation/revision не меняются. Отчёт без
                 // профилей отбрасывается. Ровно одна попытка на отчёт: при ошибке он остаётся
