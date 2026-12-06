@@ -80,11 +80,6 @@ impl RunAuthority {
             revoked: Arc::new(RunRevocation::new()),
         }
     }
-    pub(crate) fn bound_to(&self, ownership: crate::managed_network::Ownership) -> bool {
-        self.owner_binding
-            .as_ref()
-            .is_some_and(|binding| binding.ownership() == ownership)
-    }
     pub(crate) fn authorize(
         &self,
         nonce: [u8; 32],
