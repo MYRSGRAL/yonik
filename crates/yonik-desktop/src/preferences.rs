@@ -229,7 +229,8 @@ impl Store {
         SaveError::Conflict(Box::new(settings))
     }
     /// CAS под общим writer lock, который удерживается до directory fsync.
-    #[allow(dead_code)]
+    /// Production-вызовов нет: метод служит тестовым конкурентным writer.
+    #[cfg(test)]
     pub fn save_startup(
         &mut self,
         expected_revision: u64,
