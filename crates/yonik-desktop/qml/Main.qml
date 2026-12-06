@@ -56,7 +56,10 @@ ApplicationWindow {
     property var desiredProfilePage: null
     property var desiredProfileId: null
     property var desiredSourceId: null
-    readonly property bool selectionConfirmed: (desiredProfileId === null || state.selected_profile === desiredProfileId && state.selected_kind === desiredProfileKind && state.selected_catalog_page === desiredProfilePage)
+    // Строка каталога "xray" выбирается как полный профиль либо как сервер-кандидат.
+    function catalogKind(kind) { return kind === "xray_servers" ? "xray" : kind }
+    readonly property bool fullProfileSelected: catalogKind(state.selected_kind) === "xray"
+    readonly property bool selectionConfirmed: (desiredProfileId === null || state.selected_profile === desiredProfileId && catalogKind(state.selected_kind) === desiredProfileKind && state.selected_catalog_page === desiredProfilePage)
         && (desiredSourceId === null || state.source_id === desiredSourceId)
     property bool subscriptionImport: false
     property var subscriptionImportPreviousSource: null
@@ -277,7 +280,7 @@ ApplicationWindow {
             }
             if (desiredSourceId === next.source_id) desiredSourceId = null
             if (desiredProfileId !== null && desiredProfileId === next.selected_profile
-                    && desiredProfileKind === next.selected_kind && desiredProfilePage === next.selected_catalog_page) {
+                    && desiredProfileKind === catalogKind(next.selected_kind) && desiredProfilePage === next.selected_catalog_page) {
                 if (page === 1) page = 0
                 desiredProfileId = null
             }
@@ -1033,7 +1036,7 @@ ApplicationWindow {
                                 height: 46
                                 topPadding: 3
                                 bottomPadding: 3
-                                highlighted: window.state.selected_kind === modelData.kind && window.state.selected_profile === modelData.id
+                                highlighted: window.catalogKind(window.state.selected_kind) === modelData.kind && window.state.selected_profile === modelData.id
                                 background: Rectangle {
                                     color: profileRow.highlighted ? window.selectedSurface : profileRow.hovered ? "#24202c" : window.surface
                                     border.color: profileRow.activeFocus || profileRow.highlighted ? window.accent : window.line
@@ -1481,11 +1484,11 @@ ApplicationWindow {
                     RowLayout {
                         Layout.fillWidth: true
                         PlainLabel { Layout.fillWidth: true; text: window.tr("Ядро", "Engine") }
-                        PlainLabel { visible: window.state.selected_kind === "xray"; text: "Xray · Full Xray" }
-                        ChoiceBox { visible: window.state.selected_kind !== "xray"; objectName: "engineChoice"; model: window.systemFakeDnsEnabled ? ["xray", "sing-box"] : ["xray"]; currentIndex: window.state.engine === "xray" ? 0 : (window.systemFakeDnsEnabled ? 1 : -1); enabled: window.state.selected_kind !== "xray" && window.editable; onActivated: window.send({command: "set_engine", engine: currentText}); Accessible.name: window.tr("Прокси-ядро", "Proxy engine") }
+                        PlainLabel { visible: window.fullProfileSelected; text: "Xray · Full Xray" }
+                        ChoiceBox { visible: !window.fullProfileSelected; objectName: "engineChoice"; model: window.systemFakeDnsEnabled ? ["xray", "sing-box"] : ["xray"]; currentIndex: window.state.engine === "xray" ? 0 : (window.systemFakeDnsEnabled ? 1 : -1); enabled: window.state.selected_kind !== "xray" && window.editable; onActivated: window.send({command: "set_engine", engine: currentText}); Accessible.name: window.tr("Прокси-ядро", "Proxy engine") }
                         HelpButton { explanation: window.tr("Обрабатывает подключение к серверу. Меняется после отключения и действует до закрытия приложения.", "Handles the server connection. Change after disconnecting; applies until the app exits.") }
                     }
-                    PlainLabel { visible: window.state.selected_kind !== "xray" && window.state.engine === "sing-box" && !window.systemFakeDnsEnabled; Layout.fillWidth: true; wrapMode: Text.Wrap; text: window.tr("Sing-box доступен для системного подключения с Fake DNS.", "Sing-box is available for system connections with Fake DNS.") }
+                    PlainLabel { visible: !window.fullProfileSelected && window.state.engine === "sing-box" && !window.systemFakeDnsEnabled; Layout.fillWidth: true; wrapMode: Text.Wrap; text: window.tr("Sing-box доступен для системного подключения с Fake DNS.", "Sing-box is available for system connections with Fake DNS.") }
                     PlainLabel { visible: window.state.selected_kind === "xray"; Layout.fillWidth: true; text: window.tr("Для полного профиля Xray параметры доступны только для просмотра.", "Settings for full Xray profiles are read-only.") }
                 }
                 SmallLabel { text: window.tr("Локальный прокси", "Local proxy"); color: window.mint; Layout.topMargin: 4 }
@@ -1625,7 +1628,7 @@ ApplicationWindow {
                         ActionButton {
                             objectName: "confirmStartupTarget"
                             text: window.tr("Подтвердить текущую цель", "Confirm current target")
-                            enabled: window.state.selected_kind !== "xray" && window.state.ready && !!window.state.selected_profile && !window.state.ephemeral && !window.startupPending && !window.state.preferences_warning
+                            enabled: !window.fullProfileSelected && window.state.ready && !!window.state.selected_profile && !window.state.ephemeral && !window.startupPending && !window.state.preferences_warning
                             onClicked: window.saveStartup(true, false, false)
                         }
                         PlainLabel { Layout.fillWidth: true; wrapMode: Text.Wrap; text: window.tr("Подтвердите сервер и параметры для следующих запусков. Приложение подключится при запуске, если включено автоподключение.", "Confirm the server and settings for future launches. The app connects at startup when autoconnect is enabled.") }
@@ -1762,7 +1765,7 @@ ApplicationWindow {
                                         ActionButton {
                                             objectName: "tcpCheckButton"
                                             text: window.tr("Проверить TCP", "Check TCP")
-                                            enabled: window.state.selected_kind !== "xray" && window.state.ready && window.state.selected_profile !== null && !window.state.busy && !window.state.tcp_busy
+                                            enabled: !window.fullProfileSelected && window.state.ready && window.state.selected_profile !== null && !window.state.busy && !window.state.tcp_busy
                                             onClicked: window.send({command: "check_tcp"})
                                         }
                                         ActionButton {

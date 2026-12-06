@@ -1576,7 +1576,22 @@ impl Snapshot {
         .map_err(|_| DesktopError("fake_dns_policy"))
     }
 
+    /// Полный профиль провайдера рассчитан на Xray: finalmask и XHTTP есть
+    /// только у него, поэтому выбранное в настройках ядро к нему не применяется.
+    fn connection_engine(&self) -> EngineChoice {
+        if self.selected_kind == Some(crate::full_profile_servers::KIND) {
+            EngineChoice::Xray
+        } else {
+            self.engine
+        }
+    }
+
     fn ensure_connection_engine(&self, engine: EngineChoice) -> Result<()> {
+        let engine = if self.selected_kind == Some(crate::full_profile_servers::KIND) {
+            EngineChoice::Xray
+        } else {
+            engine
+        };
         if self.system_fake_dns_configured() {
             self.validate_system_fake_dns_policy()
         } else {
@@ -2289,7 +2304,7 @@ impl Actor {
         }
         compile_local_connect(
             server,
-            self.state.engine.engine(),
+            self.state.connection_engine().engine(),
             port,
             available_probe_port(port)?,
             &policy,
@@ -2680,16 +2695,14 @@ impl Actor {
         self.state.selected_kind == Some(crate::full_profile_servers::KIND)
     }
 
-    /// Полный профиль закрыт для команд выбранного сервера, кроме подключения
-    /// и проверок, когда он подключается сервером-кандидатом.
+    /// Полный профиль закрыт для команд выбранного сервера. Сервером-кандидатом
+    /// он только подключается: TCP-проверка, автоподключение и избранное
+    /// работают со строками серверов, id которых пересекаются с id профилей.
     fn native_blocks(&self, command: &Command) -> bool {
         self.selected_native.is_some()
             && command.requires_server_selection()
             && !(self.full_profile_as_server()
-                && matches!(
-                    command,
-                    Command::Connect | Command::RoutingApply { .. } | Command::CheckTcp
-                ))
+                && matches!(command, Command::Connect | Command::RoutingApply { .. }))
     }
 
     /// Перед подключением заново читает профиль и выбирает самый быстрый сервер.
@@ -2746,10 +2759,14 @@ impl Actor {
             return Err(DesktopError("profile_unavailable").into());
         }
         let name = self.state.selected_name.clone().unwrap_or_default();
-        let fastest =
-            crate::full_profile_servers::fastest(&profile, id, &name, self.state.engine.engine())
-                .await
-                .ok_or(DesktopError("engine_config"))?;
+        let fastest = crate::full_profile_servers::fastest(
+            &profile,
+            id,
+            &name,
+            self.state.connection_mode == ConnectionMode::System,
+        )
+        .await
+        .ok_or(DesktopError("engine_config"))?;
         fence()?;
         self.selected = Some(fastest);
         Ok(())
@@ -3181,7 +3198,7 @@ impl Actor {
                                 &profile,
                                 id,
                                 &name,
-                                self.state.engine.engine(),
+                                self.state.connection_mode == ConnectionMode::System,
                             );
                             if self.selected.is_some() {
                                 self.state.selected_kind = Some(crate::full_profile_servers::KIND);
@@ -6497,13 +6514,13 @@ async fn run(
                                         suffixes,
                                         policy_resolver: actor.state.system_fake_dns_policy_resolver,
                                     };
-                                    system_flight = Some(Flight::start(system_session.take(), Operation::PolicyConnect(Box::new(server), actor.state.engine.engine(), Box::new(policy), routing_revision, fake_dns), system_revision(&actor), envelope.generation, actor.event_log.clone()));
+                                    system_flight = Some(Flight::start(system_session.take(), Operation::PolicyConnect(Box::new(server), actor.state.connection_engine().engine(), Box::new(policy), routing_revision, fake_dns), system_revision(&actor), envelope.generation, actor.event_log.clone()));
                                     if let Some(flight) = &mut system_flight { flight.request_id = request_id; flight.source_generation = actor.state.source_generation; }
                                     actor.state.system_tun_available = false;
                                     actor.state.routing_ack = None;
                                     actor.state.can_stop = true; system_active = true;
                                     actor.state.active_name = Some(profile.profile.name.clone());
-                                    actor.state.active_engine = Some(actor.state.engine);
+                                    actor.state.active_engine = Some(actor.state.connection_engine());
                                     actor.state.system_state = "Unknown"; actor.state.status = "Preparing"; Ok(())
                                 }
                                 Err(error) => Err(error.into()),
@@ -6528,9 +6545,9 @@ async fn run(
                                         session_generation = session_generation.saturating_add(1); actor.state.error_generation = session_generation;
                                         #[cfg(feature = "test-support")]
                                         let receiver = if let Some(gate) = config.lifecycle_gate.clone() { receiver.with_lifecycle_gate(gate, session_generation) } else { receiver };
-                                        let task = tokio::spawn(session(compiled, config.engine_dir.clone(), actor.state.engine.engine(), target, receiver, (updates.clone(), actor.event_log.clone(), session_generation), network.clone(), #[cfg(feature = "test-support")] config.cleanup_fault.clone()));
+                                        let task = tokio::spawn(session(compiled, config.engine_dir.clone(), actor.state.connection_engine().engine(), target, receiver, (updates.clone(), actor.event_log.clone(), session_generation), network.clone(), #[cfg(feature = "test-support")] config.cleanup_fault.clone()));
                                         running = Some(Running { lease: (session_generation, endpoint), cancel, task }); actor.state.can_stop = true;
-                                        actor.state.active_name = Some(profile.profile.name.clone()); actor.state.active_engine = Some(actor.state.engine);
+                                        actor.state.active_name = Some(profile.profile.name.clone()); actor.state.active_engine = Some(actor.state.connection_engine());
                                         actor.state.probe_result = None; actor.state.status = "Preparing"; Ok(())
                                     }
                                     (_, Err(error)) => Err(error.into()),
@@ -6985,6 +7002,19 @@ mod routing_regressions {
             assert!(actor.selected.is_none(), "legacy runner не получает native");
             assert!(!actor.state.can_stop && !actor.state.system_busy);
         }
+        // Сервер-кандидат перед подключением заново сверяет профиль с каталогом.
+        actor.state.selected_kind = Some(crate::full_profile_servers::KIND);
+        let source = actor.state.source_id.take();
+        assert_eq!(
+            actor
+                .refresh_full_profile_server(&control, 0)
+                .await
+                .expect_err("смена источника")
+                .key(),
+            "profile_unavailable"
+        );
+        actor.state.source_id = source;
+        actor.state.selected_kind = Some("xray");
         actor.state.connection_mode = ConnectionMode::Local;
         let source = actor.state.source_id.take();
         assert_eq!(

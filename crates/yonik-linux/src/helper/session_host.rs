@@ -1154,22 +1154,7 @@ fn endpoint(
     if address.is_some_and(|ip| !valid_proxy_ip(ip)) {
         return Err(ServiceError::Unsupported);
     }
-    // Маршрут и защита строятся для того же L4, которым ядро идёт к прокси.
-    let protocol = match (server.protocol(), server.transport()) {
-        (
-            yonik_import::Protocol::Vless
-            | yonik_import::Protocol::Vmess
-            | yonik_import::Protocol::Trojan,
-            yonik_import::Transport::Tcp
-            | yonik_import::Transport::WebSocket
-            | yonik_import::Transport::Grpc
-            | yonik_import::Transport::Xhttp,
-        ) => crate::TransportProtocol::Tcp,
-        (yonik_import::Protocol::Hysteria2, yonik_import::Transport::Quic) => {
-            crate::TransportProtocol::Udp
-        }
-        _ => return Err(ServiceError::Unsupported),
-    };
+    let protocol = crate::system_proxy_transport(server).ok_or(ServiceError::Unsupported)?;
     Ok((address, protocol))
 }
 

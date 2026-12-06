@@ -35,6 +35,37 @@ pub fn full_profile_preflight(mode: FullProfileMode) -> Result<(), HostError> {
         }
     }
 }
+/// L4, которым ядро идёт к прокси в System. Маршрут и защита helper
+/// строятся только для него; `None` — сервер в System не поддерживается.
+pub fn system_proxy_transport(
+    server: &yonik_import::ParsedServer,
+) -> Option<crate::TransportProtocol> {
+    use yonik_import::{Protocol, Transport};
+    match (server.protocol(), server.transport()) {
+        // XHTTP с ALPN ровно h3 идёт поверх QUIC, а не TCP.
+        (Protocol::Vless | Protocol::Vmess | Protocol::Trojan, Transport::Xhttp)
+            if alpn_is_h3(server) =>
+        {
+            None
+        }
+        (
+            Protocol::Vless | Protocol::Vmess | Protocol::Trojan,
+            Transport::Tcp | Transport::WebSocket | Transport::Grpc | Transport::Xhttp,
+        ) => Some(crate::TransportProtocol::Tcp),
+        (Protocol::Hysteria2, Transport::Quic) => Some(crate::TransportProtocol::Udp),
+        _ => None,
+    }
+}
+
+fn alpn_is_h3(server: &yonik_import::ParsedServer) -> bool {
+    // "alpn" и "h3" не меняются при URL-кодировании.
+    server
+        .parameters()
+        .expose()
+        .split('&')
+        .any(|pair| pair == "alpn=h3")
+}
+
 /// DATA selected-subset check; installed image/source проверяются в prepare.
 pub fn full_profile_plan_preflight(
     mode: FullProfileMode,

@@ -74,6 +74,49 @@ fn system_proxy_dials_pinned_ip_and_preserves_tls_and_websocket_names() {
 }
 
 #[test]
+fn hysteria2_system_proxy_dials_pinned_ip_and_keeps_tls_name() {
+    let report = yonik_import::import_bytes(
+        b"hysteria2://fixture-auth@edge.example:8443?sni=tls.example&alpn=h3".to_vec(),
+    )
+    .unwrap();
+    let server = &report.servers[0];
+    let config = value(
+        compile_system(
+            server,
+            Engine::Xray,
+            NonZeroU16::new(10808).unwrap(),
+            &settings(),
+        )
+        .unwrap()
+        .bind_system_proxy_address(server, "192.0.2.10".parse().unwrap())
+        .unwrap(),
+    );
+    let proxy = &config["outbounds"][0];
+    assert_eq!(proxy["protocol"], "hysteria");
+    assert_eq!(proxy["settings"]["address"], "192.0.2.10");
+    assert_eq!(proxy["settings"]["port"], 8443);
+    assert_eq!(
+        proxy["streamSettings"]["tlsSettings"]["serverName"],
+        "tls.example"
+    );
+    let other = yonik_import::import_bytes(
+        b"hysteria2://fixture-auth@edge.example:8444?sni=tls.example".to_vec(),
+    )
+    .unwrap();
+    assert!(matches!(
+        compile_system(
+            server,
+            Engine::Xray,
+            NonZeroU16::new(10808).unwrap(),
+            &settings()
+        )
+        .unwrap()
+        .bind_system_proxy_address(&other.servers[0], "192.0.2.10".parse().unwrap()),
+        Err(CompileError::InvalidParameter)
+    ));
+}
+
+#[test]
 fn system_proxy_binding_rejects_a_different_port_or_host() {
     let report = source();
     let other = yonik_import::import_bytes(

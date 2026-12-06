@@ -126,6 +126,10 @@ impl CompiledConfig {
             return Err(invalid);
         }
         let (target, host, port) = match self.engine {
+            // Xray hysteria держит адрес прямо в settings, без массива серверов.
+            Engine::Xray if server.protocol() == Protocol::Hysteria2 => {
+                (&mut proxy["settings"], "address", "port")
+            }
             Engine::Xray => {
                 let field = match server.protocol() {
                     Protocol::Vless | Protocol::Vmess => "vnext",
