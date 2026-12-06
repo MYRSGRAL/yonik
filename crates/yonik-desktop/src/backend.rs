@@ -1471,7 +1471,13 @@ enum RoutingMutation {
 struct ResolvedPreset {
     snapshot: String,
     policy: Option<Arc<yonik_domain::Policy>>,
+    /// Время неудачного разрешения: повтор не чаще `PRESET_RETRY`.
+    failed_at: Option<std::time::Instant>,
 }
+
+/// Разбор пресета читает и проверяет файл до десятков МиБ, поэтому неудача
+/// повторяется не на каждый emit, а не чаще этого интервала.
+const PRESET_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[derive(Serialize)]
 struct Snapshot {
@@ -2288,8 +2294,9 @@ impl Actor {
     }
 
     /// Разрешает политику с пресетом один раз на черновик, а не на каждый
-    /// emit. Замена `routing` сбрасывает кеш. Неудача не кешируется: временно
-    /// недоступный пресет не должен блокировать System до смены черновика.
+    /// emit. Замена `routing` сбрасывает кеш. Неудача повторяется не чаще
+    /// `PRESET_RETRY`: временно недоступный пресет не блокирует System до
+    /// смены черновика, а постоянная ошибка не разбирается на каждом emit.
     fn refresh_routing_preset(&mut self) {
         let Some(snapshot) = self
             .state
@@ -2302,16 +2309,22 @@ impl Actor {
             self.state.routing_preset = None;
             return;
         };
-        if self
-            .state
-            .routing_preset
-            .as_ref()
-            .is_some_and(|resolved| resolved.snapshot == snapshot && resolved.policy.is_some())
-        {
+        if self.state.routing_preset.as_ref().is_some_and(|resolved| {
+            resolved.snapshot == snapshot
+                && (resolved.policy.is_some()
+                    || resolved
+                        .failed_at
+                        .is_some_and(|at| at.elapsed() < PRESET_RETRY))
+        }) {
             return;
         }
         let policy = self.preset_policy(&self.state.routing).ok().map(Arc::new);
-        self.state.routing_preset = Some(ResolvedPreset { snapshot, policy });
+        let failed_at = policy.is_none().then(std::time::Instant::now);
+        self.state.routing_preset = Some(ResolvedPreset {
+            snapshot,
+            policy,
+            failed_at,
+        });
     }
 
     /// System получает ту же политику с пресетом, что и Local Connect.

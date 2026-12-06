@@ -197,10 +197,6 @@ pub(crate) fn has_name_rules(policy: &Policy) -> bool {
         .any(|rule| rule.enabled && !rule.conditions.domains.is_empty())
 }
 
-/// Пакетный вход с правилами по имени. Назначение остаётся исходным IP;
-/// имя берётся только из sniffing (`routeOnly`) и участвует в общем порядке
-/// правил вместе с CIDR. Вызывающая сторона обязана включить sniffing на
-/// system-tun и ограничить guard имён остальными входами.
 /// Xray объединяет имя и CIDR одного правила через AND, а sing-box — через
 /// OR. Без единой семантики такое правило со sniffing расширило бы Direct
 /// или Block, поэтому, как и в Local, оно отклоняется.
@@ -222,6 +218,10 @@ fn reject_mixed_name_and_cidr(policy: &Policy) -> Result<(), PolicyCompileError>
     Ok(())
 }
 
+/// Пакетный вход с правилами по имени. Назначение остаётся исходным IP;
+/// имя берётся только из sniffing (`routeOnly`) и участвует в общем порядке
+/// правил вместе с CIDR. Вызывающая сторона обязана включить sniffing на
+/// system-tun и ограничить guard имён остальными входами.
 pub(crate) fn compile_tun_sniffed_policy(
     server: &ParsedServer,
     engine: Engine,
@@ -653,6 +653,7 @@ fn emit_policy(
             Some(policy.lan.iter().map(ToString::to_string).collect()),
         ));
     }
+    let mut policy_rules = 0;
     for (rule, key) in policy
         .user_rules
         .iter()
@@ -706,8 +707,10 @@ fn emit_policy(
             crate::transport::apply_local(engine, &mut native, &rule.conditions.transport);
         }
         rules.push(native);
+        policy_rules += 1;
     }
     rules.push(route_rule(engine, policy.default_action, None, None));
+    config.policy_rules = policy_rules + 1;
     let direct = match engine {
         Engine::Xray => json!({"tag":"direct","protocol":"freedom"}),
         Engine::SingBox => json!({"tag":"direct","type":"direct"}),

@@ -424,8 +424,20 @@ fn sniffed_policy_rejects_rule_with_both_name_and_cidr() {
 }
 
 #[test]
-fn tun_dns_goes_through_proxy_after_sniff_and_before_policy() {
-    let policy = ru_direct_like_policy();
+fn tun_dns_proxy_shadows_only_direct_rules() {
+    // Block на resolver, LAN и allowlist-политика не расширяются до Proxy.
+    let mut policy = ru_direct_like_policy();
+    policy.user_rules.push(Rule {
+        id: 8,
+        enabled: true,
+        action: Action::Block,
+        conditions: Conditions {
+            destinations: vec!["192.0.2.53/32".parse().unwrap()],
+            ..Default::default()
+        },
+    });
+    policy.lan = vec!["192.168.0.0/16".parse().unwrap()];
+    policy.default_action = Action::Block;
     for engine in [Engine::Xray, Engine::SingBox] {
         let config = value(
             compile_system_policy(
@@ -440,22 +452,54 @@ fn tun_dns_goes_through_proxy_after_sniff_and_before_policy() {
             .route_tun_dns_via_proxy()
             .unwrap(),
         );
-        match engine {
-            Engine::Xray => assert_eq!(
-                config["routing"]["rules"][0],
-                serde_json::json!({"type":"field","inboundTag":["system-tun"],"port":"53,853",
-                    "network":"tcp,udp","outboundTag":"proxy"})
+        let (rules, out, dns_port) = match engine {
+            Engine::Xray => (
+                config["routing"]["rules"].as_array().unwrap().clone(),
+                "outboundTag",
+                serde_json::json!("53,853"),
             ),
-            Engine::SingBox => {
-                let rules = config["route"]["rules"].as_array().unwrap();
-                assert_eq!(rules[0]["action"], "sniff");
-                assert_eq!(
-                    rules[1],
-                    serde_json::json!({"inbound":["system-tun"],"port":[53,853],
-                        "network":["tcp","udp"],"action":"route","outbound":"proxy"})
-                );
+            Engine::SingBox => (
+                config["route"]["rules"].as_array().unwrap().clone(),
+                "outbound",
+                serde_json::json!([53, 853]),
+            ),
+        };
+        let dns: Vec<usize> = rules
+            .iter()
+            .enumerate()
+            .filter(|(_, rule)| rule["port"] == dns_port)
+            .map(|(index, _)| index)
+            .collect();
+        // Копии только перед двумя Direct-правилами пресета (по имени и CIDR).
+        assert_eq!(dns.len(), 2, "{engine:?}");
+        for index in dns {
+            assert_eq!(rules[index][out], "proxy");
+            let next = &rules[index + 1];
+            assert_eq!(next[out], "direct");
+            let mut shadow = rules[index].clone();
+            shadow.as_object_mut().unwrap().remove("port");
+            shadow[out] = serde_json::json!("direct");
+            if engine == Engine::SingBox {
+                shadow.as_object_mut().unwrap().remove("network");
+            } else {
+                shadow.as_object_mut().unwrap().remove("network");
+                if next.get("network").is_some() {
+                    shadow["network"] = next["network"].clone();
+                }
             }
+            assert_eq!(&shadow, next, "копия совпадает с Direct-правилом");
         }
+        // Правило LAN (Direct на приватную сеть) не получает DNS-копию.
+        let lan = rules
+            .iter()
+            .position(|rule| {
+                rule[match engine {
+                    Engine::Xray => "ip",
+                    Engine::SingBox => "ip_cidr",
+                }] == serde_json::json!(["192.168.0.0/16"])
+            })
+            .unwrap();
+        assert_ne!(rules[lan - 1]["port"], dns_port);
     }
 }
 

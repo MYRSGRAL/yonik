@@ -78,6 +78,9 @@ pub struct CompiledConfig {
     probe_port: NonZeroU16,
     local_http_port: Option<NonZeroU16>,
     probe_access: ProbeAccess,
+    /// Сколько последних правил маршрутизации — правила пользователя,
+    /// пресета и действие по умолчанию (0 без политики).
+    policy_rules: usize,
 }
 impl CompiledConfig {
     /// Только LocalSocks host вызывает это перед config-check; SystemTUN/worker не меняются.
@@ -169,6 +172,7 @@ fn compile_server(
         probe_port: port,
         local_http_port: None,
         probe_access: ProbeAccess::default(),
+        policy_rules: 0,
     })
 }
 
