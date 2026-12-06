@@ -188,9 +188,41 @@ pub(crate) fn compile_tun_policy(
     )
 }
 
-/// Именные правила применяет helper с лизингом Fake-IP. На входе
-/// буквальных пакетов доступны только правила без условия по имени.
-pub(crate) fn compile_tun_resolved_fake_policy(
+/// Есть ли включённое правило с условием по имени.
+pub(crate) fn has_name_rules(policy: &Policy) -> bool {
+    policy
+        .user_rules
+        .iter()
+        .chain(&policy.preset_rules)
+        .any(|rule| rule.enabled && !rule.conditions.domains.is_empty())
+}
+
+/// Xray объединяет имя и CIDR одного правила через AND, а sing-box — через
+/// OR. Без единой семантики такое правило со sniffing расширило бы Direct
+/// или Block, поэтому, как и в Local, оно отклоняется.
+fn reject_mixed_name_and_cidr(policy: &Policy) -> Result<(), PolicyCompileError> {
+    if policy
+        .user_rules
+        .iter()
+        .chain(&policy.preset_rules)
+        .any(|rule| {
+            rule.enabled
+                && !rule.conditions.domains.is_empty()
+                && !rule.conditions.destinations.is_empty()
+        })
+    {
+        return Err(PolicyCompileError::Unsupported(
+            PolicyCapability::RequiredRealResolution,
+        ));
+    }
+    Ok(())
+}
+
+/// Пакетный вход с правилами по имени. Назначение остаётся исходным IP;
+/// имя берётся только из sniffing (`routeOnly`) и участвует в общем порядке
+/// правил вместе с CIDR. Вызывающая сторона обязана включить sniffing на
+/// system-tun и ограничить guard имён остальными входами.
+pub(crate) fn compile_tun_sniffed_policy(
     server: &ParsedServer,
     engine: Engine,
     port: NonZeroU16,
@@ -201,6 +233,13 @@ pub(crate) fn compile_tun_resolved_fake_policy(
         return Err(PolicyCompileError::ProbePort);
     }
     validate_policy_inputs(policy, true)?;
+    reject_mixed_name_and_cidr(policy)?;
+    // Приватная зона по имени обещает гарантию, которую sniffing не даёт.
+    if !policy.private_domains.is_empty() {
+        return Err(PolicyCompileError::Unsupported(
+            PolicyCapability::DomainsInIpOnly,
+        ));
+    }
     let checkpoint = Checkpoint::new(&|| true);
     emit_policy(
         server,
@@ -208,7 +247,49 @@ pub(crate) fn compile_tun_resolved_fake_policy(
         port,
         probe_port,
         policy,
-        PolicyMode::IpOnly,
+        PolicyMode::Observed,
+        true,
+        None,
+        false,
+        false,
+        &checkpoint,
+    )
+    .map_err(|error| match error {
+        BoundCompileError::Policy(error) => error,
+        BoundCompileError::Cancelled => PolicyCompileError::InvalidPolicy,
+    })
+}
+
+/// Именные правила применяет helper с лизингом Fake-IP. На входе
+/// буквальных пакетов без sniffing доступны только правила без условия по
+/// имени; со sniffing — все правила в общем порядке.
+pub(crate) fn compile_tun_resolved_fake_policy(
+    server: &ParsedServer,
+    engine: Engine,
+    port: NonZeroU16,
+    probe_port: NonZeroU16,
+    policy: &Policy,
+    sniffed: bool,
+) -> Result<CompiledConfig, PolicyCompileError> {
+    if port == probe_port {
+        return Err(PolicyCompileError::ProbePort);
+    }
+    validate_policy_inputs(policy, true)?;
+    if sniffed {
+        reject_mixed_name_and_cidr(policy)?;
+    }
+    let checkpoint = Checkpoint::new(&|| true);
+    emit_policy(
+        server,
+        engine,
+        port,
+        probe_port,
+        policy,
+        if sniffed {
+            PolicyMode::Observed
+        } else {
+            PolicyMode::IpOnly
+        },
         true,
         None,
         false,
@@ -222,13 +303,15 @@ pub(crate) fn compile_tun_resolved_fake_policy(
 }
 
 /// Вызывающая сторона проверяет, что восстановленное имя получает решение до CIDR.
-/// CIDR применимы только к пакетному входу с буквальным IP.
+/// CIDR применимы только к пакетному входу с буквальным IP. Со sniffing
+/// правила по имени применяются и к буквальному входу в общем порядке.
 pub(crate) fn compile_tun_fake_literal_policy(
     server: &ParsedServer,
     engine: Engine,
     port: NonZeroU16,
     probe_port: NonZeroU16,
     policy: &Policy,
+    sniffed: bool,
 ) -> Result<CompiledConfig, PolicyCompileError> {
     if port == probe_port {
         return Err(PolicyCompileError::ProbePort);
@@ -237,6 +320,9 @@ pub(crate) fn compile_tun_fake_literal_policy(
         return Err(PolicyCompileError::UnsupportedTransport(id));
     }
     validate_policy_inputs(policy, false)?;
+    if sniffed {
+        reject_mixed_name_and_cidr(policy)?;
+    }
     let checkpoint = Checkpoint::new(&|| true);
     let mut config = emit_policy(
         server,
@@ -269,7 +355,20 @@ pub(crate) fn compile_tun_fake_literal_policy(
             .iter()
             .any(|key| rule.get(*key).is_some())
         {
-            rule[ingress] = json!(["fake-ip-reinject"]);
+            // Guard имён проверяет только имя из Fake-IP записи: на system-tun
+            // назначение задано IP, а имя из sniffing лишь уточняет правило.
+            let guard = rule.get("domain_regex").is_some()
+                || rule["domain"].as_array().is_some_and(|names| {
+                    names.iter().any(|name| {
+                        name.as_str()
+                            .is_some_and(|name| name.starts_with("regexp:"))
+                    })
+                });
+            rule[ingress] = if sniffed && !guard {
+                json!(["fake-ip-reinject", "system-tun"])
+            } else {
+                json!(["fake-ip-reinject"])
+            };
         }
     }
     Ok(config)
@@ -554,6 +653,7 @@ fn emit_policy(
             Some(policy.lan.iter().map(ToString::to_string).collect()),
         ));
     }
+    let mut policy_rules = 0;
     for (rule, key) in policy
         .user_rules
         .iter()
@@ -607,8 +707,10 @@ fn emit_policy(
             crate::transport::apply_local(engine, &mut native, &rule.conditions.transport);
         }
         rules.push(native);
+        policy_rules += 1;
     }
     rules.push(route_rule(engine, policy.default_action, None, None));
+    config.policy_rules = policy_rules + 1;
     let direct = match engine {
         Engine::Xray => json!({"tag":"direct","protocol":"freedom"}),
         Engine::SingBox => json!({"tag":"direct","type":"direct"}),

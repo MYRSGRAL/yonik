@@ -1,5 +1,6 @@
 //! Подтверждение числового адреса прокси по штатному DNS до запуска TUN.
-use super::{DEADLINE, checked_route, diagnostic_result, stale, unavailable, valid_proxy_ip};
+use super::{DEADLINE, checked_route, diagnostic_result, stale, unavailable};
+use crate::host::valid_proxy_ip;
 use crate::{
     Cancellation, KernelRoute, LinuxTopology, RouteQuery, TransportProtocol,
     attribution::broker::kernel::{Listener, tcp_server_socket},

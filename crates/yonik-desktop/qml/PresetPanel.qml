@@ -41,7 +41,7 @@ ColumnLayout {
         Layout.fillWidth: true
         wrapMode: Text.Wrap
         visible: !!panel.snapshot.builtin
-        text: panel.tr("Local · домены и IP-подсети из kyoresuas/ru-direct · ", "Local · domains and IP subnets from kyoresuas/ru-direct · ")
+        text: panel.tr("Local и System · домены и IP-подсети из kyoresuas/ru-direct · ", "Local and System · domains and IP subnets from kyoresuas/ru-direct · ")
             + (panel.snapshot.builtin ? panel.snapshot.builtin.date : "")
     }
     Label {

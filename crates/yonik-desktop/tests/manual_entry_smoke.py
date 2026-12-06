@@ -1,4 +1,4 @@
-"""Настоящие поля Qt → local review → verified backup → approve → reopen."""
+"""Настоящие поля Qt → автосохранение → verified backup → повтор → reopen."""
 
 from __future__ import annotations
 
@@ -142,9 +142,16 @@ def main() -> None:
                 )
             )
             if case_number == 0:
+                # Первое локальное сохранение требует резервную копию: кнопка
+                # появляется рядом с ошибкой, после копии сохранение повторяется само.
                 steps.extend(
                     [
-                        ui("click", "localImportBackupButton", when={"pending": True}),
+                        ui(
+                            "click",
+                            "importBackupButton",
+                            when={"pending": True, "busy": False},
+                            expect={"importBackupButton": {"visible": True}},
+                        ),
                         ui(
                             "select_file",
                             "localImportBackupDialog",
@@ -152,30 +159,14 @@ def main() -> None:
                         ),
                     ]
                 )
+            # Профиль сохраняется без окна подтверждения; ждём итог в строке статуса.
             steps.append(
                 ui(
-                    "click",
-                    "approveRefreshButton",
-                    when={
-                        "pending": True,
-                        "busy": False,
-                        "ready": True,
-                        **(
-                            {
-                                "maintenance_ack": {
-                                    "request_id": 1,
-                                    "phase": "complete",
-                                    "error": None,
-                                }
-                            }
-                            if case_number == 0
-                            else {}
-                        ),
-                    },
-                    expect={
-                        "importAcceptedCount": {"text": "Готово к сохранению: 1"},
-                        "importRejectedCount": {"visible": False},
-                    },
+                    "key",
+                    "settingsButton",
+                    key="Tab",
+                    when={"pending": False, "busy": False, "ready": True},
+                    expect={"subscriptionFeedback": {"text": "Добавлено 1"}},
                 )
             )
         steps.extend(

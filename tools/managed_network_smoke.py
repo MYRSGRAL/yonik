@@ -26,6 +26,7 @@ CASES = {
     "worker-tun": "managed_network::tun::session_tests::compiled_worker_crosses_owned_tun_and_proxy",
     "worker-process": "worker::tests::canonical_worker_process_check_and_run",
     "public-block": "managed_network::nft::block::tests::real_public_block_tcp_udp_dual_stack_and_lifetime",
+    "public-direct": "managed_network::nft::block::tests::real_public_direct_releases_worker_only_through_gateway",
     "durable-policy": "managed_network::nft::policy::tests::sigkill_recovery_preserves_desired_previous_and_unlock_intents",
     "service": "helper::protection_host::tests::isolated_service_applies_preserves_and_unlocks_real_rules",
 }
@@ -65,7 +66,8 @@ def command(
     worker_binary: Path | None = None,
 ) -> list[str]:
     namespace = os.stat("/proc/self/ns/net")
-    if case == "worker-tun":
+    # Worker и публичный Direct проверяют отдельный от root uid сокета.
+    if case in {"worker-tun", "public-direct"}:
         mapping = (
             ["--map-users=0:0:2", "--map-groups=0:0:2"]
             if os.geteuid() == 0

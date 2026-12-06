@@ -38,6 +38,7 @@ pub enum PolicyError {
     PrivateTransport,
     LoopbackAddress,
     Gateway,
+    DirectMode,
 }
 impl fmt::Display for PolicyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -51,6 +52,7 @@ impl fmt::Display for PolicyError {
             Self::ConflictingPrivateRoute => "Один приватный префикс связан с разными VPN",
             Self::LoopbackAddress => "Нужен выделенный IPv4 loopback адрес для службы",
             Self::Gateway => "Шлюз должен быть заданного семейства и не быть специальным адресом",
+            Self::DirectMode => "Точечный и публичный Direct не совмещаются",
         })
     }
 }
@@ -238,6 +240,207 @@ impl BoundDirect {
         })
     }
 }
+/// Не публичные назначения: локальные, приватные, CGNAT, link-local,
+/// документационные, benchmark (включая fake-пулы), multicast и reserved.
+/// Публичный Direct worker сбрасывает их раньше разрешения на любой адрес.
+const NON_PUBLIC_PREFIXES: [IpPrefix; 25] = [
+    v4_prefix([0, 0, 0, 0], 8),
+    v4_prefix([10, 0, 0, 0], 8),
+    v4_prefix([100, 64, 0, 0], 10),
+    v4_prefix([127, 0, 0, 0], 8),
+    v4_prefix([169, 254, 0, 0], 16),
+    v4_prefix([172, 16, 0, 0], 12),
+    v4_prefix([192, 0, 0, 0], 24),
+    v4_prefix([192, 0, 2, 0], 24),
+    v4_prefix([192, 168, 0, 0], 16),
+    v4_prefix([198, 18, 0, 0], 15),
+    v4_prefix([198, 51, 100, 0], 24),
+    v4_prefix([203, 0, 113, 0], 24),
+    // Multicast 224/4, reserved 240/4 и limited broadcast.
+    v4_prefix([224, 0, 0, 0], 3),
+    // NAT64 и 6to4 встраивают IPv4, в том числе приватный: транслятор на
+    // CPE мог бы вывести worker в LAN. На IPv6-only сети с NAT64 Direct к
+    // IPv4-сайтам поэтому не работает (fail-closed).
+    v6_prefix([0x64, 0xff9b, 0, 0, 0, 0, 0, 0], 96),
+    v6_prefix([0x64, 0xff9b, 1, 0, 0, 0, 0, 0], 48),
+    v6_prefix([0x2002, 0, 0, 0, 0, 0, 0, 0], 16),
+    v6_prefix([0x100, 0, 0, 0, 0, 0, 0, 0], 64),
+    // IETF protocol assignments, включая Teredo и benchmark 2001:2::/48.
+    v6_prefix([0x2001, 0, 0, 0, 0, 0, 0, 0], 23),
+    v6_prefix([0x2001, 0xdb8, 0, 0, 0, 0, 0, 0], 32),
+    v6_prefix([0x3fff, 0, 0, 0, 0, 0, 0, 0], 20),
+    v6_prefix([0x5f00, 0, 0, 0, 0, 0, 0, 0], 16),
+    v6_prefix([0xfc00, 0, 0, 0, 0, 0, 0, 0], 7),
+    v6_prefix([0xfe80, 0, 0, 0, 0, 0, 0, 0], 10),
+    v6_prefix([0xfec0, 0, 0, 0, 0, 0, 0, 0], 10),
+    v6_prefix([0xff00, 0, 0, 0, 0, 0, 0, 0], 8),
+];
+/// DNS и DoT worker к произвольному resolver закрыты: DNS ядра идёт только
+/// через явно разрешённые bootstrap/relay/DoT назначения.
+const PUBLIC_DIRECT_DENIED_PORTS: [u16; 2] = [53, 853];
+
+const fn v4_prefix(octets: [u8; 4], length: u8) -> IpPrefix {
+    IpPrefix {
+        address: IpAddr::V4(Ipv4Addr::new(octets[0], octets[1], octets[2], octets[3])),
+        length,
+    }
+}
+const fn v6_prefix(segments: [u16; 8], length: u8) -> IpPrefix {
+    IpPrefix {
+        address: IpAddr::V6(std::net::Ipv6Addr::new(
+            segments[0],
+            segments[1],
+            segments[2],
+            segments[3],
+            segments[4],
+            segments[5],
+            segments[6],
+            segments[7],
+        )),
+        length,
+    }
+}
+
+/// Физический выход публичного Direct: uplink и шлюз его маршрута по умолчанию.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "DirectExitDto")]
+pub(crate) struct DirectExit {
+    gateway: IpAddr,
+    ifindex: NonZeroU32,
+    ifname: InterfaceName,
+}
+impl DirectExit {
+    pub(crate) fn new(ifindex: u32, ifname: &str, gateway: IpAddr) -> Result<Self, PolicyError> {
+        if gateway.is_unspecified() || gateway.is_loopback() || gateway.is_multicast() {
+            return Err(PolicyError::Gateway);
+        }
+        if ifname.ends_with('*') {
+            return Err(PolicyError::Interface);
+        }
+        Ok(Self {
+            gateway,
+            ifindex: interface(ifindex)?,
+            ifname: InterfaceName::try_from(ifname.to_owned())?,
+        })
+    }
+}
+
+/// Публичный Direct worker: любой глобальный адрес, но только через шлюз
+/// uplink, только сокетами worker (uid и метка) и без DNS/DoT. Применяется,
+/// когда Direct ведёт к адресам, неизвестным заранее (правило по имени), или
+/// явных префиксов больше, чем вмещает точечный `BoundDirect`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "PublicDirectDto")]
+pub(crate) struct PublicDirect {
+    uid: NonZeroU32,
+    mark: NonZeroU32,
+    exits: Vec<DirectExit>,
+    /// Дополнительные закрытые префиксы сессии (WireGuard, приватные сети
+    /// политики), не покрытые `NON_PUBLIC_PREFIXES`.
+    protected: Vec<IpPrefix>,
+}
+impl PublicDirect {
+    pub(crate) fn new(
+        uid: u32,
+        mark: u32,
+        mut exits: Vec<DirectExit>,
+        protected: impl IntoIterator<Item = IpPrefix>,
+    ) -> Result<Self, PolicyError> {
+        if exits.is_empty() || exits.len() > MAX_BOUND_DIRECT {
+            return Err(PolicyError::Limit);
+        }
+        exits.sort_unstable();
+        exits.dedup();
+        let candidates: std::collections::BTreeSet<_> = protected.into_iter().collect();
+        // Канонический список не зависит от порядка и вложенных префиксов.
+        let protected: Vec<_> = candidates
+            .iter()
+            .copied()
+            .filter(|prefix| {
+                !NON_PUBLIC_PREFIXES
+                    .iter()
+                    .chain(candidates.iter().filter(|other| *other != prefix))
+                    .any(|cover| cover.length <= prefix.length && cover.contains(prefix.address))
+            })
+            .collect();
+        let public = Self {
+            uid: interface(uid)?,
+            mark: NonZeroU32::new(mark).ok_or(PolicyError::Mark)?,
+            exits,
+            protected,
+        };
+        if public.rule_count() > MAX_BOUND_DIRECT {
+            return Err(PolicyError::Limit);
+        }
+        Ok(public)
+    }
+
+    fn has_family(&self, ipv4: bool) -> bool {
+        self.exits.iter().any(|exit| exit.gateway.is_ipv4() == ipv4)
+    }
+
+    /// Закрытые префиксы только для семейств, у которых есть выход.
+    fn denied_prefixes(&self) -> impl Iterator<Item = IpPrefix> + '_ {
+        NON_PUBLIC_PREFIXES
+            .iter()
+            .chain(&self.protected)
+            .copied()
+            .filter(|prefix| self.has_family(prefix.address.is_ipv4()))
+    }
+
+    fn rule_count(&self) -> usize {
+        self.denied_prefixes().count() + PUBLIC_DIRECT_DENIED_PORTS.len() * 2 + self.exits.len() * 2
+    }
+
+    fn commands(&self, table: &str, commands: &mut Vec<Value>) {
+        let owner = [
+            meta("skuid", json!(self.uid.get())),
+            meta("mark", json!(self.mark.get())),
+        ];
+        // Порядок важен: drop не публичных назначений и DNS стоит раньше
+        // разрешения на любой адрес через шлюз.
+        for prefix in self.denied_prefixes() {
+            let mut expr = vec![destination(prefix.address, prefix.expression())];
+            expr.extend(owner.iter().cloned());
+            expr.push(json!({"drop": null}));
+            commands.push(rule(table, expr));
+        }
+        for protocol in [TransportProtocol::Tcp, TransportProtocol::Udp] {
+            let name = protocol.name();
+            for port in PUBLIC_DIRECT_DENIED_PORTS {
+                let mut expr = vec![
+                    meta("l4proto", json!(name)),
+                    compare(
+                        json!({"payload": {"protocol": name, "field": "dport"}}),
+                        json!(port),
+                    ),
+                ];
+                expr.extend(owner.iter().cloned());
+                expr.push(json!({"drop": null}));
+                commands.push(rule(table, expr));
+            }
+        }
+        for exit in &self.exits {
+            // Номер протокола, как у `BoundDirect`: так его выводит `nft -n -j list`.
+            for protocol in [IPPROTO_TCP, IPPROTO_UDP] {
+                let mut expr = vec![
+                    destination_not_equal(exit.gateway, exit.gateway),
+                    compare(
+                        json!({"rt":{"key":"nexthop","family":if exit.gateway.is_ipv4() {"ip"} else {"ip6"}}}),
+                        json!(exit.gateway.to_string()),
+                    ),
+                    meta("oif", json!(exit.ifindex.get())),
+                    meta("oifname", json!(String::from(exit.ifname))),
+                    meta("l4proto", json!(protocol)),
+                ];
+                expr.extend(owner.iter().cloned());
+                expr.push(json!({"accept": null}));
+                commands.push(rule(table, expr));
+            }
+        }
+    }
+}
+
 impl BoundTransport {
     pub fn new(
         destination: IpAddr,
@@ -482,8 +685,11 @@ pub struct PublicBlockPolicy {
     lan: Vec<LanException>,
     transport: Vec<BoundTransport>,
     bootstrap_dns: Vec<BoundTransport>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    bound_direct: Vec<BoundDirect>,
+    // Срез вместо Vec компенсирует место `public_direct` в PublicPolicyPhase.
+    #[serde(default, skip_serializing_if = "<[BoundDirect]>::is_empty")]
+    bound_direct: Box<[BoundDirect]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    public_direct: Option<Box<PublicDirect>>,
     link_control: Vec<NonZeroU32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     isolated_loopback: Option<IsolatedLoopback>,
@@ -644,6 +850,10 @@ impl PublicBlockPolicy {
             + self.isolated_loopback.map_or(0, |_| 6)
             + self.bound_direct.len() * 2
             + self
+                .public_direct
+                .as_ref()
+                .map_or(0, |public| public.rule_count())
+            + self
                 .resolver_tls
                 .as_ref()
                 .map_or(0, |tls| tls.endpoints.len() * 2)
@@ -672,6 +882,9 @@ impl PublicBlockPolicy {
         if !entries.is_empty() && self.tun_ifindex.is_none() {
             return Err(PolicyError::Interface);
         }
+        if !entries.is_empty() && self.public_direct.is_some() {
+            return Err(PolicyError::DirectMode);
+        }
         let loopback = InterfaceName::try_from("lo".to_owned())?;
         if entries.iter().any(|entry| {
             entry.ifindex == self.loopback_ifindex
@@ -693,7 +906,45 @@ impl PublicBlockPolicy {
         }
         entries.sort_unstable();
         entries.dedup();
-        self.bound_direct = entries;
+        self.bound_direct = entries.into_boxed_slice();
+        Ok(self)
+    }
+
+    /// Публичный Direct заменяет точечные префиксы. Пересечение с приватными
+    /// маршрутами не проверяется: их drop стоит раньше в цепочке, а сам режим
+    /// дополнительно сбрасывает не публичные назначения worker.
+    pub(crate) fn with_public_direct(
+        mut self,
+        public: Option<PublicDirect>,
+    ) -> Result<Self, PolicyError> {
+        let Some(public) = public else {
+            self.public_direct = None;
+            return Ok(self);
+        };
+        if self.tun_ifindex.is_none() {
+            return Err(PolicyError::Interface);
+        }
+        if !self.bound_direct.is_empty() {
+            return Err(PolicyError::DirectMode);
+        }
+        let loopback = InterfaceName::try_from("lo".to_owned())?;
+        if public.exits.iter().any(|exit| {
+            exit.ifindex == self.loopback_ifindex
+                || exit.ifname == loopback
+                || self.tun_ifindex == Some(exit.ifindex)
+        }) {
+            return Err(PolicyError::Interface);
+        }
+        let used = self.exception_count()
+            - self
+                .public_direct
+                .as_ref()
+                .map_or(0, |current| current.rule_count())
+            + public.rule_count();
+        if used > MAX_EXCEPTIONS {
+            return Err(PolicyError::Limit);
+        }
+        self.public_direct = Some(Box::new(public));
         Ok(self)
     }
 
@@ -723,7 +974,8 @@ impl PublicBlockPolicy {
         )?
         .with_link_control(self.link_control.iter().map(|i| i.get()).collect())?
         .with_isolated_loopback_config(self.isolated_loopback)?
-        .with_bound_direct(self.bound_direct.clone())?
+        .with_bound_direct(self.bound_direct.to_vec())?
+        .with_public_direct(self.public_direct.as_deref().cloned())?
         .with_dhcp_renewal_anchor(self.dhcp_renewal_anchor)?
         .with_dhcp_rule_config(self.dhcp_rules().to_vec())?
         .with_dhcpcd_route(self.dhcpcd_route)?
@@ -780,7 +1032,8 @@ impl PublicBlockPolicy {
             lan,
             transport,
             bootstrap_dns,
-            bound_direct: Vec::new(),
+            bound_direct: Box::default(),
+            public_direct: None,
             link_control: Vec::new(),
             isolated_loopback: None,
             dhcp_renewal_anchor: false,
@@ -1361,6 +1614,9 @@ impl PublicBlockPolicy {
                 ));
             }
         }
+        if let Some(public) = &self.public_direct {
+            public.commands(table_name, &mut commands);
+        }
         for exception in &self.lan {
             commands.push(rule(
                 table_name,
@@ -1460,6 +1716,35 @@ impl TryFrom<BoundDirectDto> for BoundDirect {
         )
     }
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DirectExitDto {
+    gateway: IpAddr,
+    ifindex: u32,
+    ifname: String,
+}
+impl TryFrom<DirectExitDto> for DirectExit {
+    type Error = PolicyError;
+
+    fn try_from(value: DirectExitDto) -> Result<Self, Self::Error> {
+        Self::new(value.ifindex, &value.ifname, value.gateway)
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublicDirectDto {
+    uid: u32,
+    mark: u32,
+    exits: Vec<DirectExit>,
+    protected: Vec<IpPrefix>,
+}
+impl TryFrom<PublicDirectDto> for PublicDirect {
+    type Error = PolicyError;
+
+    fn try_from(value: PublicDirectDto) -> Result<Self, Self::Error> {
+        Self::new(value.uid, value.mark, value.exits, value.protected)
+    }
+}
 impl TryFrom<BoundTransportDto> for BoundTransport {
     type Error = PolicyError;
     fn try_from(value: BoundTransportDto) -> Result<Self, Self::Error> {
@@ -1484,6 +1769,8 @@ struct PublicBlockPolicyDto {
     bootstrap_dns: Vec<BoundTransport>,
     #[serde(default)]
     bound_direct: Vec<BoundDirect>,
+    #[serde(default)]
+    public_direct: Option<PublicDirect>,
     link_control: Vec<u32>,
     #[serde(default)]
     isolated_loopback: Option<IsolatedLoopback>,
@@ -1512,6 +1799,7 @@ impl TryFrom<PublicBlockPolicyDto> for PublicBlockPolicy {
         .with_link_control(value.link_control)?
         .with_isolated_loopback_config(value.isolated_loopback)?
         .with_bound_direct(value.bound_direct)?
+        .with_public_direct(value.public_direct)?
         .with_dhcp_renewal_anchor(value.dhcp_renewal_anchor)?
         .with_dhcp_rule_config(match value.dhcp_renewal_rule {
             None => Vec::new(),
@@ -2051,6 +2339,310 @@ mod tests {
             assert!(BoundDirect::new(v4, 2, "enp1s0", 987, 11, invalid.parse().unwrap()).is_err());
         }
     }
+    fn public_direct(exits: &[(&str, u32, &str)], protected: &[(&str, u8)]) -> PublicDirect {
+        PublicDirect::new(
+            987,
+            11,
+            exits
+                .iter()
+                .map(|(gateway, index, name)| {
+                    DirectExit::new(*index, name, gateway.parse().unwrap()).unwrap()
+                })
+                .collect(),
+            protected
+                .iter()
+                .map(|(address, length)| prefix(address, *length)),
+        )
+        .expect("Тестовый публичный Direct")
+    }
+
+    fn verdict(command: &Value) -> &str {
+        let expr = command["add"]["rule"]["expr"].as_array().unwrap();
+        expr.last()
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .keys()
+            .next()
+            .unwrap()
+    }
+
+    fn owned_by_worker(command: &Value) -> bool {
+        let expr = command["add"]["rule"]["expr"].as_array().unwrap();
+        expr.contains(&meta("skuid", json!(987))) && expr.contains(&meta("mark", json!(11)))
+    }
+
+    #[test]
+    fn non_public_prefixes_are_canonical() {
+        for entry in NON_PUBLIC_PREFIXES {
+            assert_eq!(IpPrefix::new(entry.address, entry.length), Ok(entry));
+        }
+        for (pool, length) in crate::managed_network::FAKE_POOLS {
+            assert!(
+                NON_PUBLIC_PREFIXES
+                    .iter()
+                    .any(|cover| cover.length <= length && cover.contains(pool)),
+                "Fake-пул {pool}/{length} должен быть закрыт"
+            );
+        }
+    }
+
+    #[test]
+    fn public_direct_drops_non_public_and_dns_before_gateway_accept() {
+        let vpn = PrivateRoute::bound(prefix("10.42.1.0", 24), 7, "wg0").unwrap();
+        let public = public_direct(
+            &[("192.0.2.1", 2, "enp1s0"), ("fe80::1", 2, "enp1s0")],
+            &[("45.0.0.0", 24), ("10.8.0.0", 24), ("45.0.0.0", 16)],
+        );
+        // Вложенные и уже закрытые префиксы не дублируются.
+        assert_eq!(public.protected, vec![prefix("45.0.0.0", 16)]);
+        let block = policy(vec![vpn], vec![], vec![])
+            .with_public_direct(Some(public.clone()))
+            .unwrap();
+        let commands = block.commands("fixture");
+        let rules: Vec<_> = commands
+            .iter()
+            .filter(|command| command.pointer("/add/rule").is_some())
+            .collect();
+        let private_drop = rules
+            .iter()
+            .position(|rule| {
+                verdict(rule) == "drop"
+                    && rule["add"]["rule"]["expr"][1]
+                        == destination(
+                            "10.42.1.0".parse().unwrap(),
+                            prefix("10.42.1.0", 24).expression(),
+                        )
+            })
+            .unwrap();
+        let worker: Vec<_> = rules
+            .iter()
+            .enumerate()
+            .filter(|(_, rule)| owned_by_worker(rule))
+            .collect();
+        let denied = NON_PUBLIC_PREFIXES.len() + 1;
+        assert_eq!(worker.len(), denied + 4 + 4);
+        assert_eq!(public.rule_count(), worker.len());
+        // Приватные маршруты VPN стоят раньше всего публичного режима.
+        assert!(private_drop < worker[0].0);
+        // Сначала все drop, затем только accept через шлюз; затем TUN.
+        assert!(
+            worker[..denied + 4]
+                .iter()
+                .all(|(_, rule)| verdict(rule) == "drop")
+        );
+        assert!(
+            worker[denied + 4..]
+                .iter()
+                .all(|(_, rule)| verdict(rule) == "accept")
+        );
+        let last_worker = worker.last().unwrap().0;
+        assert_eq!(rules.len(), last_worker + 2);
+        assert_eq!(
+            rules[last_worker + 1]["add"]["rule"]["expr"],
+            json!([meta("oif", json!(8)), {"accept": null}])
+        );
+        // Последовательные индексы: между drop и accept нет чужих правил.
+        assert!(worker.windows(2).all(|pair| pair[1].0 == pair[0].0 + 1));
+        let expr = |index: usize| worker[index].1["add"]["rule"]["expr"].as_array().unwrap();
+        assert_eq!(
+            expr(0),
+            &vec![
+                meta("nfproto", json!("ipv4")),
+                destination(
+                    "0.0.0.0".parse().unwrap(),
+                    prefix("0.0.0.0", 8).expression()
+                ),
+                meta("skuid", json!(987)),
+                meta("mark", json!(11)),
+                json!({"drop": null}),
+            ]
+        );
+        assert!(worker[..denied].iter().any(|(_, rule)| {
+            rule["add"]["rule"]["expr"][1]
+                == destination(
+                    "45.0.0.0".parse().unwrap(),
+                    prefix("45.0.0.0", 16).expression(),
+                )
+        }));
+        assert_eq!(
+            expr(denied),
+            &vec![
+                meta("l4proto", json!("tcp")),
+                compare(
+                    json!({"payload": {"protocol": "tcp", "field": "dport"}}),
+                    json!(53)
+                ),
+                meta("skuid", json!(987)),
+                meta("mark", json!(11)),
+                json!({"drop": null}),
+            ]
+        );
+        assert_eq!(
+            expr(denied + 3)[1],
+            compare(
+                json!({"payload": {"protocol": "udp", "field": "dport"}}),
+                json!(853)
+            )
+        );
+        assert_eq!(
+            expr(denied + 4),
+            &vec![
+                meta("nfproto", json!("ipv4")),
+                json!({"match":{"op":"!=","left":{"payload":{"protocol":"ip","field":"daddr"}},"right":"192.0.2.1"}}),
+                compare(
+                    json!({"rt":{"key":"nexthop","family":"ip"}}),
+                    json!("192.0.2.1")
+                ),
+                meta("oif", json!(2)),
+                meta("oifname", json!("enp1s0")),
+                meta("l4proto", json!(IPPROTO_TCP)),
+                meta("skuid", json!(987)),
+                meta("mark", json!(11)),
+                json!({"accept": null}),
+            ]
+        );
+        assert_eq!(expr(denied + 7)[0], meta("nfproto", json!("ipv6")));
+        assert_eq!(
+            expr(denied + 7)[2],
+            compare(
+                json!({"rt":{"key":"nexthop","family":"ip6"}}),
+                json!("fe80::1")
+            )
+        );
+        // Ни одного правила с адресом назначения 0.0.0.0/0 или ::/0.
+        assert!(!commands.iter().any(|command| {
+            command
+                .pointer("/add/rule/expr")
+                .and_then(Value::as_array)
+                .is_some_and(|expr| {
+                    expr.iter()
+                        .any(|item| item.pointer("/match/right/prefix/len") == Some(&json!(0)))
+                })
+        }));
+
+        // Без IPv6 выхода IPv6 drop не нужны: нет и разрешения.
+        let ipv4_only = public_direct(&[("192.0.2.1", 2, "enp1s0")], &[]);
+        let v4_denied = NON_PUBLIC_PREFIXES
+            .iter()
+            .filter(|prefix| prefix.address.is_ipv4())
+            .count();
+        assert_eq!(ipv4_only.rule_count(), v4_denied + 4 + 2);
+    }
+
+    #[test]
+    fn public_direct_is_serialized_preserved_and_exclusive_with_bound_direct() {
+        let public = public_direct(&[("192.0.2.1", 2, "enp1s0")], &[("45.0.0.0", 24)]);
+        let base = policy(vec![], vec![], vec![]);
+        let block = base
+            .clone()
+            .with_public_direct(Some(public.clone()))
+            .unwrap();
+        assert_ne!(block.digest(), base.digest());
+        // Без публичного режима поле не сериализуется и не меняет digest.
+        assert!(
+            serde_json::to_value(&base)
+                .unwrap()
+                .get("public_direct")
+                .is_none()
+        );
+        let encoded = serde_json::to_value(&block).unwrap();
+        assert_eq!(
+            encoded["public_direct"],
+            json!({"uid":987,"mark":11,
+                "exits":[{"gateway":"192.0.2.1","ifindex":2,"ifname":"enp1s0"}],
+                "protected":[{"address":"45.0.0.0","length":24}]})
+        );
+        let restored: PublicBlockPolicy = serde_json::from_value(encoded.clone()).unwrap();
+        assert_eq!(restored, block);
+        assert_eq!(restored.digest(), block.digest());
+        for (field, value) in [
+            ("uid", json!(0)),
+            ("mark", json!(0)),
+            ("exits", json!([])),
+            ("unknown", json!(true)),
+        ] {
+            let mut invalid = encoded.clone();
+            invalid["public_direct"][field] = value;
+            assert!(serde_json::from_value::<PublicBlockPolicy>(invalid).is_err());
+        }
+        let updated = block
+            .with_additional_transport(&[endpoint("203.0.113.4")])
+            .unwrap();
+        assert_eq!(updated.public_direct, block.public_direct);
+
+        let bound = direct(prefix("192.0.2.0", 24), 2, "enp1s0");
+        assert_eq!(
+            block.clone().with_bound_direct(vec![bound]),
+            Err(PolicyError::DirectMode)
+        );
+        assert_eq!(
+            base.clone()
+                .with_bound_direct(vec![bound])
+                .unwrap()
+                .with_public_direct(Some(public.clone())),
+            Err(PolicyError::DirectMode)
+        );
+        let mut both = encoded;
+        both["bound_direct"] = serde_json::to_value(vec![bound]).unwrap();
+        assert!(serde_json::from_value::<PublicBlockPolicy>(both).is_err());
+        assert_eq!(block.with_public_direct(None).unwrap(), base);
+    }
+
+    #[test]
+    fn public_direct_requires_tun_and_physical_exit() {
+        let public = |index, name| public_direct(&[("192.0.2.1", index, name)], &[]);
+        assert_eq!(
+            PublicBlockPolicy::new(1, None, vec![], vec![], vec![], vec![])
+                .unwrap()
+                .with_public_direct(Some(public(2, "enp1s0"))),
+            Err(PolicyError::Interface)
+        );
+        for (index, name) in [(1, "enp1s0"), (3, "lo"), (8, "tun0")] {
+            assert_eq!(
+                policy(vec![], vec![], vec![]).with_public_direct(Some(public(index, name))),
+                Err(PolicyError::Interface)
+            );
+        }
+        assert_eq!(
+            PublicDirect::new(987, 11, vec![], []),
+            Err(PolicyError::Limit)
+        );
+        let exit = DirectExit::new(2, "enp1s0", "192.0.2.1".parse().unwrap()).unwrap();
+        assert_eq!(
+            PublicDirect::new(0, 11, vec![exit], []),
+            Err(PolicyError::Interface)
+        );
+        assert_eq!(
+            PublicDirect::new(987, 0, vec![exit], []),
+            Err(PolicyError::Mark)
+        );
+        for gateway in ["0.0.0.0", "127.0.0.1", "224.0.0.1", "::", "::1", "ff02::1"] {
+            assert_eq!(
+                DirectExit::new(2, "enp1s0", gateway.parse().unwrap()),
+                Err(PolicyError::Gateway)
+            );
+        }
+        assert_eq!(
+            DirectExit::new(2, "enp1s0*", "192.0.2.1".parse().unwrap()),
+            Err(PolicyError::Interface)
+        );
+        let too_many: Vec<_> = (0..MAX_BOUND_DIRECT)
+            .map(|index| (format!("45.{index}.0.0"), 16))
+            .collect();
+        assert_eq!(
+            PublicDirect::new(
+                987,
+                11,
+                vec![exit],
+                too_many
+                    .iter()
+                    .map(|(address, length)| prefix(address, *length))
+            ),
+            Err(PolicyError::Limit)
+        );
+    }
+
     #[test]
     fn bound_identity_is_additive_and_legacy_codec_stays_canonical() {
         let legacy = PrivateRoute::new(prefix("10.42.1.0", 24), Some(27)).unwrap();

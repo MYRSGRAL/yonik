@@ -617,7 +617,12 @@ fn render_match(
             Ok(())
         }
         "meta nfproto" => keyword(script, right, &["ipv4", "ipv6"]),
-        "meta l4proto" => keyword(script, right, &["tcp", "udp", "ipv6-icmp"]),
+        // Direct-правила задают протокол номером: так его выводит `nft -n`.
+        "meta l4proto" => match right.as_u64() {
+            Some(6) => keyword(script, &Value::from("tcp"), &["tcp"]),
+            Some(17) => keyword(script, &Value::from("udp"), &["udp"]),
+            _ => keyword(script, right, &["tcp", "udp", "ipv6-icmp"]),
+        },
         "meta oifname" => {
             let name = text(right)?;
             require(safe_ifname(name))?;

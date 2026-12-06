@@ -35,6 +35,42 @@ pub fn full_profile_preflight(mode: FullProfileMode) -> Result<(), HostError> {
         }
     }
 }
+/// L4, которым ядро идёт к прокси в System. Маршрут и защита helper
+/// строятся только для него; `None` — сервер в System не поддерживается.
+pub fn system_proxy_transport(
+    server: &yonik_import::ParsedServer,
+) -> Option<crate::TransportProtocol> {
+    use yonik_import::{Protocol, Transport};
+    // Буквальный адрес прокси должен быть маршрутизируемым одноадресным.
+    if let Ok(address) = server.endpoint().host().parse::<std::net::IpAddr>() {
+        if !valid_proxy_ip(address) {
+            return None;
+        }
+    }
+    match (server.protocol(), server.transport()) {
+        // XHTTP с ALPN ровно h3 идёт поверх QUIC, а не TCP.
+        (Protocol::Vless | Protocol::Vmess | Protocol::Trojan, Transport::Xhttp)
+            if server.alpn_is_only_h3() =>
+        {
+            None
+        }
+        (
+            Protocol::Vless | Protocol::Vmess | Protocol::Trojan,
+            Transport::Tcp | Transport::WebSocket | Transport::Grpc | Transport::Xhttp,
+        ) => Some(crate::TransportProtocol::Tcp),
+        (Protocol::Hysteria2, Transport::Quic) => Some(crate::TransportProtocol::Udp),
+        _ => None,
+    }
+}
+
+pub(crate) fn valid_proxy_ip(address: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    !(address.is_unspecified()
+        || address.is_loopback()
+        || address.is_multicast()
+        || matches!(address, IpAddr::V4(ip) if ip.is_broadcast() || ip.is_link_local())
+        || matches!(address, IpAddr::V6(ip) if ip.is_unicast_link_local() || ip.to_ipv4().is_some()))
+}
 /// DATA selected-subset check; installed image/source проверяются в prepare.
 pub fn full_profile_plan_preflight(
     mode: FullProfileMode,

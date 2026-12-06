@@ -1130,12 +1130,11 @@ fn xray_json_auto_import_exposes_profiles_only_after_review() {
     let rejected = app.wait(|v| v["error"] == "profile_unavailable");
     assert!(rejected["selected_profile"].is_null());
     app.send(json!({"command":"select_catalog","kind":"xray","id":profile["id"],"page":imported["catalog_page"]}));
-    let selected = app.wait(|v| v["selected_kind"] == "xray");
+    // Полный профиль вне узкого плана подключается сервером-кандидатом.
+    let selected = app.wait(|v| v["selected_kind"] == "xray_servers");
     assert_eq!(selected["selected_profile"], profile["id"]);
     assert!(selected["error"].is_null());
-    assert_eq!(selected["can_connect"], false);
-    app.send(json!({"command":"connect"}));
-    app.wait(|v| v["error"] == "profile_unavailable" && v["can_stop"] == false);
+    assert_eq!(selected["can_connect"], true);
     app.close();
     server.join().expect("fixture");
     assert!(

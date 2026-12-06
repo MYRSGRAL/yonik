@@ -99,10 +99,11 @@ out of argv, logs, screenshots and bug reports.
    addresses only for trusted sources. **Device ID** is off by default; enabling
    sends a random stable ID for that subscription, not a hardware ID. Device-limit
    errors never generate a new ID.
-2. In **Review import**, inspect accepted/rejected/flagged counts, issue pages and
-   the JSON warning. Approve only trusted sources. **Save profiles** approves the
-   report; **Discard import** preserves the previous snapshot. Source JSON
-   routes/DNS/inbounds do not become your network settings.
+2. Recognized profiles are saved right away, without a confirmation window. The
+   status line shows **Added N** or **Added N, skipped M**; unrecognized records
+   are skipped. If nothing is recognized, an error is shown and nothing is saved.
+   Add only trusted sources. Source JSON routes/DNS/inbounds do not become your
+   network settings.
 3. Select a server, return home and press the central button. Import support for a
    protocol does not imply engine support for every parameter: incompatibility
    fails explicitly instead of silently weakening TLS.
@@ -115,8 +116,9 @@ out of argv, logs, screenshots and bug reports.
    removes its servers from this device.
 
 The add dialog also accepts local text or a file up to 8 MiB; manual entry is
-available. Review the report and create the requested encrypted backup before
-the first local save. Local sources do not download or refresh from the network.
+available. The first local save requires an encrypted backup: create it in the
+import window beforehand, or use **Create backup…** next to the save error, after
+which saving is retried automatically. Local sources do not download or refresh from the network.
 For offline analysis of a subscription body (URI/Base64/supported JSON), use stdin,
 keeping the original file private and outside git:
 

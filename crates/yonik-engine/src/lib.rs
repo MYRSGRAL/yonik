@@ -1,6 +1,7 @@
 //! Строгий компилятор одного proxy outbound. Не запускает ядро и не меняет сеть.
 
 mod dns;
+mod finalmask;
 pub mod native_profile;
 pub use dns::{DnsContract, DnsMode, compile_native_dns, compile_policy_with_dns};
 mod options;
@@ -77,6 +78,9 @@ pub struct CompiledConfig {
     probe_port: NonZeroU16,
     local_http_port: Option<NonZeroU16>,
     probe_access: ProbeAccess,
+    /// Сколько последних правил маршрутизации — правила пользователя,
+    /// пресета и действие по умолчанию (0 без политики).
+    policy_rules: usize,
 }
 impl CompiledConfig {
     /// Только LocalSocks host вызывает это перед config-check; SystemTUN/worker не меняются.
@@ -168,6 +172,7 @@ fn compile_server(
         probe_port: port,
         local_http_port: None,
         probe_access: ProbeAccess::default(),
+        policy_rules: 0,
     })
 }
 
@@ -286,6 +291,9 @@ fn xray_outbound(server: &ParsedServer, options: &Options) -> Result<Value, Comp
             if !options.flow.is_empty() {
                 tls["minVersion"] = json!("1.3");
             }
+            if !options.pinned_peer_cert_sha256.is_empty() {
+                tls["pinnedPeerCertSha256"] = json!(options.pinned_peer_cert_sha256);
+            }
             stream["tlsSettings"] = tls;
         }
         Security::Reality => {
@@ -318,6 +326,9 @@ fn xray_outbound(server: &ParsedServer, options: &Options) -> Result<Value, Comp
             stream["hysteriaSettings"] = json!({"version":2,"auth":auth.expose()});
         }
         _ => {}
+    }
+    if let Some(mask) = &options.finalmask {
+        stream["finalmask"] = mask.clone();
     }
     let mut outbound =
         json!({"tag":"proxy","protocol":protocol,"settings":settings,"streamSettings":stream});
@@ -408,3 +419,56 @@ pub mod transport;
 pub mod dns_policy_plan;
 
 pub mod fake_dns;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn server(uri: &str) -> ParsedServer {
+        let mut report = yonik_import::import_bytes(uri.as_bytes().to_vec()).unwrap();
+        assert!(report.issues.is_empty());
+        report.servers.remove(0)
+    }
+
+    #[test]
+    fn xray_outbound_carries_finalmask_and_pin_into_system_tun() {
+        let mask = serde_json::json!({"tcp":[{"type":"fragment","settings":{"packets":"tlshello","length":"10-20"}}]});
+        let pin = "ab".repeat(32);
+        let server = server(
+            "vless://00112233-4455-6677-8899-aabbccddeeff@192.0.2.10:443?security=tls&sni=edge.example&type=grpc&serviceName=svc",
+        );
+        let mut options = options::validate(&server, Engine::Xray, false).unwrap();
+        options.finalmask = Some(mask.clone());
+        options.pinned_peer_cert_sha256 = pin.clone();
+        let outbound = xray_outbound(&server, &options).unwrap();
+        let stream = &outbound["streamSettings"];
+        assert_eq!(stream["finalmask"], mask);
+        assert_eq!(stream["tlsSettings"]["pinnedPeerCertSha256"], pin);
+        assert_eq!(stream["grpcSettings"]["serviceName"], "svc");
+
+        // TUN добавляет sockopt.mark поверх того же streamSettings.
+        let port = NonZeroU16::new(10808).unwrap();
+        let mut config = compile(&server, Engine::Xray, port).unwrap();
+        config.value["outbounds"][0] = outbound;
+        let tun = SystemTun::new(1, 1500, 99, vec!["198.18.0.1/30".parse().unwrap()]).unwrap();
+        let config = system_tun::attach(config, &tun).unwrap();
+        let stream = &config.value["outbounds"][0]["streamSettings"];
+        assert_eq!(stream["finalmask"], mask);
+        assert_eq!(stream["sockopt"]["mark"], 99);
+    }
+
+    #[test]
+    fn outbound_without_fm_has_no_finalmask() {
+        let server = server(
+            "vless://00112233-4455-6677-8899-aabbccddeeff@192.0.2.10:443?security=tls&sni=edge.example",
+        );
+        let options = options::validate(&server, Engine::Xray, false).unwrap();
+        let outbound = xray_outbound(&server, &options).unwrap();
+        assert!(outbound["streamSettings"].get("finalmask").is_none());
+        assert!(
+            outbound["streamSettings"]["tlsSettings"]
+                .get("pinnedPeerCertSha256")
+                .is_none()
+        );
+    }
+}

@@ -6,6 +6,7 @@ use percent_encoding::percent_decode_str;
 use std::{collections::BTreeMap, net::IpAddr};
 use url::{Host, Url};
 
+const HYSTERIA2_QUERY_KEYS: &[&str] = &["sni", "fp", "alpn", "pinSHA256", "fm"];
 const QUERY_KEYS: &[&str] = &[
     "encryption",
     "flow",
@@ -28,6 +29,7 @@ const QUERY_KEYS: &[&str] = &[
     "spx",
     "packetEncoding",
     "allowInsecure",
+    "fm",
 ];
 
 fn component(text: &str, field: Field) -> Result<String, RecordError> {
@@ -344,7 +346,10 @@ fn hysteria2(text: &str, body: &str) -> Result<ParsedServer, RecordError> {
     let credentials = Credentials::Password(credential(&auth)?);
     let parameters = query(&value)?;
     let mut flags = Vec::new();
-    if parameters.keys().any(|key| key != "sni") {
+    if parameters
+        .keys()
+        .any(|key| !HYSTERIA2_QUERY_KEYS.contains(&key.as_str()))
+    {
         flags.push(ReviewFlag::UnknownParameter);
     }
     if !matches!(value.path(), "" | "/") {

@@ -212,6 +212,7 @@ pub(super) fn emit(
         probe_port: runtime.probe_port,
         local_http_port: http_port,
         probe_access: ProbeAccess::native(auth),
+        policy_rules: 0,
     };
     if system {
         config = crate::system_tun::attach(config, runtime.tun.as_ref().ok_or(Error::Ownership)?)

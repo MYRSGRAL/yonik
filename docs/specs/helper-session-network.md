@@ -42,6 +42,10 @@ Journal IDs сессии — 16…22: TUN, IPv4/IPv6 адреса, два defaul
 1. Host проверяет авторизацию, generation/context и свежую внешнюю topology.
 2. `configure` создаёт TUN, настройки link, адреса и маршруты, без RPDB capture.
 3. Host готовит nft-защиту и подтверждает transport escape с правильным worker UID.
+   Direct-правила политики добавляют прямой выход worker: точечный `BoundDirect`
+   или публичный `PublicDirect` через шлюз по умолчанию с закрытыми LAN,
+   приватными сетями, WireGuard и DNS/DoT
+   ([правила и цена модели](helper-public-block.md#прямой-выход-worker-direct)).
 4. `capture` устанавливает правила обеих семей. Подтверждены должны быть все
    семь точных записей; старый Confirmed с pending reconciliation не принимается.
 5. Host запускает worker и отдельно проверяет cgroup, endpoint, readiness и DNS.

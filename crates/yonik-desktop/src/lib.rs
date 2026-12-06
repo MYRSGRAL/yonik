@@ -8,6 +8,9 @@ mod backend;
 pub use backend::{DesktopError, DesktopHost, HostConfig};
 
 #[cfg(target_os = "linux")]
+mod full_profile_servers;
+
+#[cfg(target_os = "linux")]
 mod preferences;
 
 pub mod editor;

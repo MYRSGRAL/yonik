@@ -21,7 +21,10 @@ use crate::{
     RouteQuery,
     managed_network::{
         PublicPolicyPhase, QuarantineIntent, Resource, Scope,
-        firewall::{BoundDirect, MAX_BOUND_DIRECT, PrivateRoute, ResolverTls, prefixes_overlap},
+        firewall::{
+            BoundDirect, DirectExit, MAX_BOUND_DIRECT, PrivateRoute, PublicDirect, ResolverTls,
+            prefixes_overlap,
+        },
         tun::TunExecutor,
     },
     network::{
@@ -388,7 +391,7 @@ pub(super) struct SessionArtifact {
     peer: Option<Arc<crate::attribution::PeerProcess>>,
     memory: ByteLease,
     native_owner_stamp: Option<native_owner::NativeArtifactStamp>,
-    direct_egress: Vec<BoundDirect>,
+    direct_egress: DirectEgress,
     fake_dns: Option<Arc<PreparedFakeDns>>,
     resolver_tls: Option<ResolvedTlsEgress>,
     bootstrap: Option<BootstrapAddress>,
@@ -1151,33 +1154,13 @@ fn endpoint(
     server: &yonik_import::ParsedServer,
 ) -> Result<(Option<IpAddr>, crate::TransportProtocol), ServiceError> {
     let address = server.endpoint().host().parse().ok();
-    if address.is_some_and(|ip| !valid_proxy_ip(ip)) {
+    if address.is_some_and(|ip| !crate::host::valid_proxy_ip(ip)) {
         return Err(ServiceError::Unsupported);
     }
-    if !matches!(
-        server.protocol(),
-        yonik_import::Protocol::Vless
-            | yonik_import::Protocol::Vmess
-            | yonik_import::Protocol::Trojan
-    ) || !matches!(
-        server.transport(),
-        yonik_import::Transport::Tcp
-            | yonik_import::Transport::WebSocket
-            | yonik_import::Transport::Grpc
-            | yonik_import::Transport::Xhttp
-    ) {
-        return Err(ServiceError::Unsupported);
-    }
-    Ok((address, crate::TransportProtocol::Tcp))
+    let protocol = crate::system_proxy_transport(server).ok_or(ServiceError::Unsupported)?;
+    Ok((address, protocol))
 }
 
-fn valid_proxy_ip(address: IpAddr) -> bool {
-    !(address.is_unspecified()
-        || address.is_loopback()
-        || address.is_multicast()
-        || matches!(address, IpAddr::V4(ip) if ip.is_broadcast() || ip.is_link_local())
-        || matches!(address, IpAddr::V6(ip) if ip.is_unicast_link_local() || ip.to_ipv4().is_some()))
-}
 fn checked_route(route: &KernelRoute, owner: Ownership, table: u32) -> Result<u32, ServiceError> {
     if (route.namespace.device, route.namespace.inode) != owner.namespace()
         || route.kind != RouteKind::Unicast
@@ -1212,34 +1195,55 @@ fn checked_route(route: &KernelRoute, owner: Ownership, table: u32) -> Result<u3
         .ok_or(ServiceError::Unsupported)
 }
 
-fn bound_literal_direct(
+/// Прямой выход worker в физическую сеть для Direct-правил политики.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum DirectEgress {
+    /// Точечные префиксы Direct через проверенные шлюзы (пусто — без Direct).
+    Bound(Vec<BoundDirect>),
+    /// Любой публичный адрес через шлюз uplink; приватные сети и DNS закрыты.
+    Public(PublicDirect),
+}
+
+impl Default for DirectEgress {
+    fn default() -> Self {
+        Self::Bound(Vec::new())
+    }
+}
+
+/// Direct по имени из sniffing ведёт к произвольному публичному IP, поэтому
+/// точечных `BoundDirect` для него недостаточно.
+fn has_named_direct(policy: &yonik_engine::policy_wire::SystemPolicy) -> bool {
+    policy
+        .policy()
+        .user_rules
+        .iter()
+        .chain(&policy.policy().preset_rules)
+        .any(|rule| {
+            rule.enabled
+                && rule.action == yonik_engine::resource_bundle::Action::Direct
+                && !rule.conditions.domains.is_empty()
+        })
+}
+
+/// Выбор режима: точечный, пока Direct сводится к явным префиксам и они
+/// помещаются в `MAX_BOUND_DIRECT`; иначе публичный выход worker.
+fn direct_egress(
     policy: &yonik_engine::policy_wire::SystemPolicy,
     baseline: &LinuxTopology,
     worker_uid: u32,
     mark: u32,
     fake_dns: bool,
-) -> Result<Vec<BoundDirect>, ServiceError> {
-    let mut prefixes = BTreeSet::new();
-    for (address, length) in policy.enabled_direct_prefixes() {
-        prefixes.insert((address, length));
-        if prefixes.len() > MAX_BOUND_DIRECT {
-            return Err(ServiceError::Unsupported);
+) -> Result<DirectEgress, ServiceError> {
+    if !has_named_direct(policy) {
+        if let Some(bound) = bound_literal_direct(policy, baseline, worker_uid, mark, fake_dns)? {
+            return Ok(DirectEgress::Bound(bound));
         }
     }
-    if prefixes.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut protected = BTreeSet::new();
-    if !fake_dns {
-        protected.extend(session_fake_dns::wireguard_prefixes(baseline)?.into_keys());
-        for private in &policy.policy().private_networks {
-            let cidr = &private.network;
-            let prefix = IpPrefix::new(cidr.network(), cidr.prefix_len())
-                .map_err(|_| ServiceError::Unsupported)?;
-            protected.insert(prefix);
-        }
-    }
-    let uplinks: HashMap<_, _> = baseline
+    public_direct(policy, baseline, worker_uid, mark).map(DirectEgress::Public)
+}
+
+fn physical_uplinks(baseline: &LinuxTopology) -> HashMap<u32, &[u8]> {
+    baseline
         .links
         .iter()
         .filter(|link| {
@@ -1253,8 +1257,60 @@ fn bound_literal_direct(
                     )
                 )
         })
-        .map(|link| (link.index, &link.name))
-        .collect();
+        .map(|link| (link.index, link.name.as_slice()))
+        .collect()
+}
+
+/// Шлюзы маршрута через проверенные uplink с именем интерфейса.
+fn route_gateways<'a>(
+    route: &'a crate::LinuxRoute,
+    uplinks: &'a HashMap<u32, &'a [u8]>,
+) -> impl Iterator<Item = Result<(u32, &'a str, IpAddr), ServiceError>> + 'a {
+    route
+        .output_interface
+        .zip(route.gateway)
+        .into_iter()
+        .chain(
+            route
+                .multipath
+                .iter()
+                .filter_map(|hop| hop.gateway.map(|gateway| (hop.output_interface, gateway))),
+        )
+        .filter_map(|(index, gateway)| {
+            let name = uplinks.get(&index)?;
+            Some(
+                std::str::from_utf8(name)
+                    .map(|name| (index, name, gateway))
+                    .map_err(|_| ServiceError::Unsupported),
+            )
+        })
+}
+
+/// `None` означает, что явных префиксов или выходов больше, чем вмещает
+/// точечный режим; тогда выбирается публичный.
+fn bound_literal_direct(
+    policy: &yonik_engine::policy_wire::SystemPolicy,
+    baseline: &LinuxTopology,
+    worker_uid: u32,
+    mark: u32,
+    fake_dns: bool,
+) -> Result<Option<Vec<BoundDirect>>, ServiceError> {
+    let mut prefixes = BTreeSet::new();
+    for (address, length) in policy.enabled_direct_prefixes() {
+        prefixes.insert((address, length));
+        if prefixes.len() > MAX_BOUND_DIRECT {
+            return Ok(None);
+        }
+    }
+    if prefixes.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    let mut protected = BTreeSet::new();
+    if !fake_dns {
+        protected.extend(session_fake_dns::wireguard_prefixes(baseline)?.into_keys());
+        protected.extend(policy_private_prefixes(policy)?);
+    }
+    let uplinks = physical_uplinks(baseline);
     let mut egress = BTreeSet::new();
     for (address, length) in prefixes {
         let prefix = IpPrefix::new(address, length).map_err(|_| ServiceError::Unsupported)?;
@@ -1276,23 +1332,14 @@ fn bound_literal_direct(
                     || IpPrefix::new(route.destination.address, route.destination.length)
                         .is_ok_and(|routed| routed.contains(address)))
         }) {
-            let gateways = route.output_interface.zip(route.gateway).into_iter().chain(
-                route
-                    .multipath
-                    .iter()
-                    .filter_map(|hop| hop.gateway.map(|gateway| (hop.output_interface, gateway))),
-            );
-            for (index, gateway) in gateways {
-                let Some(name) = uplinks.get(&index) else {
-                    continue;
-                };
-                let name = std::str::from_utf8(name).map_err(|_| ServiceError::Unsupported)?;
+            for gateway in route_gateways(route, &uplinks) {
+                let (index, name, gateway) = gateway?;
                 egress.insert(
                     BoundDirect::new(prefix, index, name, worker_uid, mark, gateway)
                         .map_err(|_| ServiceError::Unsupported)?,
                 );
                 if egress.len() > MAX_BOUND_DIRECT {
-                    return Err(ServiceError::Unsupported);
+                    return Ok(None);
                 }
             }
         }
@@ -1300,7 +1347,55 @@ fn bound_literal_direct(
             return Err(ServiceError::Unsupported);
         }
     }
-    Ok(egress.into_iter().collect())
+    Ok(Some(egress.into_iter().collect()))
+}
+
+fn policy_private_prefixes(
+    policy: &yonik_engine::policy_wire::SystemPolicy,
+) -> Result<Vec<IpPrefix>, ServiceError> {
+    policy
+        .policy()
+        .private_networks
+        .iter()
+        .map(|private| {
+            IpPrefix::new(private.network.network(), private.network.prefix_len())
+                .map_err(|_| ServiceError::Unsupported)
+        })
+        .collect()
+}
+
+/// Выходы публичного Direct — шлюзы маршрутов по умолчанию через физические
+/// uplink. Без такого шлюза прямой трафик был бы молча сброшен, поэтому
+/// сессия отклоняется явно.
+fn public_direct(
+    policy: &yonik_engine::policy_wire::SystemPolicy,
+    baseline: &LinuxTopology,
+    worker_uid: u32,
+    mark: u32,
+) -> Result<PublicDirect, ServiceError> {
+    let mut protected = policy_private_prefixes(policy)?;
+    // WireGuard закрывается и при Fake DNS: drop в private_routes действует
+    // на всех, а здесь он явно стоит раньше разрешения worker на любой адрес.
+    protected.extend(session_fake_dns::wireguard_prefixes(baseline)?.into_keys());
+    let uplinks = physical_uplinks(baseline);
+    let mut exits = BTreeSet::new();
+    for route in baseline.routes.iter().filter(|route| {
+        RouteKind::from(route.kind) == RouteKind::Unicast
+            && route.nexthop_id.is_none()
+            && route.destination.length == 0
+    }) {
+        for gateway in route_gateways(route, &uplinks) {
+            let (index, name, gateway) = gateway?;
+            if gateway.is_ipv4() != route.destination.address.is_ipv4() {
+                continue;
+            }
+            exits.insert(
+                DirectExit::new(index, name, gateway).map_err(|_| ServiceError::Unsupported)?,
+            );
+        }
+    }
+    PublicDirect::new(worker_uid, mark, exits.into_iter().collect(), protected)
+        .map_err(|_| ServiceError::Unsupported)
 }
 
 fn fresh_cancel() -> (tokio::sync::watch::Sender<bool>, Cancellation) {
@@ -1698,7 +1793,7 @@ impl Backend {
             peer: Some(peer),
             memory,
             native_owner_stamp: Some(self.native_owner.reserve()?),
-            direct_egress: Vec::new(),
+            direct_egress: DirectEgress::default(),
             fake_dns: None,
             resolver_tls: None,
             bootstrap: None,
@@ -1893,11 +1988,23 @@ impl Backend {
         let attribution_required = policy
             .as_ref()
             .is_some_and(|policy| policy.requires_attribution());
+        let direct_egress_supported =
+            request.fake_dns_domains.is_some() || (!attribution_required && bundle.is_none());
+        // Без прямого выхода worker Direct по имени был бы молча сброшен nft.
+        if !direct_egress_supported && policy.as_deref().is_some_and(has_named_direct) {
+            return Err(ServiceError::Unsupported);
+        }
         let resolved_cidrs = request.fake_dns_domains.is_some()
             && request.fake_dns_policy_resolver.is_some()
-            && policy.as_ref().is_some_and(|policy| {
-                yonik_engine::SystemFakeDnsBridge::supports_resolved_cidr_policy(policy.policy())
-            });
+            && policy
+                .as_ref()
+                .zip(request.fake_dns_domains.as_ref())
+                .is_some_and(|(policy, suffixes)| {
+                    yonik_engine::SystemFakeDnsBridge::supports_resolved_cidr_policy(
+                        policy.policy(),
+                        suffixes,
+                    )
+                });
         if let Some(suffixes) = &request.fake_dns_domains {
             if attribution_required || bundle.is_some() {
                 return Err(ServiceError::Unsupported);
@@ -1958,16 +2065,14 @@ impl Backend {
         }
         .map_err(unavailable)?;
         let direct_egress = match &policy {
-            Some(policy) if fake_dns_requested || (!attribution_required && bundle.is_none()) => {
-                bound_literal_direct(
-                    policy,
-                    &baseline,
-                    worker_uid,
-                    plan.socket_mark(),
-                    fake_dns_requested,
-                )?
-            }
-            _ => Vec::new(),
+            Some(policy) if direct_egress_supported => direct_egress(
+                policy,
+                &baseline,
+                worker_uid,
+                plan.socket_mark(),
+                fake_dns_requested,
+            )?,
+            _ => DirectEgress::default(),
         };
         let fake_dns = match request.fake_dns_domains {
             Some(domains) => {
@@ -2140,9 +2245,17 @@ impl Backend {
         let config = if fake_dns.is_some() {
             config
         } else {
-            config
+            let config = config
                 .bind_system_proxy_address(&server, endpoint)
-                .map_err(|_| ServiceError::Unsupported)?
+                .map_err(|_| ServiceError::Unsupported)?;
+            // Публичный Direct закрывает worker прямой выход на 53/853.
+            if matches!(direct_egress, DirectEgress::Public(_)) {
+                config
+                    .route_tun_dns_via_proxy()
+                    .map_err(|_| ServiceError::Unsupported)?
+            } else {
+                config
+            }
         }
         .with_local_runtime_logging();
         let mut routes = vec![ProfileRoute {
@@ -2495,7 +2608,10 @@ impl Backend {
             dns,
         )
         .and_then(|policy| policy.with_link_control(controls))
-        .and_then(|policy| policy.with_bound_direct(artifact.direct_egress.clone()))
+        .and_then(|policy| match &artifact.direct_egress {
+            DirectEgress::Bound(entries) => policy.with_bound_direct(entries.clone()),
+            DirectEgress::Public(public) => policy.with_public_direct(Some(public.clone())),
+        })
         .map_err(unavailable)?;
         let mut dhcp_interface = None;
         if let Some(fake_dns) = &artifact.fake_dns {

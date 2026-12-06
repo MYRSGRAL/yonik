@@ -97,8 +97,11 @@ HTTPS-доступа. Полная диагностика доступна в н
   `approve_refresh`, `discard_refresh`, `review_page`, `rename_source`,
   `delete_source`, `cancel_refresh`. Удаление требует подтверждения; отмена
   адресована текущей загрузке по source ID и токену, чтобы не отменить следующую.
-  Review импорта остаётся
-  отдельным явным действием. Неподдерживаемый proxy-fetch не заменяется скрытым DIRECT.
+  Backend по-прежнему публикует `pending` и ждёт `approve_refresh`/`discard_refresh`;
+  Qt GUI отправляет `approve_refresh` автоматически один раз на отчёт с принятыми
+  профилями (отчёт без профилей — `discard_refresh`) и показывает итог
+  «Добавлено N, пропущено M». При ошибке сохранения отчёт остаётся для явного
+  повтора или отмены. Неподдерживаемый proxy-fetch не заменяется скрытым DIRECT.
 - Диагностика: `set_probe_target`, `reset_probe_target`, `check_tcp`, `cancel_tcp`.
   Поле URL после отправки очищается: snapshot намеренно содержит `probe_custom`
   и ожидаемый статус, но не возвращает URL с возможным секретом.

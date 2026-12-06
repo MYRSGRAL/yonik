@@ -28,7 +28,7 @@ class BoundaryTests(unittest.TestCase):
                     "--mount-proc",
                 ):
                     self.assertIn(required, args)
-                if case != "worker-tun":
+                if case not in {"worker-tun", "public-direct"}:
                     self.assertIn("--map-root-user", args)
                 self.assertEqual(
                     args[-5:],

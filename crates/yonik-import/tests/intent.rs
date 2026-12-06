@@ -171,3 +171,51 @@ fn сохраняет_http_host_с_портом_и_скрывает_ошибку
     wire["options"]["host"] = serde_json::json!("example.org:443 injected");
     assert!(ServerIntent::parse_json(&wire.to_string()).is_err());
 }
+
+#[test]
+fn reality_grpc_xhttp_hysteria2_и_finalmask_переживают_передачу_в_helper() {
+    let fragment = "%7B%22tcp%22%3A%5B%7B%22type%22%3A%22fragment%22%2C%22settings%22%3A%7B%22packets%22%3A%22tlshello%22%2C%22length%22%3A%2210-20%22%7D%7D%5D%7D";
+    let pin = "2a14ca953707fd5a64d3a129bed3b69a28ba43eb746ba794c9608ae21b597343";
+    let reality = "security=reality&fp=qq&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=0123";
+    for source in [
+        format!(
+            "vless://11111111-1111-1111-1111-111111111111@example.org:443?{reality}&type=grpc&serviceName=grpc&fm={fragment}"
+        ),
+        format!(
+            "vless://11111111-1111-1111-1111-111111111111@example.org:443?{reality}&type=xhttp&mode=packet-up&path=%2Fapi&fm={fragment}"
+        ),
+        format!(
+            "hysteria2://synthetic-auth@example.org:443?sni=example.org&fp=chrome&alpn=h3&pinSHA256={pin}"
+        ),
+    ] {
+        let report = import_bytes(source.into_bytes()).unwrap();
+        let first = ServerIntent::from_server(&report.servers[0]).unwrap();
+        let encoded = serde_json::to_string(&first).unwrap();
+        let server = ServerIntent::parse_json(&encoded)
+            .unwrap()
+            .into_server()
+            .unwrap();
+        assert_eq!(server.protocol(), report.servers[0].protocol());
+        assert_eq!(server.transport(), report.servers[0].transport());
+        assert_eq!(
+            encoded,
+            serde_json::to_string(&ServerIntent::from_server(&server).unwrap()).unwrap()
+        );
+    }
+    for query in [
+        "security=tls&fm=%5B%5D",
+        "security=tls&fm=not-json",
+        "security=tls&pinSHA256=abc",
+        "security=reality&fp=chrome&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&type=ws",
+    ] {
+        let report = import_bytes(
+            format!("vless://11111111-1111-1111-1111-111111111111@example.org:443?{query}")
+                .into_bytes(),
+        )
+        .unwrap();
+        assert!(
+            ServerIntent::from_server(&report.servers[0]).is_err(),
+            "{query}"
+        );
+    }
+}

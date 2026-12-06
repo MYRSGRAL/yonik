@@ -1466,6 +1466,19 @@ enum RoutingMutation {
     Default(String),
     LocalVpn(bool),
 }
+/// Политика черновика с пресетом, разрешённая для snapshot ссылки.
+/// `policy: None` фиксирует неудачу, чтобы не повторять разбор на каждом emit.
+struct ResolvedPreset {
+    snapshot: String,
+    policy: Option<Arc<yonik_domain::Policy>>,
+    /// Время неудачного разрешения: повтор не чаще `PRESET_RETRY`.
+    failed_at: Option<std::time::Instant>,
+}
+
+/// Разбор пресета читает и проверяет файл до десятков МиБ, поэтому неудача
+/// повторяется не на каждый emit, а не чаще этого интервала.
+const PRESET_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
+
 #[derive(Serialize)]
 struct Snapshot {
     startup: startup_application::View,
@@ -1490,6 +1503,11 @@ struct Snapshot {
     routing_diagnostics: serde_json::Value,
     routing_explanation: serde_json::Value,
     routing: crate::editor::Draft,
+    /// Полная политика черновика с включённым пресетом для System.
+    /// `Draft::policy()` пресет не разрешает (нужен store), поэтому её заранее
+    /// разрешает Actor; сбрасывается при каждой замене `routing`.
+    #[serde(skip)]
+    routing_preset: Option<ResolvedPreset>,
     language: String,
     subscription_interval_seconds: u32,
     subscription_background: bool,
@@ -1563,20 +1581,65 @@ impl Snapshot {
             && !self.system_fake_dns.is_empty()
     }
 
-    fn validate_system_fake_dns_policy(&self) -> Result<()> {
-        let policy = self
-            .routing
-            .policy()
-            .map_err(|_| DesktopError("fake_dns_policy"))?;
-        crate::system_session::validate_fake_dns_policy(
-            &policy,
-            &self.system_fake_dns,
-            self.system_fake_dns_policy_resolver,
+    /// Разрешённая политика включённого пресета; `None`, если пресет выключен.
+    fn resolved_preset(&self) -> Option<Result<&yonik_domain::Policy>> {
+        let reference = self.routing.ru_direct.as_ref().filter(|r| r.enabled)?;
+        Some(
+            self.routing_preset
+                .as_ref()
+                .filter(|resolved| resolved.snapshot == reference.snapshot)
+                .and_then(|resolved| resolved.policy.as_deref())
+                .ok_or(DesktopError("routing_storage")),
         )
-        .map_err(|_| DesktopError("fake_dns_policy"))
+    }
+
+    /// Пресет готов для System: выключен или его политика уже разрешена.
+    fn system_preset_ready(&self) -> bool {
+        self.resolved_preset().is_none_or(|policy| policy.is_ok())
+    }
+
+    fn validate_system_fake_dns_policy(&self) -> Result<()> {
+        let validate = |policy: &yonik_domain::Policy| {
+            crate::system_session::validate_fake_dns_policy(
+                policy,
+                &self.system_fake_dns,
+                self.system_fake_dns_policy_resolver,
+            )
+            .map_err(|_| DesktopError("fake_dns_policy"))
+        };
+        match self.resolved_preset() {
+            Some(policy) => validate(policy.map_err(|_| DesktopError("fake_dns_policy"))?),
+            None => validate(
+                &self
+                    .routing
+                    .policy()
+                    .map_err(|_| DesktopError("fake_dns_policy"))?,
+            ),
+        }
+    }
+
+    /// Полный профиль провайдера рассчитан на Xray: finalmask и XHTTP есть
+    /// только у него, поэтому выбранное в настройках ядро к нему не применяется.
+    fn connection_engine(&self) -> EngineChoice {
+        if self.selected_kind == Some(crate::full_profile_servers::KIND) {
+            EngineChoice::Xray
+        } else {
+            self.engine
+        }
     }
 
     fn ensure_connection_engine(&self, engine: EngineChoice) -> Result<()> {
+        let engine = if self.selected_kind == Some(crate::full_profile_servers::KIND) {
+            EngineChoice::Xray
+        } else {
+            engine
+        };
+        self.ensure_engine_available(engine)
+    }
+
+    /// Доступность именно этого ядра, без подмены для полного профиля:
+    /// настройка ядра сохраняется для обычных серверов.
+    fn ensure_engine_available(&self, engine: EngineChoice) -> Result<()> {
         if self.system_fake_dns_configured() {
             self.validate_system_fake_dns_policy()
         } else {
@@ -1594,6 +1657,7 @@ impl Snapshot {
             routing_diagnostics: crate::editor::Draft::default().diagnostics(),
             routing_explanation: serde_json::Value::Null,
             routing: crate::editor::Draft::default(),
+            routing_preset: None,
             routing_revision: Some(0),
             error_contexts: Contexts::default(),
             error_generation: 0,
@@ -2131,7 +2195,7 @@ impl Actor {
                 routing_revision,
                 profile: self.state.selected_profile,
                 source_revision: self.state.revision,
-                engine: match self.state.engine {
+                engine: match self.state.connection_engine() {
                     EngineChoice::Xray => "xray",
                     EngineChoice::SingBox => "sing-box",
                 },
@@ -2213,8 +2277,14 @@ impl Actor {
         Ok(())
     }
 
+    /// Обход через локальный VPN читает таблицу маршрутов при Local Connect
+    /// и в System неприменим.
     fn local_only_routing(&self) -> bool {
         self.state.routing.local_vpn_direct
+    }
+
+    fn routing_presets_enabled(&self) -> bool {
+        self.local_only_routing()
             || self
                 .state
                 .routing
@@ -2223,6 +2293,41 @@ impl Actor {
                 .is_some_and(|preset| preset.enabled)
     }
 
+    /// Разрешает политику с пресетом один раз на черновик, а не на каждый
+    /// emit. Замена `routing` сбрасывает кеш. Неудача повторяется не чаще
+    /// `PRESET_RETRY`: временно недоступный пресет не блокирует System до
+    /// смены черновика, а постоянная ошибка не разбирается на каждом emit.
+    fn refresh_routing_preset(&mut self) {
+        let Some(snapshot) = self
+            .state
+            .routing
+            .ru_direct
+            .as_ref()
+            .filter(|reference| reference.enabled)
+            .map(|reference| reference.snapshot.clone())
+        else {
+            self.state.routing_preset = None;
+            return;
+        };
+        if self.state.routing_preset.as_ref().is_some_and(|resolved| {
+            resolved.snapshot == snapshot
+                && (resolved.policy.is_some()
+                    || resolved
+                        .failed_at
+                        .is_some_and(|at| at.elapsed() < PRESET_RETRY))
+        }) {
+            return;
+        }
+        let policy = self.preset_policy(&self.state.routing).ok().map(Arc::new);
+        let failed_at = policy.is_none().then(std::time::Instant::now);
+        self.state.routing_preset = Some(ResolvedPreset {
+            snapshot,
+            policy,
+            failed_at,
+        });
+    }
+
+    /// System получает ту же политику с пресетом, что и Local Connect.
     fn current_inline_policy(&self) -> Result<(yonik_linux::system_policy::InlinePolicy, i64)> {
         let revision = self
             .routing_revision
@@ -2230,7 +2335,7 @@ impl Actor {
         if self.local_only_routing() {
             return Err(DesktopError("routing_local_only"));
         }
-        let policy = self.state.routing.policy().map_err(DesktopError)?;
+        let policy = self.preset_policy(&self.state.routing)?;
         let inline = inline_policy_conversion::inline_policy(&policy)
             .map_err(|_| DesktopError("system_unsupported"))?;
         Ok((inline, revision))
@@ -2241,6 +2346,10 @@ impl Actor {
             .selected
             .as_ref()
             .ok_or(DesktopError("profile_required"))?;
+        if self.full_profile_as_server() {
+            // Кандидат только что получен из актуального полного профиля.
+            return self.compile_local_server(&selected.server).await;
+        }
         let fresh = self
             .service()
             .select_profile(selected.profile.id, selected.snapshot_revision)
@@ -2260,6 +2369,13 @@ impl Actor {
         {
             return Err(DesktopError("routing_stale"));
         }
+        self.compile_local_server(&fresh.server).await
+    }
+
+    async fn compile_local_server(
+        &self,
+        server: &yonik_import::ParsedServer,
+    ) -> Result<(SessionConfig, NonZeroU16)> {
         let stored = self
             .routing_repository()
             .routing_draft()
@@ -2277,8 +2393,8 @@ impl Actor {
             add_local_vpn_routes(&mut policy, prefixes)?;
         }
         compile_local_connect(
-            &fresh.server,
-            self.state.engine.engine(),
+            server,
+            self.state.connection_engine().engine(),
             port,
             available_probe_port(port)?,
             &policy,
@@ -2339,6 +2455,8 @@ impl Actor {
         self.state.routing_diagnostics = candidate.diagnostics();
         self.state.routing_explanation = serde_json::Value::Null;
         self.state.routing = candidate;
+        self.state.routing_preset = None;
+        self.refresh_routing_preset();
         Ok(())
     }
 
@@ -2584,6 +2702,7 @@ impl Actor {
     }
     fn emit(&mut self) {
         self.startup_view();
+        self.refresh_routing_preset();
         if self.state.presets.stopping
             && matches!(self.state.status, "Disconnected" | "NoManagedPolicy")
         {
@@ -2611,8 +2730,10 @@ impl Actor {
             && !self.state.system_busy
             && !self.state.busy
             && self.state.pending.is_none()
-            && (!self.local_only_routing()
-                || self.state.connection_mode == ConnectionMode::Local && self.selected.is_some())
+            && (!self.routing_presets_enabled()
+                || self.selected.is_some()
+                    && (self.state.connection_mode == ConnectionMode::Local
+                        || !self.local_only_routing() && self.state.system_preset_ready()))
             && self.state.routing.base_policy().is_ok_and(|policy| {
                 unsupported_connect_policy(&policy, self.state.connection_mode).is_none()
             });
@@ -2639,7 +2760,8 @@ impl Actor {
         if self.pending.is_some() || self.state.pending.is_some() {
             return Err(DesktopError("review_required").into());
         }
-        if self.local_only_routing() {
+        // Полный профиль не применяет пресеты маршрутизации ни в одном режиме.
+        if self.routing_presets_enabled() {
             return Err(DesktopError("routing_local_only").into());
         }
         let intent = self.native_connect_intent(control, generation).await?;
@@ -2665,6 +2787,87 @@ impl Actor {
         }
         Ok((intent, binary))
     }
+    fn full_profile_as_server(&self) -> bool {
+        self.state.selected_kind == Some(crate::full_profile_servers::KIND)
+    }
+
+    /// Полный профиль закрыт для команд выбранного сервера. Сервером-кандидатом
+    /// он только подключается: TCP-проверка, автоподключение и избранное
+    /// работают со строками серверов, id которых пересекаются с id профилей.
+    fn native_blocks(&self, command: &Command) -> bool {
+        self.selected_native.is_some()
+            && command.requires_server_selection()
+            && !(self.full_profile_as_server()
+                && matches!(command, Command::Connect | Command::RoutingApply { .. }))
+    }
+
+    /// Перед подключением заново читает профиль и выбирает самый быстрый сервер.
+    async fn refresh_full_profile_server(
+        &mut self,
+        control: &Control,
+        generation: u64,
+    ) -> SourceResult<()> {
+        if !self.full_profile_as_server() {
+            return Ok(());
+        }
+        let fence = || {
+            if generation == control.generation.load(Ordering::SeqCst) {
+                Ok(())
+            } else {
+                Err(DesktopError("cancelled"))
+            }
+        };
+        let current = self
+            .selected_native
+            .as_ref()
+            .ok_or(DesktopError("profile_required"))?;
+        let id = self
+            .state
+            .selected_profile
+            .ok_or(DesktopError("profile_required"))?;
+        let token = self
+            .selected_native_token
+            .clone()
+            .ok_or(DesktopError("profile_unavailable"))?;
+        let profile = self
+            .service()
+            .select_catalog_profile(token)
+            .await
+            .map_err(SourceFailure::subscription)?;
+        if (
+            profile.source_id,
+            profile.source_generation,
+            profile.snapshot_generation,
+            profile.snapshot_revision,
+        ) != (
+            current.source_id,
+            current.source_generation,
+            current.snapshot_generation,
+            current.snapshot_revision,
+        ) || Some(profile.source_id) != self.state.source_id
+            || self
+                .service()
+                .schedule_generation(profile.source_id)
+                .await
+                .map_err(SourceFailure::subscription)?
+                != Some(profile.source_generation)
+        {
+            return Err(DesktopError("profile_unavailable").into());
+        }
+        let name = self.state.selected_name.clone().unwrap_or_default();
+        let fastest = crate::full_profile_servers::fastest(
+            &profile,
+            id,
+            &name,
+            self.state.connection_mode == ConnectionMode::System,
+        )
+        .await
+        .ok_or(DesktopError("engine_config"))?;
+        fence()?;
+        self.selected = Some(fastest);
+        Ok(())
+    }
+
     async fn native_connect_intent(
         &self,
         control: &Control,
@@ -2869,7 +3072,7 @@ impl Actor {
         Ok(())
     }
     async fn source_command(&mut self, command: Command) -> SourceResult<()> {
-        if self.selected_native.is_some() && command.requires_server_selection() {
+        if self.native_blocks(&command) {
             return Err(DesktopError("profile_unavailable").into());
         }
         match command {
@@ -3081,6 +3284,27 @@ impl Actor {
                             .map(|row| row.name.clone());
                         self.state.selected_kind = Some("xray");
                         self.state.selected_profile = Some(id);
+                        // Профиль вне узкого плана подключается сервером-кандидатом.
+                        if ![ConnectionMode::Local, ConnectionMode::System]
+                            .into_iter()
+                            .any(|mode| native_subset_plannable(&profile.entry, mode))
+                        {
+                            let name = self.state.selected_name.clone().unwrap_or_default();
+                            // Кандидат текущего режима, иначе другого: режим можно
+                            // переключить после выбора, перед подключением выбор
+                            // повторяется с фильтром актуального режима.
+                            let system = self.state.connection_mode == ConnectionMode::System;
+                            self.selected =
+                                crate::full_profile_servers::first(&profile, id, &name, system)
+                                    .or_else(|| {
+                                        crate::full_profile_servers::first(
+                                            &profile, id, &name, !system,
+                                        )
+                                    });
+                            if self.selected.is_some() {
+                                self.state.selected_kind = Some(crate::full_profile_servers::KIND);
+                            }
+                        }
                         self.selected_native = Some(profile);
                         self.selected_native_token = Some(selection);
                     }
@@ -3631,7 +3855,7 @@ impl Actor {
                     return Err(DesktopError("busy"));
                 }
                 if matches!(engine, EngineChoice::SingBox) {
-                    self.state.ensure_connection_engine(engine)?;
+                    self.state.ensure_engine_available(engine)?;
                 }
                 let mut preferences = self.preferences.clone();
                 preferences.engine = match engine {
@@ -5205,7 +5429,9 @@ async fn run(
         {
             Some(draft) => {
                 actor.state.routing = draft;
+                actor.state.routing_preset = None;
                 actor.routing_revision = Some(revision);
+                actor.refresh_routing_preset();
             }
             None => {
                 actor.routing_revision = None;
@@ -6118,7 +6344,7 @@ async fn run(
                 }
                 let local_is_file = matches!(&envelope.command, Command::ImportFile { .. });
                 let outcome: SourceResult<()> = match envelope.command {
-                    Command::Connect if actor.selected_native.is_some() => {
+                    Command::Connect if actor.selected_native.is_some() && !actor.full_profile_as_server() => {
                         if actor.state.can_stop || running.is_some() || refreshing.is_some() || system_flight.is_some() || actor.state.system_busy {
                             Err(DesktopError("busy").into())
                         } else if session_generation == u64::MAX {
@@ -6167,7 +6393,7 @@ async fn run(
                             }
                         }
                     }
-                    ref command if actor.selected_native.is_some() && command.requires_server_selection() => Err(DesktopError("profile_unavailable").into()),
+                    ref command if actor.native_blocks(command) => Err(DesktopError("profile_unavailable").into()),
                     Command::StartupPreferencesSet { request_id, expected_revision, autostart_into_tray, autoconnect } => actor.startup_save(request_id, expected_revision, Some((autostart_into_tray, autoconnect)), &control, envelope.generation).await.map_err(Into::into),
                     Command::AutoconnectTargetSet { request_id, expected_revision } => actor.startup_save(request_id, expected_revision, None, &control, envelope.generation).await.map_err(Into::into),
                     Command::ImportText { name, text } | Command::ImportFile { name, path: text } => {
@@ -6298,7 +6524,7 @@ async fn run(
                             }
                         }
                     }
-                    Command::PresetValidate { request_id, .. } if actor.state.engine.ensure_available().is_err() => {
+                    Command::PresetValidate { request_id, .. } if actor.state.connection_engine().ensure_available().is_err() => {
                         actor.state.presets.ack = Some(presets::Ack { request_id, error: Some(if preset_job.is_some() { "busy" } else { "engine_unavailable" }) });
                         Ok(())
                     }
@@ -6309,7 +6535,7 @@ async fn run(
                         } else if actor.state.routing_revision != Some(expected_revision) {
                             actor.state.presets.ack = Some(presets::Ack { request_id, error: Some("routing_stale") });
                         } else if let (Some(controller), Some(profile), Some(port), Some(probe)) = (&actor.presets, &actor.selected, NonZeroU16::new(actor.state.port), actor.state.port.checked_add(1).and_then(NonZeroU16::new)) {
-                            match controller.compile(&actor.state.routing, &profile.server, actor.state.engine.engine(), port, probe) {
+                            match controller.compile(&actor.state.routing, &profile.server, actor.state.connection_engine().engine(), port, probe) {
                                 Ok(compiled) => {
                                     preset_job = Some(presets::Job::validate(compiled, config.engine_dir.clone(), request_id));
                                     preset_validation = actor.preset_scope();
@@ -6378,6 +6604,7 @@ async fn run(
                         if let Err(error) = actor.check_routing_apply(&command).await { Err(error.into()) }
                         else if actor.state.can_stop || (request_id.is_some() && actor.state.system_recovery_pending) || system_flight.is_some() || refreshing.is_some() || system_stop { Err(DesktopError("busy").into()) }
                         else if actor.pending.is_some() || scheduled.review.is_some() { Err(DesktopError("review_required").into()) }
+                        else if let Err(error) = actor.refresh_full_profile_server(&control, envelope.generation).await { Err(error) }
                         else if let Some(profile) = actor.selected.as_ref() {
                             match yonik_import::ServerIntent::from_server(&profile.server).map_err(|_| DesktopError("engine_config")).and_then(|server| actor.current_inline_policy().map(|(policy, revision)| (server, policy, revision))) {
                                 Ok((server, policy, routing_revision)) => {
@@ -6390,13 +6617,13 @@ async fn run(
                                         suffixes,
                                         policy_resolver: actor.state.system_fake_dns_policy_resolver,
                                     };
-                                    system_flight = Some(Flight::start(system_session.take(), Operation::PolicyConnect(Box::new(server), actor.state.engine.engine(), Box::new(policy), routing_revision, fake_dns), system_revision(&actor), envelope.generation, actor.event_log.clone()));
+                                    system_flight = Some(Flight::start(system_session.take(), Operation::PolicyConnect(Box::new(server), actor.state.connection_engine().engine(), Box::new(policy), routing_revision, fake_dns), system_revision(&actor), envelope.generation, actor.event_log.clone()));
                                     if let Some(flight) = &mut system_flight { flight.request_id = request_id; flight.source_generation = actor.state.source_generation; }
                                     actor.state.system_tun_available = false;
                                     actor.state.routing_ack = None;
                                     actor.state.can_stop = true; system_active = true;
                                     actor.state.active_name = Some(profile.profile.name.clone());
-                                    actor.state.active_engine = Some(actor.state.engine);
+                                    actor.state.active_engine = Some(actor.state.connection_engine());
                                     actor.state.system_state = "Unknown"; actor.state.status = "Preparing"; Ok(())
                                 }
                                 Err(error) => Err(error.into()),
@@ -6409,6 +6636,7 @@ async fn run(
                         else if actor.selected.is_none() { Err(DesktopError("profile_required").into()) }
                         else if actor.pending.is_some() || scheduled.review.is_some() { Err(DesktopError("review_required").into()) }
                         else if let Err(error) = actor.prepare_port() { Err(error.into()) }
+                        else if let Err(error) = actor.refresh_full_profile_server(&control, envelope.generation).await { Err(error) }
                         else if let Some(profile) = actor.selected.as_ref() {
                             if actor.pending.is_some() { Err(DesktopError("review_required").into()) }
                             else {
@@ -6420,9 +6648,9 @@ async fn run(
                                         session_generation = session_generation.saturating_add(1); actor.state.error_generation = session_generation;
                                         #[cfg(feature = "test-support")]
                                         let receiver = if let Some(gate) = config.lifecycle_gate.clone() { receiver.with_lifecycle_gate(gate, session_generation) } else { receiver };
-                                        let task = tokio::spawn(session(compiled, config.engine_dir.clone(), actor.state.engine.engine(), target, receiver, (updates.clone(), actor.event_log.clone(), session_generation), network.clone(), #[cfg(feature = "test-support")] config.cleanup_fault.clone()));
+                                        let task = tokio::spawn(session(compiled, config.engine_dir.clone(), actor.state.connection_engine().engine(), target, receiver, (updates.clone(), actor.event_log.clone(), session_generation), network.clone(), #[cfg(feature = "test-support")] config.cleanup_fault.clone()));
                                         running = Some(Running { lease: (session_generation, endpoint), cancel, task }); actor.state.can_stop = true;
-                                        actor.state.active_name = Some(profile.profile.name.clone()); actor.state.active_engine = Some(actor.state.engine);
+                                        actor.state.active_name = Some(profile.profile.name.clone()); actor.state.active_engine = Some(actor.state.connection_engine());
                                         actor.state.probe_result = None; actor.state.status = "Preparing"; Ok(())
                                     }
                                     (_, Err(error)) => Err(error.into()),
@@ -6819,9 +7047,21 @@ mod routing_regressions {
             })
             .await
             .expect("выбор DATA");
-        assert!(actor.selected.is_none());
+        // Профиль вне узкого плана подключается собираемым сервером-кандидатом.
+        assert_eq!(
+            actor.state.selected_kind,
+            Some(crate::full_profile_servers::KIND)
+        );
+        let candidate = actor.selected.as_ref().expect("сервер-кандидат");
+        assert_eq!(candidate.profile.id, id);
+        assert_eq!(
+            candidate.server.protocol(),
+            yonik_import::Protocol::Shadowsocks
+        );
         assert!(actor.selected_native.is_some());
-        assert_eq!(actor.state.selected_kind, Some("xray"));
+        // Дальше проверяется закрытый native gate профиля без собираемых кандидатов.
+        actor.selected = None;
+        actor.state.selected_kind = Some("xray");
         let control = Control {
             generation: AtomicU64::new(0),
             priority: watch::channel(Priority::default()).0,
@@ -6865,6 +7105,19 @@ mod routing_regressions {
             assert!(actor.selected.is_none(), "legacy runner не получает native");
             assert!(!actor.state.can_stop && !actor.state.system_busy);
         }
+        // Сервер-кандидат перед подключением заново сверяет профиль с каталогом.
+        actor.state.selected_kind = Some(crate::full_profile_servers::KIND);
+        let source = actor.state.source_id.take();
+        assert_eq!(
+            actor
+                .refresh_full_profile_server(&control, 0)
+                .await
+                .expect_err("смена источника")
+                .key(),
+            "profile_unavailable"
+        );
+        actor.state.source_id = source;
+        actor.state.selected_kind = Some("xray");
         actor.state.connection_mode = ConnectionMode::Local;
         let source = actor.state.source_id.take();
         assert_eq!(
@@ -7260,6 +7513,122 @@ mod routing_regressions {
             .is_err()
         );
         assert!(actor.state.routing.local_vpn_direct);
+        drop(actor);
+        drop(lock);
+        std::fs::remove_dir_all(path).expect("fixture");
+    }
+    #[tokio::test]
+    async fn builtin_ru_direct_connects_in_system_mode_with_the_full_policy() {
+        let (mut actor, lock, path) = fixture().await;
+        actor.presets = None;
+        actor
+            .source_command(
+                serde_json::from_value(serde_json::json!({
+                    "command": "add_source", "name": "ru", "url": "https://example.org/uri",
+                    "local_exception": false, "route": "direct", "hwid_enabled": false
+                }))
+                .expect("источник"),
+            )
+            .await
+            .expect("добавить без fetch");
+        let source = actor.state.source_id.expect("источник");
+        actor.routing_repository().commit_snapshot(source, 1, 0, yonik_linux::SnapshotInput {
+            body: b"vless://00000000-0000-0000-0000-000000000001@example.org:443?security=tls&sni=edge.example#ru".to_vec(),
+            metadata: b"{}".to_vec(), validators: None,
+        }).await.expect("snapshot");
+        actor.page().await.expect("проекция");
+        let profile = actor
+            .service()
+            .select_profile(actor.state.profiles[0].id, actor.state.revision)
+            .await
+            .expect("цель");
+        actor.startup_select_profile(profile).await.expect("выбор");
+        actor.state.ready = true;
+        send(
+            &mut actor,
+            serde_json::json!({"command":"preset_activate","enabled":true,"builtin":true,
+                "expected_revision":0,"request_id":1}),
+        )
+        .await
+        .expect("включение встроенного источника");
+        actor.state.connection_mode = ConnectionMode::System;
+        actor.emit();
+        assert!(actor.state.system_preset_ready());
+        assert!(actor.state.can_connect, "RU Direct больше не только Local");
+
+        // System получает ту же политику с пресетом, что и Local.
+        let (inline, _) = actor
+            .current_inline_policy()
+            .expect("политика System с пресетом");
+        let wire = inline.policy();
+        assert_eq!(wire.policy().preset_rules.len(), 2);
+        // Больше 64 точечных префиксов helper: нужен публичный Direct worker.
+        assert!(wire.enabled_direct_prefixes().count() > 64);
+        let domain = "api.gosuslugi.ru".parse().expect("домен");
+        assert!(wire.policy().preset_rules.iter().any(|rule| {
+            rule.action == yonik_domain::Action::Direct
+                && rule
+                    .conditions
+                    .domains
+                    .iter()
+                    .any(|pattern| pattern.matches(&domain))
+        }));
+
+        // Полный запрос Prepare (сервер, политика, максимум fake DNS) в лимите D-Bus.
+        let server = yonik_import::ServerIntent::from_server(
+            &actor.selected.as_ref().expect("выбранный сервер").server,
+        )
+        .expect("сервер");
+        let suffixes: Vec<String> = (0..32)
+            .map(|index| {
+                let label = format!("{index:02}{}", "a".repeat(59));
+                format!("{label}.{label}.{label}.{}.test", "b".repeat(62))
+            })
+            .collect();
+        assert!(suffixes.iter().all(|suffix| suffix.len() == 253));
+        let request = serde_json::json!({"version":1,"mode":"system_profile_fake_dns",
+            "engine":"sing-box","kill_switch":true,"server":server,
+            "fake_dns_domains":suffixes,"fake_dns_policy_resolver":"127.0.0.53:53",
+            "policy":wire})
+        .to_string();
+        assert!(request.len() < 64 * 1024, "{}", request.len());
+
+        // Fake DNS видит правила пресета: пересечение с Direct по имени отклоняется.
+        actor.state.system_fake_dns = vec!["example.test".into()];
+        // CIDR-правила пресета требуют resolver политики Fake DNS.
+        assert!(actor.state.validate_system_fake_dns_policy().is_err());
+        actor.state.system_fake_dns_policy_resolver = Some("127.0.0.53:53".parse().expect("адрес"));
+        assert!(actor.state.validate_system_fake_dns_policy().is_ok());
+        actor.state.system_fake_dns = vec!["gosuslugi.ru".into()];
+        assert_eq!(
+            actor
+                .state
+                .validate_system_fake_dns_policy()
+                .expect_err("пересечение с пресетом")
+                .0,
+            "fake_dns_policy"
+        );
+        actor.state.system_fake_dns = Vec::new();
+        actor.state.system_fake_dns_policy_resolver = None;
+
+        // Обход через локальный VPN остаётся только Local.
+        send(
+            &mut actor,
+            serde_json::json!({"command":"routing_local_vpn","enabled":true,
+                "expected_revision":1,"request_id":2}),
+        )
+        .await
+        .expect("локальный VPN");
+        actor.emit();
+        assert!(!actor.state.can_connect);
+        assert_eq!(
+            actor
+                .current_inline_policy()
+                .err()
+                .expect("System недоступен")
+                .0,
+            "routing_local_only"
+        );
         drop(actor);
         drop(lock);
         std::fs::remove_dir_all(path).expect("fixture");

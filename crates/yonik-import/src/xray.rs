@@ -287,8 +287,16 @@ fn stream_parameters(node: &Value) -> Result<(Parameters, bool), RecordError> {
             "grpcSettings",
             "xhttpSettings",
             "tcpSettings",
+            "finalmask",
         ],
     );
+    // Структуру маски проверяет компилятор; импорт только переносит объект.
+    if let Some(mask) = stream.get("finalmask") {
+        if !mask.is_object() {
+            return Err(invalid());
+        }
+        parameters.push(("fm", mask.to_string()));
+    }
     if let Some(mux) = node.get("mux") {
         unsupported |= !mux.is_object()
             || unknown(mux, &["enabled"])
@@ -368,8 +376,8 @@ fn stream_parameters(node: &Value) -> Result<(Parameters, bool), RecordError> {
         (
             "wsSettings",
             "ws",
-            &["path", "headers"][..],
-            &[("path", "path")][..],
+            &["path", "headers", "host"][..],
+            &[("path", "path"), ("host", "host")][..],
         ),
         (
             "grpcSettings",
@@ -394,19 +402,22 @@ fn stream_parameters(node: &Value) -> Result<(Parameters, bool), RecordError> {
             }
             unsupported |= network != expected || unknown(options, allowed);
             // Некоторые источники используют bool mode как расширение клиента.
-            // Его семантика не доказана: профиль сохраняем, активацию блокируем.
-            let opaque_grpc_mode =
+            // false совпадает с обычным gun; семантика true не доказана,
+            // такой профиль сохраняем, но активацию блокируем.
+            let grpc_bool_mode =
                 key == "grpcSettings" && options.get("mode").is_some_and(Value::is_boolean);
+            let opaque_grpc_mode =
+                grpc_bool_mode && options.get("mode").and_then(Value::as_bool) != Some(false);
             unsupported |= opaque_grpc_mode;
             for (from, to) in mapping {
-                if opaque_grpc_mode && *from == "mode" {
+                if grpc_bool_mode && *from == "mode" {
                     continue;
                 }
                 if options.get(from).is_some() {
                     parameters.push((*to, text(options, from, "")?.to_owned()));
                 }
             }
-            if key == "grpcSettings" && !opaque_grpc_mode && options.get("mode").is_some() {
+            if key == "grpcSettings" && !grpc_bool_mode && options.get("mode").is_some() {
                 unsupported |= text(options, "mode", "")? != "gun";
             }
             if key == "wsSettings" {
@@ -416,7 +427,14 @@ fn stream_parameters(node: &Value) -> Result<(Parameters, bool), RecordError> {
                     }
                     unsupported |= unknown(headers, &["Host"]);
                     if headers.get("Host").is_some() {
-                        parameters.push(("host", text(headers, "Host", "")?.to_owned()));
+                        let host = text(headers, "Host", "")?;
+                        let field = text(options, "host", "")?;
+                        // Два разных Host нельзя выразить одним URI-параметром.
+                        if field.is_empty() {
+                            parameters.push(("host", host.to_owned()));
+                        } else {
+                            unsupported |= field != host;
+                        }
                     }
                 }
             }
@@ -576,4 +594,177 @@ fn normalize_vmess(
         server.review_flags.push(ReviewFlag::UnsupportedOption);
     }
     Ok(server)
+}
+
+/// Длина hex-записи SHA-256 закреплённого сертификата.
+pub(crate) const PINNED_CERT_HEX_LEN: usize = 64;
+
+/// Прокси-outbound'ы полного профиля как самостоятельные серверы.
+/// Маршрутизация, DNS и балансировщик исходного конфига не переносятся.
+/// Outbound'ы, которые нельзя выразить сервером, пропускаются.
+pub(crate) fn candidate_servers(root: &str, name: &str) -> Vec<ParsedServer> {
+    let Ok(root) = serde_json::from_str::<Value>(root) else {
+        return Vec::new();
+    };
+    let Some(outbounds) = root.get("outbounds").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut servers = Vec::new();
+    for (index, node) in outbounds.iter().enumerate() {
+        if servers.len() >= MAX_RECORDS {
+            break;
+        }
+        let tag = node.get("tag").and_then(Value::as_str).unwrap_or_default();
+        let label = match (name.is_empty(), tag.is_empty()) {
+            (false, false) => format!("{name} · {tag}"),
+            (false, true) => name.to_owned(),
+            (true, _) => tag.to_owned(),
+        };
+        let index = index + 1;
+        // Ошибка одного outbound'а не мешает остальным кандидатам.
+        let _skipped = match node.get("protocol").and_then(Value::as_str) {
+            Some("vless" | "vmess") => normalize(node, &label, index, &mut servers),
+            Some("shadowsocks" | "trojan") => {
+                normalize_shadowsocks(node, &label, index, &mut servers)
+            }
+            Some("hysteria") => normalize_hysteria(node, &label, index, &mut servers),
+            _ => Ok(()),
+        };
+    }
+    servers
+}
+
+/// Xray `hysteria` v2 через тот же путь проверки, что и URI `hysteria2://`.
+fn normalize_hysteria(
+    node: &Value,
+    name: &str,
+    index: usize,
+    servers: &mut Vec<ParsedServer>,
+) -> Result<(), RecordError> {
+    let settings = node
+        .get("settings")
+        .filter(|v| v.is_object())
+        .ok_or_else(invalid)?;
+    let stream = node
+        .get("streamSettings")
+        .filter(|v| v.is_object())
+        .ok_or_else(invalid)?;
+    let hysteria = stream
+        .get("hysteriaSettings")
+        .filter(|v| v.is_object())
+        .ok_or_else(invalid)?;
+    let version_two = |v: &Value| v.get("version").and_then(Value::as_u64) == Some(2);
+    if !version_two(settings)
+        || !version_two(hysteria)
+        || text(stream, "network", "")? != "hysteria"
+        || text(stream, "security", "")? != "tls"
+    {
+        return Err((IssueCode::UnsupportedProtocol, Field::Source));
+    }
+    let mut unsupported = unknown(node, &["tag", "protocol", "settings", "streamSettings"])
+        || unknown(settings, &["address", "port", "version"])
+        || unknown(hysteria, &["version", "auth"])
+        || unknown(
+            stream,
+            &[
+                "network",
+                "security",
+                "tlsSettings",
+                "hysteriaSettings",
+                "finalmask",
+            ],
+        );
+    let host = text(settings, "address", "")?;
+    if host.is_empty()
+        || host
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '/' | '?' | '#' | '@' | '%' | '[' | ']'))
+    {
+        return Err((IssueCode::InvalidHost, Field::Endpoint));
+    }
+    let port = settings
+        .get("port")
+        .and_then(Value::as_u64)
+        .and_then(|n| u16::try_from(n).ok())
+        .filter(|p| *p != 0)
+        .ok_or((IssueCode::InvalidPort, Field::Endpoint))?;
+    let auth = text(hysteria, "auth", "")?;
+    if auth.is_empty() {
+        return Err((IssueCode::InvalidCredentials, Field::Credentials));
+    }
+    let mut parameters: Parameters = Vec::new();
+    if let Some(tls) = stream.get("tlsSettings") {
+        if !tls.is_object() {
+            return Err(invalid());
+        }
+        unsupported |= unknown(
+            tls,
+            &[
+                "serverName",
+                "fingerprint",
+                "alpn",
+                "pinnedPeerCertSha256",
+                "allowInsecure",
+            ],
+        );
+        if let Some(insecure) = tls.get("allowInsecure") {
+            unsupported |= insecure.as_bool() != Some(false);
+        }
+        for (from, to) in [
+            ("serverName", "sni"),
+            ("fingerprint", "fp"),
+            ("pinnedPeerCertSha256", "pinSHA256"),
+        ] {
+            let value = text(tls, from, "")?;
+            if !value.is_empty() {
+                parameters.push((to, value.to_owned()));
+            }
+        }
+        let pin = text(tls, "pinnedPeerCertSha256", "")?;
+        unsupported |= !pin.is_empty()
+            && (pin.len() != PINNED_CERT_HEX_LEN || !pin.bytes().all(|b| b.is_ascii_hexdigit()));
+        if let Some(alpn) = tls.get("alpn") {
+            let parts = alpn
+                .as_array()
+                .ok_or_else(invalid)?
+                .iter()
+                .map(|v| {
+                    v.as_str()
+                        .filter(|token| !token.contains(','))
+                        .ok_or_else(invalid)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            if !parts.is_empty() {
+                parameters.push(("alpn", parts.join(",")));
+            }
+        }
+    }
+    if let Some(mask) = stream.get("finalmask") {
+        if !mask.is_object() {
+            return Err(invalid());
+        }
+        parameters.push(("fm", mask.to_string()));
+    }
+    if servers.len() >= MAX_RECORDS {
+        return Err((IssueCode::TooLarge, Field::Payload));
+    }
+    let auth = percent_encoding::utf8_percent_encode(auth, percent_encoding::NON_ALPHANUMERIC);
+    let address = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    };
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(parameters)
+        .finish();
+    let label: String = name.chars().filter(|c| !c.is_control()).take(160).collect();
+    let mut source = url::Url::parse(&format!("hysteria2://{auth}@{address}:{port}?{query}"))
+        .map_err(|_| (IssueCode::InvalidHost, Field::Endpoint))?;
+    source.set_fragment(Some(&format!("{label} [{index}.1]")));
+    let mut server = uri::parse(source.as_str())?;
+    if unsupported {
+        server.review_flags.push(ReviewFlag::UnsupportedOption);
+    }
+    servers.push(server);
+    Ok(())
 }

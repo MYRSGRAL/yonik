@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import ipaddress
 import json
 import os
@@ -14,7 +15,8 @@ import time
 from pathlib import Path
 
 PEER = "yonik-peer"
-PORTS = (24081, 24082)
+# 53 и 853 отличают DROP публичного Direct от отсутствия слушателя DNS/DoT.
+PORTS = (24081, 24082, 53, 853)
 PAYLOAD = b"yonik-public-block-test"
 TIMEOUT = 0.3
 IP_PKTINFO = 8  # Linux uapi: Python не экспортирует константу во всех сборках.
@@ -128,6 +130,31 @@ def reroute_private() -> dict[str, object]:
     return {
         "ipv4": json.loads(run_ip("-j", "route", "get", "10.42.1.2")),
         "ipv6": json.loads(run_ip("-6", "-j", "route", "get", "fd42:1::2")),
+    }
+
+
+def public_gateway() -> dict[str, object]:
+    """Публичные адреса за шлюзом peer и контрольные назначения для Direct."""
+    for address in (
+        # Публичный адрес за маршрутом по умолчанию.
+        "11.0.0.2/32",
+        "2a00:1::2/128",
+        # Публичная connected-сеть: nexthop совпадает с назначением.
+        "12.0.0.2/24",
+        # Публичный адрес за другим шлюзом.
+        "13.0.0.2/32",
+        # Приватные адреса за тем же шлюзом по умолчанию.
+        "10.99.0.2/32",
+        "fd99::2/128",
+    ):
+        run_ip("-n", PEER, "address", "add", address, "dev", "uplink-peer", "nodad")
+    run_ip("route", "add", "default", "via", "198.18.1.2", "dev", "uplink")
+    run_ip("-6", "route", "add", "default", "via", "fe80::2", "dev", "uplink")
+    run_ip("route", "add", "12.0.0.0/24", "dev", "uplink")
+    run_ip("route", "add", "13.0.0.0/24", "via", "198.18.1.3", "dev", "uplink")
+    return {
+        "ipv4": json.loads(run_ip("-j", "route", "get", "11.0.0.2")),
+        "ipv6": json.loads(run_ip("-6", "-j", "route", "get", "2a00:1::2")),
     }
 
 
@@ -319,7 +346,24 @@ def peer() -> None:
             worker.join(timeout=1)
 
 
-def probe(address: str, protocol: str, port: int, mark: int | None) -> bool:
+def set_socket_owner(uid: int) -> None:
+    """Владелец сокета (skuid) берётся из fsuid при socket().
+
+    Меняем только fsuid: CAP_NET_ADMIN для SO_MARK сохраняется, а процесс
+    fixture отдельный и завершается после одной проверки.
+    """
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.setfsuid(uid)
+    # setfsuid не сообщает об ошибке: повторный вызов возвращает текущий fsuid.
+    if libc.setfsuid(uid) != uid:
+        raise RuntimeError("uid не отображён в user namespace")
+
+
+def probe(
+    address: str, protocol: str, port: int, mark: int | None, uid: int | None = None
+) -> bool:
+    if uid is not None:
+        set_socket_owner(uid)
     parsed = ipaddress.ip_address(address)
     family = socket.AF_INET if parsed.version == 4 else socket.AF_INET6
     kind = socket.SOCK_STREAM if protocol == "tcp" else socket.SOCK_DGRAM
@@ -372,6 +416,7 @@ def main() -> None:
         "cold-neighbors",
         "neighbor-control",
         "nat-redirect",
+        "public-gateway",
     ):
         commands.add_parser(mode)
     client = commands.add_parser("probe")
@@ -379,6 +424,7 @@ def main() -> None:
     client.add_argument("--protocol", required=True, choices=("tcp", "udp"))
     client.add_argument("--port", type=port_number, default=24081)
     client.add_argument("--mark", type=lambda value: bounded_integer(value, 0xFFFFFFFF))
+    client.add_argument("--uid", type=lambda value: bounded_integer(value, 65535))
     args = parser.parse_args()
     guard_namespace()
     match args.mode:
@@ -393,7 +439,11 @@ def main() -> None:
                 json.dumps(
                     {
                         "reachable": probe(
-                            str(args.address), args.protocol, args.port, args.mark
+                            str(args.address),
+                            args.protocol,
+                            args.port,
+                            args.mark,
+                            args.uid,
                         )
                     }
                 )
@@ -406,6 +456,8 @@ def main() -> None:
             print(json.dumps(neighbor_control()))
         case "nat-redirect":
             print(json.dumps(nat_redirect()))
+        case "public-gateway":
+            print(json.dumps(public_gateway()))
 
 
 if __name__ == "__main__":
