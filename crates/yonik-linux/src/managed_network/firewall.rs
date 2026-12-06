@@ -243,7 +243,7 @@ impl BoundDirect {
 /// Не публичные назначения: локальные, приватные, CGNAT, link-local,
 /// документационные, benchmark (включая fake-пулы), multicast и reserved.
 /// Публичный Direct worker сбрасывает их раньше разрешения на любой адрес.
-const NON_PUBLIC_PREFIXES: [IpPrefix; 20] = [
+const NON_PUBLIC_PREFIXES: [IpPrefix; 25] = [
     v4_prefix([0, 0, 0, 0], 8),
     v4_prefix([10, 0, 0, 0], 8),
     v4_prefix([100, 64, 0, 0], 10),
@@ -258,9 +258,18 @@ const NON_PUBLIC_PREFIXES: [IpPrefix; 20] = [
     v4_prefix([203, 0, 113, 0], 24),
     // Multicast 224/4, reserved 240/4 и limited broadcast.
     v4_prefix([224, 0, 0, 0], 3),
+    // NAT64 и 6to4 встраивают IPv4, в том числе приватный: транслятор на
+    // CPE мог бы вывести worker в LAN. На IPv6-only сети с NAT64 Direct к
+    // IPv4-сайтам поэтому не работает (fail-closed).
+    v6_prefix([0x64, 0xff9b, 0, 0, 0, 0, 0, 0], 96),
     v6_prefix([0x64, 0xff9b, 1, 0, 0, 0, 0, 0], 48),
+    v6_prefix([0x2002, 0, 0, 0, 0, 0, 0, 0], 16),
     v6_prefix([0x100, 0, 0, 0, 0, 0, 0, 0], 64),
+    // IETF protocol assignments, включая Teredo и benchmark 2001:2::/48.
+    v6_prefix([0x2001, 0, 0, 0, 0, 0, 0, 0], 23),
     v6_prefix([0x2001, 0xdb8, 0, 0, 0, 0, 0, 0], 32),
+    v6_prefix([0x3fff, 0, 0, 0, 0, 0, 0, 0], 20),
+    v6_prefix([0x5f00, 0, 0, 0, 0, 0, 0, 0], 16),
     v6_prefix([0xfc00, 0, 0, 0, 0, 0, 0, 0], 7),
     v6_prefix([0xfe80, 0, 0, 0, 0, 0, 0, 0], 10),
     v6_prefix([0xfec0, 0, 0, 0, 0, 0, 0, 0], 10),

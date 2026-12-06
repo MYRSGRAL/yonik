@@ -201,6 +201,27 @@ pub(crate) fn has_name_rules(policy: &Policy) -> bool {
 /// имя берётся только из sniffing (`routeOnly`) и участвует в общем порядке
 /// правил вместе с CIDR. Вызывающая сторона обязана включить sniffing на
 /// system-tun и ограничить guard имён остальными входами.
+/// Xray объединяет имя и CIDR одного правила через AND, а sing-box — через
+/// OR. Без единой семантики такое правило со sniffing расширило бы Direct
+/// или Block, поэтому, как и в Local, оно отклоняется.
+fn reject_mixed_name_and_cidr(policy: &Policy) -> Result<(), PolicyCompileError> {
+    if policy
+        .user_rules
+        .iter()
+        .chain(&policy.preset_rules)
+        .any(|rule| {
+            rule.enabled
+                && !rule.conditions.domains.is_empty()
+                && !rule.conditions.destinations.is_empty()
+        })
+    {
+        return Err(PolicyCompileError::Unsupported(
+            PolicyCapability::RequiredRealResolution,
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn compile_tun_sniffed_policy(
     server: &ParsedServer,
     engine: Engine,
@@ -212,6 +233,7 @@ pub(crate) fn compile_tun_sniffed_policy(
         return Err(PolicyCompileError::ProbePort);
     }
     validate_policy_inputs(policy, true)?;
+    reject_mixed_name_and_cidr(policy)?;
     // Приватная зона по имени обещает гарантию, которую sniffing не даёт.
     if !policy.private_domains.is_empty() {
         return Err(PolicyCompileError::Unsupported(
@@ -253,6 +275,9 @@ pub(crate) fn compile_tun_resolved_fake_policy(
         return Err(PolicyCompileError::ProbePort);
     }
     validate_policy_inputs(policy, true)?;
+    if sniffed {
+        reject_mixed_name_and_cidr(policy)?;
+    }
     let checkpoint = Checkpoint::new(&|| true);
     emit_policy(
         server,
@@ -295,6 +320,9 @@ pub(crate) fn compile_tun_fake_literal_policy(
         return Err(PolicyCompileError::UnsupportedTransport(id));
     }
     validate_policy_inputs(policy, false)?;
+    if sniffed {
+        reject_mixed_name_and_cidr(policy)?;
+    }
     let checkpoint = Checkpoint::new(&|| true);
     let mut config = emit_policy(
         server,

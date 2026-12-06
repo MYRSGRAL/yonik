@@ -2245,9 +2245,17 @@ impl Backend {
         let config = if fake_dns.is_some() {
             config
         } else {
-            config
+            let config = config
                 .bind_system_proxy_address(&server, endpoint)
-                .map_err(|_| ServiceError::Unsupported)?
+                .map_err(|_| ServiceError::Unsupported)?;
+            // Публичный Direct закрывает worker прямой выход на 53/853.
+            if matches!(direct_egress, DirectEgress::Public(_)) {
+                config
+                    .route_tun_dns_via_proxy()
+                    .map_err(|_| ServiceError::Unsupported)?
+            } else {
+                config
+            }
         }
         .with_local_runtime_logging();
         let mut routes = vec![ProfileRoute {

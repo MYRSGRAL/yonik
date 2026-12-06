@@ -95,6 +95,35 @@ impl fmt::Debug for SystemTun {
 }
 
 impl CompiledConfig {
+    /// DNS приложений (53, а также DoT/DoQ на 853) из TUN идёт через прокси до
+    /// правил политики. Нужно при публичном Direct worker: прямой выход на эти
+    /// порты закрыт nft, и запрос к resolver из Direct-CIDR иначе пропадает.
+    /// Только для конфигов без Fake DNS: там DNS принимает собственный stub.
+    pub fn route_tun_dns_via_proxy(mut self) -> Result<Self, CompileError> {
+        let (key, rule) = match self.engine {
+            Engine::Xray => (
+                "routing",
+                json!({"type":"field","inboundTag":["system-tun"],"port":"53,853",
+                    "network":"tcp,udp","outboundTag":"proxy"}),
+            ),
+            Engine::SingBox => (
+                "route",
+                json!({"inbound":["system-tun"],"port":[53,853],"network":["tcp","udp"],
+                    "action":"route","outbound":"proxy"}),
+            ),
+        };
+        let rules = self.value[key]["rules"]
+            .as_array_mut()
+            .ok_or(CompileError::InvalidParameter)?;
+        // sing-box сначала выполняет sniff; маршрут DNS ставится сразу после него.
+        let position = rules
+            .iter()
+            .take_while(|rule| rule["action"] == "sniff")
+            .count();
+        rules.insert(position, rule);
+        Ok(self)
+    }
+
     /// Закрепляет проверенный helper адрес подключения. TLS и транспортные
     /// параметры уже сформированы из исходного профиля.
     pub fn bind_system_proxy_address(

@@ -403,6 +403,63 @@ fn system_policy_with_domain_rules_sniffs_tun_names_without_changing_destination
 }
 
 #[test]
+fn sniffed_policy_rejects_rule_with_both_name_and_cidr() {
+    // sing-box объединил бы имя и CIDR через OR и расширил Direct.
+    let mut policy = ru_direct_like_policy();
+    policy.preset_rules[0].conditions.destinations = vec!["198.51.100.0/24".parse().unwrap()];
+    for engine in [Engine::Xray, Engine::SingBox] {
+        assert!(
+            compile_system_policy(
+                &source().servers[0],
+                engine,
+                NonZeroU16::new(10808).unwrap(),
+                NonZeroU16::new(10809).unwrap(),
+                &policy,
+                &settings(),
+            )
+            .is_err(),
+            "{engine:?}"
+        );
+    }
+}
+
+#[test]
+fn tun_dns_goes_through_proxy_after_sniff_and_before_policy() {
+    let policy = ru_direct_like_policy();
+    for engine in [Engine::Xray, Engine::SingBox] {
+        let config = value(
+            compile_system_policy(
+                &source().servers[0],
+                engine,
+                NonZeroU16::new(10808).unwrap(),
+                NonZeroU16::new(10809).unwrap(),
+                &policy,
+                &settings(),
+            )
+            .unwrap()
+            .route_tun_dns_via_proxy()
+            .unwrap(),
+        );
+        match engine {
+            Engine::Xray => assert_eq!(
+                config["routing"]["rules"][0],
+                serde_json::json!({"type":"field","inboundTag":["system-tun"],"port":"53,853",
+                    "network":"tcp,udp","outboundTag":"proxy"})
+            ),
+            Engine::SingBox => {
+                let rules = config["route"]["rules"].as_array().unwrap();
+                assert_eq!(rules[0]["action"], "sniff");
+                assert_eq!(
+                    rules[1],
+                    serde_json::json!({"inbound":["system-tun"],"port":[53,853],
+                        "network":["tcp","udp"],"action":"route","outbound":"proxy"})
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn system_policy_without_domain_rules_keeps_ip_only_output() {
     let mut policy = ru_direct_like_policy();
     policy.preset_rules[0].enabled = false;

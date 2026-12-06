@@ -2287,8 +2287,9 @@ impl Actor {
                 .is_some_and(|preset| preset.enabled)
     }
 
-    /// Разрешает политику с пресетом один раз на черновик (включая неудачу),
-    /// а не на каждый emit. Замена `routing` сбрасывает кеш.
+    /// Разрешает политику с пресетом один раз на черновик, а не на каждый
+    /// emit. Замена `routing` сбрасывает кеш. Неудача не кешируется: временно
+    /// недоступный пресет не должен блокировать System до смены черновика.
     fn refresh_routing_preset(&mut self) {
         let Some(snapshot) = self
             .state
@@ -2305,7 +2306,7 @@ impl Actor {
             .state
             .routing_preset
             .as_ref()
-            .is_some_and(|resolved| resolved.snapshot == snapshot)
+            .is_some_and(|resolved| resolved.snapshot == snapshot && resolved.policy.is_some())
         {
             return;
         }
