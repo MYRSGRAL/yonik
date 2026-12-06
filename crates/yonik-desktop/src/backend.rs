@@ -2241,6 +2241,10 @@ impl Actor {
             .selected
             .as_ref()
             .ok_or(DesktopError("profile_required"))?;
+        if self.full_profile_as_server() {
+            // Кандидат только что получен из актуального полного профиля.
+            return self.compile_local_server(&selected.server).await;
+        }
         let fresh = self
             .service()
             .select_profile(selected.profile.id, selected.snapshot_revision)
@@ -2260,6 +2264,13 @@ impl Actor {
         {
             return Err(DesktopError("routing_stale"));
         }
+        self.compile_local_server(&fresh.server).await
+    }
+
+    async fn compile_local_server(
+        &self,
+        server: &yonik_import::ParsedServer,
+    ) -> Result<(SessionConfig, NonZeroU16)> {
         let stored = self
             .routing_repository()
             .routing_draft()
@@ -2277,7 +2288,7 @@ impl Actor {
             add_local_vpn_routes(&mut policy, prefixes)?;
         }
         compile_local_connect(
-            &fresh.server,
+            server,
             self.state.engine.engine(),
             port,
             available_probe_port(port)?,
@@ -2665,6 +2676,89 @@ impl Actor {
         }
         Ok((intent, binary))
     }
+    fn full_profile_as_server(&self) -> bool {
+        self.state.selected_kind == Some(crate::full_profile_servers::KIND)
+    }
+
+    /// Полный профиль закрыт для команд выбранного сервера, кроме подключения
+    /// и проверок, когда он подключается сервером-кандидатом.
+    fn native_blocks(&self, command: &Command) -> bool {
+        self.selected_native.is_some()
+            && command.requires_server_selection()
+            && !(self.full_profile_as_server()
+                && matches!(
+                    command,
+                    Command::Connect | Command::RoutingApply { .. } | Command::CheckTcp
+                ))
+    }
+
+    /// Перед подключением заново читает профиль и выбирает самый быстрый сервер.
+    async fn refresh_full_profile_server(
+        &mut self,
+        control: &Control,
+        generation: u64,
+    ) -> SourceResult<()> {
+        if !self.full_profile_as_server() {
+            return Ok(());
+        }
+        let fence = || {
+            if generation == control.generation.load(Ordering::SeqCst) {
+                Ok(())
+            } else {
+                Err(DesktopError("cancelled"))
+            }
+        };
+        let current = self
+            .selected_native
+            .as_ref()
+            .ok_or(DesktopError("profile_required"))?;
+        let id = self
+            .state
+            .selected_profile
+            .ok_or(DesktopError("profile_required"))?;
+        let token = self
+            .selected_native_token
+            .clone()
+            .ok_or(DesktopError("profile_unavailable"))?;
+        let profile = self
+            .service()
+            .select_catalog_profile(token)
+            .await
+            .map_err(SourceFailure::subscription)?;
+        if (
+            profile.source_id,
+            profile.source_generation,
+            profile.snapshot_generation,
+            profile.snapshot_revision,
+        ) != (
+            current.source_id,
+            current.source_generation,
+            current.snapshot_generation,
+            current.snapshot_revision,
+        ) || Some(profile.source_id) != self.state.source_id
+            || self
+                .service()
+                .schedule_generation(profile.source_id)
+                .await
+                .map_err(SourceFailure::subscription)?
+                != Some(profile.source_generation)
+        {
+            return Err(DesktopError("profile_unavailable").into());
+        }
+        let name = self.state.selected_name.clone().unwrap_or_default();
+        let fastest = crate::full_profile_servers::fastest(
+            &profile,
+            id,
+            &name,
+            self.state.engine.engine(),
+        )
+        .await
+        .ok_or(DesktopError("engine_config"))?;
+        fence()?;
+        self.selected = Some(fastest);
+        Ok(())
+    }
+
     async fn native_connect_intent(
         &self,
         control: &Control,
@@ -2869,7 +2963,7 @@ impl Actor {
         Ok(())
     }
     async fn source_command(&mut self, command: Command) -> SourceResult<()> {
-        if self.selected_native.is_some() && command.requires_server_selection() {
+        if self.native_blocks(&command) {
             return Err(DesktopError("profile_unavailable").into());
         }
         match command {
@@ -3081,6 +3175,22 @@ impl Actor {
                             .map(|row| row.name.clone());
                         self.state.selected_kind = Some("xray");
                         self.state.selected_profile = Some(id);
+                        // Профиль вне узкого плана подключается сервером-кандидатом.
+                        if ![ConnectionMode::Local, ConnectionMode::System]
+                            .into_iter()
+                            .any(|mode| native_subset_plannable(&profile.entry, mode))
+                        {
+                            let name = self.state.selected_name.clone().unwrap_or_default();
+                            self.selected = crate::full_profile_servers::first(
+                                &profile,
+                                id,
+                                &name,
+                                self.state.engine.engine(),
+                            );
+                            if self.selected.is_some() {
+                                self.state.selected_kind = Some(crate::full_profile_servers::KIND);
+                            }
+                        }
                         self.selected_native = Some(profile);
                         self.selected_native_token = Some(selection);
                     }
@@ -6118,7 +6228,7 @@ async fn run(
                 }
                 let local_is_file = matches!(&envelope.command, Command::ImportFile { .. });
                 let outcome: SourceResult<()> = match envelope.command {
-                    Command::Connect if actor.selected_native.is_some() => {
+                    Command::Connect if actor.selected_native.is_some() && !actor.full_profile_as_server() => {
                         if actor.state.can_stop || running.is_some() || refreshing.is_some() || system_flight.is_some() || actor.state.system_busy {
                             Err(DesktopError("busy").into())
                         } else if session_generation == u64::MAX {
@@ -6167,7 +6277,7 @@ async fn run(
                             }
                         }
                     }
-                    ref command if actor.selected_native.is_some() && command.requires_server_selection() => Err(DesktopError("profile_unavailable").into()),
+                    ref command if actor.native_blocks(command) => Err(DesktopError("profile_unavailable").into()),
                     Command::StartupPreferencesSet { request_id, expected_revision, autostart_into_tray, autoconnect } => actor.startup_save(request_id, expected_revision, Some((autostart_into_tray, autoconnect)), &control, envelope.generation).await.map_err(Into::into),
                     Command::AutoconnectTargetSet { request_id, expected_revision } => actor.startup_save(request_id, expected_revision, None, &control, envelope.generation).await.map_err(Into::into),
                     Command::ImportText { name, text } | Command::ImportFile { name, path: text } => {
@@ -6378,6 +6488,7 @@ async fn run(
                         if let Err(error) = actor.check_routing_apply(&command).await { Err(error.into()) }
                         else if actor.state.can_stop || (request_id.is_some() && actor.state.system_recovery_pending) || system_flight.is_some() || refreshing.is_some() || system_stop { Err(DesktopError("busy").into()) }
                         else if actor.pending.is_some() || scheduled.review.is_some() { Err(DesktopError("review_required").into()) }
+                        else if let Err(error) = actor.refresh_full_profile_server(&control, envelope.generation).await { Err(error) }
                         else if let Some(profile) = actor.selected.as_ref() {
                             match yonik_import::ServerIntent::from_server(&profile.server).map_err(|_| DesktopError("engine_config")).and_then(|server| actor.current_inline_policy().map(|(policy, revision)| (server, policy, revision))) {
                                 Ok((server, policy, routing_revision)) => {
@@ -6409,6 +6520,7 @@ async fn run(
                         else if actor.selected.is_none() { Err(DesktopError("profile_required").into()) }
                         else if actor.pending.is_some() || scheduled.review.is_some() { Err(DesktopError("review_required").into()) }
                         else if let Err(error) = actor.prepare_port() { Err(error.into()) }
+                        else if let Err(error) = actor.refresh_full_profile_server(&control, envelope.generation).await { Err(error) }
                         else if let Some(profile) = actor.selected.as_ref() {
                             if actor.pending.is_some() { Err(DesktopError("review_required").into()) }
                             else {
@@ -6819,9 +6931,21 @@ mod routing_regressions {
             })
             .await
             .expect("выбор DATA");
-        assert!(actor.selected.is_none());
+        // Профиль вне узкого плана подключается собираемым сервером-кандидатом.
+        assert_eq!(
+            actor.state.selected_kind,
+            Some(crate::full_profile_servers::KIND)
+        );
+        let candidate = actor.selected.as_ref().expect("сервер-кандидат");
+        assert_eq!(candidate.profile.id, id);
+        assert_eq!(
+            candidate.server.protocol(),
+            yonik_import::Protocol::Shadowsocks
+        );
         assert!(actor.selected_native.is_some());
-        assert_eq!(actor.state.selected_kind, Some("xray"));
+        // Дальше проверяется закрытый native gate профиля без собираемых кандидатов.
+        actor.selected = None;
+        actor.state.selected_kind = Some("xray");
         let control = Control {
             generation: AtomicU64::new(0),
             priority: watch::channel(Priority::default()).0,
