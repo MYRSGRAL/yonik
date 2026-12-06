@@ -201,8 +201,8 @@ ApplicationWindow {
         catalogRequestSequence += 1
         return catalogRequestSequence
     }
-    readonly property bool routingPresetsEnabled: !!state.routing &&
-        (state.routing.local_vpn_direct === true || !!state.routing.ru_direct && state.routing.ru_direct.enabled)
+    // RU Direct применяется и в System; обход через локальный VPN только Local.
+    readonly property bool routingLocalOnly: !!state.routing && state.routing.local_vpn_direct === true
     property bool routingPending: false
     property double routingRequestId: 0
     property double routingExpectedSavedId: 0
@@ -1306,13 +1306,13 @@ ApplicationWindow {
                         ActionButton {
                             objectName: "routingApplyButton"
                             text: window.tr("Применить к сети", "Apply to network")
-                            enabled: window.state.selected_kind !== "xray" && window.state.ready && !window.state.busy && !window.routingPending && window.state.connection_mode === "system" && !window.routingPresetsEnabled && (window.systemFakeDnsEnabled || (!(window.state.system_fake_dns || []).length && window.state.engine === "xray" && window.state.system_tun_available)) && !window.state.system_busy && !window.state.can_stop && !window.state.system_recovery_pending && !!window.state.selected_profile && window.state.source_generation !== null
+                            enabled: window.state.selected_kind !== "xray" && window.state.ready && !window.state.busy && !window.routingPending && window.state.connection_mode === "system" && !window.routingLocalOnly && (window.systemFakeDnsEnabled || (!(window.state.system_fake_dns || []).length && window.state.engine === "xray" && window.state.system_tun_available)) && !window.state.system_busy && !window.state.can_stop && !window.state.system_recovery_pending && !!window.state.selected_profile && window.state.source_generation !== null
                             onClicked: window.sendRouting({command: "routing_apply", source_generation: window.state.source_generation, snapshot_revision: window.state.revision, selected_profile_id: window.state.selected_profile})
                         }
                         SmallLabel {
                             Layout.fillWidth: true
-                            visible: window.state.connection_mode === "system" && window.routingPresetsEnabled
-                            text: window.tr("Для включённых пресетов выберите режим Local.", "Select Local mode to use the enabled presets.")
+                            visible: window.state.connection_mode === "system" && window.routingLocalOnly
+                            text: window.tr("Обход через локальный VPN работает только в режиме Local.", "Local VPN bypass works only in Local mode.")
                         }
                         SmallLabel { Layout.fillWidth: true; text: window.tr("Для применения правил системный помощник должен подтвердить доступ. Проверка правил сама по себе не проверяет подключение и привязку приложений.", "The system helper must confirm access before applying rules. Rule validation alone does not verify connectivity or application attribution.") }
                     }

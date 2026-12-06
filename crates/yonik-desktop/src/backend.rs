@@ -1466,6 +1466,13 @@ enum RoutingMutation {
     Default(String),
     LocalVpn(bool),
 }
+/// Политика черновика с пресетом, разрешённая для snapshot ссылки.
+/// `policy: None` фиксирует неудачу, чтобы не повторять разбор на каждом emit.
+struct ResolvedPreset {
+    snapshot: String,
+    policy: Option<Arc<yonik_domain::Policy>>,
+}
+
 #[derive(Serialize)]
 struct Snapshot {
     startup: startup_application::View,
@@ -1490,6 +1497,11 @@ struct Snapshot {
     routing_diagnostics: serde_json::Value,
     routing_explanation: serde_json::Value,
     routing: crate::editor::Draft,
+    /// Полная политика черновика с включённым пресетом для System.
+    /// `Draft::policy()` пресет не разрешает (нужен store), поэтому её заранее
+    /// разрешает Actor; сбрасывается при каждой замене `routing`.
+    #[serde(skip)]
+    routing_preset: Option<ResolvedPreset>,
     language: String,
     subscription_interval_seconds: u32,
     subscription_background: bool,
@@ -1563,17 +1575,41 @@ impl Snapshot {
             && !self.system_fake_dns.is_empty()
     }
 
-    fn validate_system_fake_dns_policy(&self) -> Result<()> {
-        let policy = self
-            .routing
-            .policy()
-            .map_err(|_| DesktopError("fake_dns_policy"))?;
-        crate::system_session::validate_fake_dns_policy(
-            &policy,
-            &self.system_fake_dns,
-            self.system_fake_dns_policy_resolver,
+    /// Разрешённая политика включённого пресета; `None`, если пресет выключен.
+    fn resolved_preset(&self) -> Option<Result<&yonik_domain::Policy>> {
+        let reference = self.routing.ru_direct.as_ref().filter(|r| r.enabled)?;
+        Some(
+            self.routing_preset
+                .as_ref()
+                .filter(|resolved| resolved.snapshot == reference.snapshot)
+                .and_then(|resolved| resolved.policy.as_deref())
+                .ok_or(DesktopError("routing_storage")),
         )
-        .map_err(|_| DesktopError("fake_dns_policy"))
+    }
+
+    /// Пресет готов для System: выключен или его политика уже разрешена.
+    fn system_preset_ready(&self) -> bool {
+        self.resolved_preset().is_none_or(|policy| policy.is_ok())
+    }
+
+    fn validate_system_fake_dns_policy(&self) -> Result<()> {
+        let validate = |policy: &yonik_domain::Policy| {
+            crate::system_session::validate_fake_dns_policy(
+                policy,
+                &self.system_fake_dns,
+                self.system_fake_dns_policy_resolver,
+            )
+            .map_err(|_| DesktopError("fake_dns_policy"))
+        };
+        match self.resolved_preset() {
+            Some(policy) => validate(policy.map_err(|_| DesktopError("fake_dns_policy"))?),
+            None => validate(
+                &self
+                    .routing
+                    .policy()
+                    .map_err(|_| DesktopError("fake_dns_policy"))?,
+            ),
+        }
     }
 
     /// Полный профиль провайдера рассчитан на Xray: finalmask и XHTTP есть
@@ -1609,6 +1645,7 @@ impl Snapshot {
             routing_diagnostics: crate::editor::Draft::default().diagnostics(),
             routing_explanation: serde_json::Value::Null,
             routing: crate::editor::Draft::default(),
+            routing_preset: None,
             routing_revision: Some(0),
             error_contexts: Contexts::default(),
             error_generation: 0,
@@ -2228,8 +2265,14 @@ impl Actor {
         Ok(())
     }
 
+    /// Обход через локальный VPN читает таблицу маршрутов при Local Connect
+    /// и в System неприменим.
     fn local_only_routing(&self) -> bool {
         self.state.routing.local_vpn_direct
+    }
+
+    fn routing_presets_enabled(&self) -> bool {
+        self.local_only_routing()
             || self
                 .state
                 .routing
@@ -2238,6 +2281,33 @@ impl Actor {
                 .is_some_and(|preset| preset.enabled)
     }
 
+    /// Разрешает политику с пресетом один раз на черновик (включая неудачу),
+    /// а не на каждый emit. Замена `routing` сбрасывает кеш.
+    fn refresh_routing_preset(&mut self) {
+        let Some(snapshot) = self
+            .state
+            .routing
+            .ru_direct
+            .as_ref()
+            .filter(|reference| reference.enabled)
+            .map(|reference| reference.snapshot.clone())
+        else {
+            self.state.routing_preset = None;
+            return;
+        };
+        if self
+            .state
+            .routing_preset
+            .as_ref()
+            .is_some_and(|resolved| resolved.snapshot == snapshot)
+        {
+            return;
+        }
+        let policy = self.preset_policy(&self.state.routing).ok().map(Arc::new);
+        self.state.routing_preset = Some(ResolvedPreset { snapshot, policy });
+    }
+
+    /// System получает ту же политику с пресетом, что и Local Connect.
     fn current_inline_policy(&self) -> Result<(yonik_linux::system_policy::InlinePolicy, i64)> {
         let revision = self
             .routing_revision
@@ -2245,7 +2315,7 @@ impl Actor {
         if self.local_only_routing() {
             return Err(DesktopError("routing_local_only"));
         }
-        let policy = self.state.routing.policy().map_err(DesktopError)?;
+        let policy = self.preset_policy(&self.state.routing)?;
         let inline = inline_policy_conversion::inline_policy(&policy)
             .map_err(|_| DesktopError("system_unsupported"))?;
         Ok((inline, revision))
@@ -2365,6 +2435,8 @@ impl Actor {
         self.state.routing_diagnostics = candidate.diagnostics();
         self.state.routing_explanation = serde_json::Value::Null;
         self.state.routing = candidate;
+        self.state.routing_preset = None;
+        self.refresh_routing_preset();
         Ok(())
     }
 
@@ -2610,6 +2682,7 @@ impl Actor {
     }
     fn emit(&mut self) {
         self.startup_view();
+        self.refresh_routing_preset();
         if self.state.presets.stopping
             && matches!(self.state.status, "Disconnected" | "NoManagedPolicy")
         {
@@ -2637,8 +2710,10 @@ impl Actor {
             && !self.state.system_busy
             && !self.state.busy
             && self.state.pending.is_none()
-            && (!self.local_only_routing()
-                || self.state.connection_mode == ConnectionMode::Local && self.selected.is_some())
+            && (!self.routing_presets_enabled()
+                || self.selected.is_some()
+                    && (self.state.connection_mode == ConnectionMode::Local
+                        || !self.local_only_routing() && self.state.system_preset_ready()))
             && self.state.routing.base_policy().is_ok_and(|policy| {
                 unsupported_connect_policy(&policy, self.state.connection_mode).is_none()
             });
@@ -2665,7 +2740,8 @@ impl Actor {
         if self.pending.is_some() || self.state.pending.is_some() {
             return Err(DesktopError("review_required").into());
         }
-        if self.local_only_routing() {
+        // Полный профиль не применяет пресеты маршрутизации ни в одном режиме.
+        if self.routing_presets_enabled() {
             return Err(DesktopError("routing_local_only").into());
         }
         let intent = self.native_connect_intent(control, generation).await?;
@@ -5328,7 +5404,9 @@ async fn run(
         {
             Some(draft) => {
                 actor.state.routing = draft;
+                actor.state.routing_preset = None;
                 actor.routing_revision = Some(revision);
+                actor.refresh_routing_preset();
             }
             None => {
                 actor.routing_revision = None;
@@ -7410,6 +7488,122 @@ mod routing_regressions {
             .is_err()
         );
         assert!(actor.state.routing.local_vpn_direct);
+        drop(actor);
+        drop(lock);
+        std::fs::remove_dir_all(path).expect("fixture");
+    }
+    #[tokio::test]
+    async fn builtin_ru_direct_connects_in_system_mode_with_the_full_policy() {
+        let (mut actor, lock, path) = fixture().await;
+        actor.presets = None;
+        actor
+            .source_command(
+                serde_json::from_value(serde_json::json!({
+                    "command": "add_source", "name": "ru", "url": "https://example.org/uri",
+                    "local_exception": false, "route": "direct", "hwid_enabled": false
+                }))
+                .expect("источник"),
+            )
+            .await
+            .expect("добавить без fetch");
+        let source = actor.state.source_id.expect("источник");
+        actor.routing_repository().commit_snapshot(source, 1, 0, yonik_linux::SnapshotInput {
+            body: b"vless://00000000-0000-0000-0000-000000000001@example.org:443?security=tls&sni=edge.example#ru".to_vec(),
+            metadata: b"{}".to_vec(), validators: None,
+        }).await.expect("snapshot");
+        actor.page().await.expect("проекция");
+        let profile = actor
+            .service()
+            .select_profile(actor.state.profiles[0].id, actor.state.revision)
+            .await
+            .expect("цель");
+        actor.startup_select_profile(profile).await.expect("выбор");
+        actor.state.ready = true;
+        send(
+            &mut actor,
+            serde_json::json!({"command":"preset_activate","enabled":true,"builtin":true,
+                "expected_revision":0,"request_id":1}),
+        )
+        .await
+        .expect("включение встроенного источника");
+        actor.state.connection_mode = ConnectionMode::System;
+        actor.emit();
+        assert!(actor.state.system_preset_ready());
+        assert!(actor.state.can_connect, "RU Direct больше не только Local");
+
+        // System получает ту же политику с пресетом, что и Local.
+        let (inline, _) = actor
+            .current_inline_policy()
+            .expect("политика System с пресетом");
+        let wire = inline.policy();
+        assert_eq!(wire.policy().preset_rules.len(), 2);
+        // Больше 64 точечных префиксов helper: нужен публичный Direct worker.
+        assert!(wire.enabled_direct_prefixes().count() > 64);
+        let domain = "api.gosuslugi.ru".parse().expect("домен");
+        assert!(wire.policy().preset_rules.iter().any(|rule| {
+            rule.action == yonik_domain::Action::Direct
+                && rule
+                    .conditions
+                    .domains
+                    .iter()
+                    .any(|pattern| pattern.matches(&domain))
+        }));
+
+        // Полный запрос Prepare (сервер, политика, максимум fake DNS) в лимите D-Bus.
+        let server = yonik_import::ServerIntent::from_server(
+            &actor.selected.as_ref().expect("выбранный сервер").server,
+        )
+        .expect("сервер");
+        let suffixes: Vec<String> = (0..32)
+            .map(|index| {
+                let label = format!("{index:02}{}", "a".repeat(59));
+                format!("{label}.{label}.{label}.{}.test", "b".repeat(62))
+            })
+            .collect();
+        assert!(suffixes.iter().all(|suffix| suffix.len() == 253));
+        let request = serde_json::json!({"version":1,"mode":"system_profile_fake_dns",
+            "engine":"sing-box","kill_switch":true,"server":server,
+            "fake_dns_domains":suffixes,"fake_dns_policy_resolver":"127.0.0.53:53",
+            "policy":wire})
+        .to_string();
+        assert!(request.len() < 64 * 1024, "{}", request.len());
+
+        // Fake DNS видит правила пресета: пересечение с Direct по имени отклоняется.
+        actor.state.system_fake_dns = vec!["example.test".into()];
+        // CIDR-правила пресета требуют resolver политики Fake DNS.
+        assert!(actor.state.validate_system_fake_dns_policy().is_err());
+        actor.state.system_fake_dns_policy_resolver = Some("127.0.0.53:53".parse().expect("адрес"));
+        assert!(actor.state.validate_system_fake_dns_policy().is_ok());
+        actor.state.system_fake_dns = vec!["gosuslugi.ru".into()];
+        assert_eq!(
+            actor
+                .state
+                .validate_system_fake_dns_policy()
+                .expect_err("пересечение с пресетом")
+                .0,
+            "fake_dns_policy"
+        );
+        actor.state.system_fake_dns = Vec::new();
+        actor.state.system_fake_dns_policy_resolver = None;
+
+        // Обход через локальный VPN остаётся только Local.
+        send(
+            &mut actor,
+            serde_json::json!({"command":"routing_local_vpn","enabled":true,
+                "expected_revision":1,"request_id":2}),
+        )
+        .await
+        .expect("локальный VPN");
+        actor.emit();
+        assert!(!actor.state.can_connect);
+        assert_eq!(
+            actor
+                .current_inline_policy()
+                .err()
+                .expect("System недоступен")
+                .0,
+            "routing_local_only"
+        );
         drop(actor);
         drop(lock);
         std::fs::remove_dir_all(path).expect("fixture");
