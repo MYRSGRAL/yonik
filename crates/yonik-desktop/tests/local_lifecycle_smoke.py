@@ -77,8 +77,8 @@ def main() -> None:
                         "trojan://lifecycle-private@example.com:443#local",
                     ),
                 ),
-                ui("click", "importTextButton"),
-                ui("click", "localImportBackupButton", when={"pending": True}),
+                # Резервная копия создаётся в окне импорта до автоматического сохранения.
+                ui("click", "localImportBackupButton"),
                 ui(
                     "select_file",
                     "localImportBackupDialog",
@@ -86,7 +86,7 @@ def main() -> None:
                 ),
                 ui(
                     "click",
-                    "approveRefreshButton",
+                    "importTextButton",
                     when={
                         "maintenance_ack": {
                             "request_id": 1,

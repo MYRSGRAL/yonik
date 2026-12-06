@@ -346,22 +346,27 @@ def run_case(
                 ),
                 step({"sources_count": 1, "busy": False}, "refresh"),
             ]
-            if partial:
-                approve = step({"pending": True, "busy": False}, "approve_refresh")
-                approve["capture"] = True
-                steps.append(approve)
-            steps.append(
-                step(
-                    {
-                        "profiles_count": len(bodies) - int(partial),
-                        "busy": False,
-                        "pending": False,
-                    },
-                    "select_profile",
-                    id=1,
-                    revision=1,
-                )
+            select = step(
+                {
+                    "profiles_count": len(bodies) - int(partial),
+                    "busy": False,
+                    "pending": False,
+                },
+                "select_profile",
+                id=1,
+                revision=1,
             )
+            if partial:
+                # Частичный отчёт сохраняется без окна подтверждения, итог виден в строке статуса.
+                select["ui_when"] = {
+                    "subscriptionFeedback": {
+                        "text": {
+                            "contains": f"Добавлено {len(bodies) - 1}, пропущено 1"
+                        }
+                    }
+                }
+                select["capture"] = True
+            steps.append(select)
             if tcp_status is not None:
                 steps.append(step({"selected_profile": 1}, "check_tcp"))
                 finish_when = {"tcp_status": tcp_status, "tcp_busy": False}

@@ -1,4 +1,4 @@
-"""Настоящие Qt input, review, approve/discard и safe error локального импорта."""
+"""Настоящие Qt input, автосохранение, backup/повтор/отмена и safe error локального импорта."""
 
 from __future__ import annotations
 
@@ -69,23 +69,30 @@ def main() -> None:
                         value="trojan://synthetic-text-secret@example.com:443#text\nunknown://rejected",
                     ),
                     ui("click", "importTextButton"),
+                    # Без резервной копии первое сохранение отказывает: отчёт
+                    # остаётся только в памяти и отменяется кнопкой рядом с ошибкой.
                     ui(
                         "click",
-                        "discardRefreshButton",
-                        when={"pending": True},
+                        "importDiscardButton",
+                        when={"pending": True, "busy": False},
                         expect={
-                            "importAcceptedCount": {"text": "Готово к сохранению: 1"},
-                            "importRejectedCount": {"text": "Пропущено: 1"},
+                            "importDiscardButton": {"visible": True},
+                            "importBackupButton": {"visible": True},
                         },
                     ),
-                    ui("click", "sourceOptionsButton", when={"pending": False}),
+                    ui(
+                        "click",
+                        "sourceOptionsButton",
+                        when={"pending": False, "sources_total": 0},
+                    ),
                     ui("click", "configImportAction"),
                     ui("click", "importFileButton"),
                     ui("select_file", "localImportFileDialog", value=str(selected)),
                     ui(
                         "click",
-                        "discardRefreshButton",
-                        when={"pending": True},
+                        "importDiscardButton",
+                        when={"pending": True, "busy": False},
+                        expect={"importDiscardButton": {"visible": True}},
                     ),
                     ui("click", "sourceOptionsButton", when={"pending": False}),
                     ui("click", "configImportAction"),
@@ -145,7 +152,14 @@ def main() -> None:
                     value="trojan://synthetic-text-secret@example.com:443#text\nunknown://rejected",
                 ),
                 ui("click", "importTextButton"),
-                ui("click", "localImportBackupButton", when={"pending": True}),
+                # Отказ первого сохранения без копии; копия из строки ошибки
+                # повторяет сохранение без дополнительного подтверждения.
+                ui(
+                    "click",
+                    "importBackupButton",
+                    when={"pending": True, "busy": False},
+                    expect={"importBackupButton": {"visible": True}},
+                ),
                 ui(
                     "select_file",
                     "localImportBackupDialog",
@@ -153,34 +167,46 @@ def main() -> None:
                 ),
                 ui(
                     "click",
-                    "approveRefreshButton",
+                    "sourceOptionsButton",
                     when={
-                        "pending": True,
-                        "ready": True,
+                        "pending": False,
                         "busy": False,
+                        "profiles_count": 1,
                         "maintenance_ack": {
                             "request_id": 1,
                             "phase": "complete",
                             "error": None,
                         },
                     },
-                ),
-                ui(
-                    "click",
-                    "sourceOptionsButton",
-                    when={"pending": False, "profiles_count": 1},
+                    expect={
+                        "subscriptionFeedback": {"text": "Добавлено 1, пропущено 1"}
+                    },
                 ),
                 ui("click", "configImportAction"),
                 ui("text", "localImportTextInput", value="unknown://rejected"),
                 ui("click", "importTextButton"),
-                ui("click", "discardRefreshButton", when={"pending": True}),
-                ui("click", "sourceOptionsButton", when={"pending": False}),
+                # Без распознанных профилей ничего не сохраняется, ошибка видна.
+                ui(
+                    "click",
+                    "sourceOptionsButton",
+                    when={"pending": False, "busy": False, "sources_total": 1},
+                    expect={
+                        "subscriptionFeedback": {
+                            "text": {"contains": "Подходящих профилей нет"}
+                        }
+                    },
+                ),
                 ui("click", "configImportAction"),
                 ui("click", "importFileButton"),
                 ui("select_file", "localImportFileDialog", value=str(selected)),
-                ui("click", "approveRefreshButton", when={"pending": True}),
                 {
-                    "when": {"pending": False, "profiles_count": 1},
+                    "when": {
+                        "pending": False,
+                        "busy": False,
+                        "profiles_count": 1,
+                        "sources_total": 2,
+                    },
+                    "ui_when": {"subscriptionFeedback": {"text": "Добавлено 1"}},
                     "command": {
                         "command": "import_file",
                         "name": "error",
