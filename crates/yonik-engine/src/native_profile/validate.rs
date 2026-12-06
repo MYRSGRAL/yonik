@@ -1,4 +1,5 @@
 use super::graph::*;
+use crate::finalmask::{self, MaskError, MaskPolicy};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 use yonik_import::NativeProfile;
@@ -124,64 +125,15 @@ pub(super) fn resource(s: &str, ip: bool) -> Result<Option<OwnedResourceRequirem
     }
     Ok(None)
 }
-fn mask(v: &Value) -> Result<()> {
-    object(v, &[("tcp", 'a'), ("quicParams", 'o')]).map_err(|_| Error::UnsupportedMask)?;
-    for mask in array(v, "tcp")? {
-        object(mask, &[("type", 's'), ("settings", 'o')])?;
-        if text(mask, "type")? != "header-custom" {
-            return Err(Error::UnsupportedMask);
-        }
-        let settings = &mask["settings"];
-        object(settings, &[("clients", 'a'), ("servers", 'a')])?;
-        for key in ["clients", "servers"] {
-            for sequence in array(settings, key)? {
-                for item in sequence.as_array().ok_or(Error::Schema)? {
-                    object(item, &[("type", 's'), ("packet", 's'), ("rand", 'n')])?;
-                    if let Some(rand) = item.get("rand") {
-                        if rand.as_u64().is_none_or(|n| n > 4096) || item.get("packet").is_some() {
-                            return Err(Error::UnsupportedMask);
-                        }
-                    } else {
-                        choice(item, "type", &["str", "hex", "base64"])?;
-                        let packet = text(item, "packet")?;
-                        match text(item, "type")? {
-                            "hex"
-                                if packet.len() % 2 != 0
-                                    || !packet.bytes().all(|b| b.is_ascii_hexdigit()) =>
-                            {
-                                return Err(Error::UnsupportedMask);
-                            }
-                            "base64" => {
-                                use base64::Engine;
-                                base64::engine::general_purpose::STANDARD
-                                    .decode(packet)
-                                    .map_err(|_| Error::UnsupportedMask)?;
-                            }
-                            _ => (),
-                        }
-                    }
-                }
-            }
+impl From<MaskError> for Error {
+    fn from(error: MaskError) -> Self {
+        match error {
+            MaskError::Schema => Error::Schema,
+            MaskError::UnsupportedField => Error::UnsupportedField,
+            MaskError::UnsupportedMask => Error::UnsupportedMask,
+            MaskError::UnsupportedCongestion => Error::UnsupportedCongestion,
         }
     }
-    if let Some(q) = v.get("quicParams") {
-        object(
-            q,
-            &[
-                ("congestion", 's'),
-                ("bbrProfile", 's'),
-                ("disablePathMTUDiscovery", 'b'),
-            ],
-        )?;
-        choice(q, "congestion", &["", "bbr", "reno"]).map_err(|_| Error::UnsupportedCongestion)?;
-        choice(
-            q,
-            "bbrProfile",
-            &["", "conservative", "standard", "aggressive"],
-        )
-        .map_err(|_| Error::UnsupportedCongestion)?;
-    }
-    Ok(())
 }
 fn stream(v: &Value) -> Result<TransportProtocol> {
     object(
@@ -336,7 +288,7 @@ fn stream(v: &Value) -> Result<TransportProtocol> {
         }
     }
     if let Some(m) = v.get("finalmask") {
-        mask(m)?;
+        finalmask::validate(m, MaskPolicy::NativeProfile)?;
     }
     let xhttp_h3 = network == "xhttp"
         && v["security"] == "tls"
