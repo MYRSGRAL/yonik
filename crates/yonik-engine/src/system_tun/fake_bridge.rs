@@ -152,8 +152,9 @@ impl SystemFakeDnsBridge {
     }
 
     /// Принимает только публичный профиль с непустой политикой по CIDR.
-    pub fn supports_resolved_cidr_policy(policy: &Policy) -> bool {
-        if !supports_public_fake_dns_policy(policy) {
+    /// Direct по имени допустим только вне суффиксов Fake DNS.
+    pub fn supports_resolved_cidr_policy(policy: &Policy, suffixes: &[String]) -> bool {
+        if !supports_public_fake_dns_policy(policy, suffixes) {
             return false;
         }
         enabled_rules(policy).any(|rule| !rule.conditions.destinations.is_empty())
@@ -632,7 +633,7 @@ fn enabled_rules(policy: &Policy) -> impl Iterator<Item = &Rule> {
         .filter(|rule| rule.enabled)
 }
 
-fn supports_public_fake_dns_policy(policy: &Policy) -> bool {
+fn supports_public_fake_dns_policy(policy: &Policy, suffixes: &[String]) -> bool {
     policy.default_action == Action::Proxy
         && policy.private_networks.is_empty()
         && policy.private_domains.is_empty()
@@ -647,8 +648,44 @@ fn supports_public_fake_dns_policy(policy: &Policy) -> bool {
                             .conditions
                             .destinations
                             .iter()
-                            .all(|cidr| cidr.prefix_len() != 0)))
+                            .all(|cidr| cidr.prefix_len() != 0))
+                    || direct_names_outside_fake(rule, suffixes))
         })
+}
+
+/// Direct по имени исполняется только на буквальном входе через sniffing
+/// без повторного разрешения. Имя под суффиксом Fake DNS получило бы
+/// Fake-IP, и прямое соединение потребовало бы разрешить его снова через
+/// fake stub, поэтому любое пересечение с суффиксами отклоняется.
+fn direct_names_outside_fake(rule: &Rule, suffixes: &[String]) -> bool {
+    let Ok(suffixes) = parse_suffixes(suffixes) else {
+        return false;
+    };
+    rule.action == Action::Direct
+        && rule.conditions.destinations.is_empty()
+        && !rule.conditions.domains.is_empty()
+        && rule.conditions.domains.iter().all(|pattern| {
+            !suffixes
+                .iter()
+                .any(|suffix| suffix.matches(pattern.name()) || pattern.matches(suffix.name()))
+        })
+}
+
+fn parse_suffixes(suffixes: &[String]) -> Result<Vec<DomainPattern>, PolicyCompileError> {
+    suffixes
+        .iter()
+        .map(|suffix| suffix.parse().map(DomainPattern::Suffix))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| PolicyCompileError::InvalidPolicy)
+}
+
+/// Direct по имени требует sniffing на буквальном входе.
+fn has_direct_names(policy: &Policy) -> bool {
+    enabled_rules(policy).any(|rule| {
+        rule.action == Action::Direct
+            && !rule.conditions.domains.is_empty()
+            && rule.conditions.destinations.is_empty()
+    })
 }
 
 fn scoped_fake_dns_policy_mode<'a>(
@@ -656,7 +693,7 @@ fn scoped_fake_dns_policy_mode<'a>(
     suffixes: &[String],
 ) -> Result<ScopedFakePolicy<'a>, PolicyCompileError> {
     let rules = || enabled_rules(policy);
-    if !supports_public_fake_dns_policy(policy) {
+    if !supports_public_fake_dns_policy(policy, suffixes) {
         return Err(PolicyCompileError::InvalidPolicy);
     }
     if rules().all(|rule| rule.action == Action::Proxy && rule.conditions.domains.is_empty()) {
@@ -664,21 +701,19 @@ fn scoped_fake_dns_policy_mode<'a>(
     }
 
     // SOCKS reinjection получает каноническое имя из живой Fake-IP записи.
-    let suffixes = suffixes
-        .iter()
-        .map(|suffix| suffix.parse().map(DomainPattern::Suffix))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| PolicyCompileError::InvalidPolicy)?;
+    let suffixes = parse_suffixes(suffixes)?;
     if rules().any(|rule| {
         (!rule.conditions.destinations.is_empty() && !rule.conditions.domains.is_empty())
             || (rule.action == Action::Block
                 && rule.conditions.domains.is_empty()
                 && rule.conditions.destinations.is_empty())
-            || rule
-                .conditions
-                .domains
-                .iter()
-                .any(|pattern| !suffixes.iter().any(|suffix| suffix.matches(pattern.name())))
+            // Direct по имени уже проверен: он целиком вне суффиксов Fake DNS.
+            || (rule.action != Action::Direct
+                && rule
+                    .conditions
+                    .domains
+                    .iter()
+                    .any(|pattern| !suffixes.iter().any(|suffix| suffix.matches(pattern.name()))))
     }) {
         return Err(PolicyCompileError::InvalidPolicy);
     }
@@ -742,7 +777,9 @@ pub fn compile_system_fake_dns_policy_at(
     suffixes: &[String],
 ) -> Result<CompiledConfig, PolicyCompileError> {
     let mode = match bridge.resolved_direct_auth() {
-        Some(direct_auth) if SystemFakeDnsBridge::supports_resolved_cidr_policy(policy) => {
+        Some(direct_auth)
+            if SystemFakeDnsBridge::supports_resolved_cidr_policy(policy, suffixes) =>
+        {
             let proxy_suffixes =
                 if enabled_rules(policy).any(|rule| !rule.conditions.domains.is_empty()) {
                     let names = suffixes
@@ -775,12 +812,23 @@ pub fn compile_system_fake_dns_policy_at(
     }
 
     validate_bridge(remote, port, tun, bridge).map_err(PolicyCompileError::Server)?;
+    // Fake-IP имена идут прежним путём через reinject. Буквальный трафик
+    // получает sniffing только ради Direct по имени вне суффиксов Fake DNS.
+    let sniffed = has_direct_names(policy);
+    // IP-only guard локального SOCKS сохраняется: имя без IP не проходит
+    // CIDR-правила. В режимах по имени guard остаётся проверкой имени.
+    // В NamesAndLiteral guard уже ограничен входом fake-ip-reinject.
+    let guard = match mode {
+        ScopedFakePolicy::ResolvedCidr { .. } => Some((INVALID_WIRE_NAME, ".")),
+        ScopedFakePolicy::NamesAndLiteral => None,
+        _ => Some((INVALID_WIRE_NAME, INVALID_WIRE_NAME)),
+    };
     let config = match mode {
         ScopedFakePolicy::ProxyOnly => {
             crate::routing::compile_tun_policy(server, engine, port, probe_port, policy)
         }
         ScopedFakePolicy::ResolvedCidr { .. } => crate::routing::compile_tun_resolved_fake_policy(
-            server, engine, port, probe_port, policy,
+            server, engine, port, probe_port, policy, sniffed,
         ),
         ScopedFakePolicy::Names => crate::routing::compile_policy(
             server,
@@ -791,11 +839,17 @@ pub fn compile_system_fake_dns_policy_at(
             PolicyMode::Names,
         ),
         ScopedFakePolicy::NamesAndLiteral => crate::routing::compile_tun_fake_literal_policy(
-            server, engine, port, probe_port, policy,
+            server, engine, port, probe_port, policy, sniffed,
         ),
     }?;
     attach_fake_dns(config, tun, bridge, mode)
         .and_then(|config| config.bind_system_proxy_address(server, remote))
+        .and_then(|mut config| {
+            if sniffed {
+                super::enable_tun_sniffing(&mut config, guard)?;
+            }
+            Ok(config)
+        })
         .map_err(PolicyCompileError::Server)
 }
 
@@ -852,7 +906,8 @@ mod tests {
 
     #[test]
     fn resolved_cidr_mode_requires_public_policy_with_cidrs_and_resolver() {
-        let supports = SystemFakeDnsBridge::supports_resolved_cidr_policy;
+        let supports =
+            |policy: &Policy| SystemFakeDnsBridge::supports_resolved_cidr_policy(policy, &[]);
         let mut policy = Policy::default();
         assert!(!supports(&policy));
         policy
@@ -2147,5 +2202,288 @@ mod tests {
             ),
             Err(crate::PolicyCompileError::ProbePort)
         ));
+    }
+
+    fn named_rule(id: u64, action: Action, patterns: Vec<DomainPattern>) -> yonik_domain::Rule {
+        yonik_domain::Rule {
+            id,
+            enabled: true,
+            action,
+            conditions: yonik_domain::Conditions {
+                domains: patterns,
+                ..Default::default()
+            },
+        }
+    }
+
+    fn ru_direct_names() -> yonik_domain::Rule {
+        named_rule(
+            10,
+            Action::Direct,
+            vec![
+                DomainPattern::Suffix("example.ru".parse().unwrap()),
+                DomainPattern::Exact("exact.example.su".parse().unwrap()),
+            ],
+        )
+    }
+
+    fn fake_proxy_rule() -> yonik_domain::Rule {
+        named_rule(
+            1,
+            Action::Proxy,
+            vec![DomainPattern::Suffix("fake.test".parse().unwrap())],
+        )
+    }
+
+    fn rules_of(config: &Value) -> &Vec<Value> {
+        config["routing"]["rules"]
+            .as_array()
+            .or_else(|| config["route"]["rules"].as_array())
+            .unwrap()
+    }
+
+    #[test]
+    fn direct_names_outside_fake_suffixes_are_sniffed_in_every_scoped_mode() {
+        let imported = yonik_import::import_bytes(
+            b"vless://00112233-4455-6677-8899-aabbccddeeff@10.203.0.2:24443?security=none".to_vec(),
+        )
+        .unwrap();
+        let server = &imported.servers[0];
+        let tun = SystemTun::new(1, 1500, 99, vec!["198.18.0.1/30".parse().unwrap()]).unwrap();
+        let suffixes = ["fake.test".to_owned()];
+        let names = Policy {
+            user_rules: vec![fake_proxy_rule()],
+            preset_rules: vec![ru_direct_names()],
+            ..Default::default()
+        };
+        let literal = Policy {
+            user_rules: vec![fake_proxy_rule()],
+            preset_rules: vec![
+                ru_direct_names(),
+                cidr_rule(11, Action::Direct, "192.0.2.0/24"),
+            ],
+            ..Default::default()
+        };
+        assert!(validate_scoped_fake_dns_policy(&names, &suffixes).is_ok());
+        assert!(validate_scoped_fake_dns_policy(&literal, &suffixes).is_ok());
+        assert!(SystemFakeDnsBridge::supports_resolved_cidr_policy(
+            &literal, &suffixes
+        ));
+        let resolved_bridge = empty_bridge()
+            .with_policy_resolver("192.0.2.53:5353".parse().unwrap())
+            .unwrap()
+            .with_resolved_cidr_policy()
+            .unwrap();
+        let scoped_bridge = empty_bridge();
+        let others = json!(["local", "probe", "fake-ip-reinject"]);
+        // (политика, мост, guard и его входы, входы правил по имени)
+        let cases = [
+            (
+                &names,
+                &scoped_bridge,
+                INVALID_WIRE_NAME,
+                others.clone(),
+                None,
+            ),
+            (
+                &literal,
+                &scoped_bridge,
+                INVALID_WIRE_NAME,
+                json!(["fake-ip-reinject"]),
+                Some(json!(["fake-ip-reinject", "system-tun"])),
+            ),
+            (&literal, &resolved_bridge, ".", others, None),
+        ];
+        for engine in [Engine::Xray, Engine::SingBox] {
+            for (policy, bridge, guard, guard_inbounds, scope) in &cases {
+                let config = compile_system_fake_dns_policy(
+                    server,
+                    engine,
+                    port(12556),
+                    port(12552),
+                    policy,
+                    &tun,
+                    bridge,
+                    &suffixes,
+                )
+                .unwrap()
+                .value;
+                let rules = rules_of(&config);
+                let tun_inbound = config["inbounds"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|inbound| inbound["tag"] == "system-tun")
+                    .unwrap();
+                let (ingress, guard_rule, direct_rule) = match engine {
+                    Engine::Xray => {
+                        assert_eq!(
+                            tun_inbound["sniffing"],
+                            json!({"enabled":true,"destOverride":["http","tls","quic"],
+                                "routeOnly":true})
+                        );
+                        (
+                            "inboundTag",
+                            json!({"type":"field","inboundTag":guard_inbounds,
+                                "domain":[format!("regexp:{guard}")],"outboundTag":"block"}),
+                            rules
+                                .iter()
+                                .find(|rule| {
+                                    rule["domain"]
+                                        == json!(["domain:example.ru", "full:exact.example.su"])
+                                })
+                                .unwrap(),
+                        )
+                    }
+                    Engine::SingBox => {
+                        assert_eq!(
+                            rules[0],
+                            json!({"inbound":["system-tun"],"action":"sniff",
+                                "sniffer":["http","tls","quic"]})
+                        );
+                        (
+                            "inbound",
+                            json!({"inbound":guard_inbounds,
+                                "domain_regex":[guard],"action":"reject"}),
+                            rules
+                                .iter()
+                                .find(|rule| rule["domain_suffix"] == json!(["example.ru"]))
+                                .unwrap(),
+                        )
+                    }
+                };
+                assert_eq!(rules.iter().filter(|rule| **rule == guard_rule).count(), 1);
+                let direct = match engine {
+                    Engine::Xray => &direct_rule["outboundTag"],
+                    Engine::SingBox => &direct_rule["outbound"],
+                };
+                assert_eq!(direct, "direct");
+                assert_eq!(direct_rule.get(ingress), scope.as_ref());
+                // Транспорт Fake-IP по-прежнему стоит до правил политики.
+                let lookup = rules
+                    .iter()
+                    .position(|rule| rule.to_string().contains("fake-ip-lookup"))
+                    .unwrap();
+                let first_policy = rules.iter().position(|rule| *rule == guard_rule).unwrap();
+                assert!(lookup < first_policy);
+            }
+        }
+    }
+
+    #[test]
+    fn direct_names_overlapping_fake_suffixes_are_rejected() {
+        let imported = yonik_import::import_bytes(
+            b"vless://00112233-4455-6677-8899-aabbccddeeff@10.203.0.2:24443?security=none".to_vec(),
+        )
+        .unwrap();
+        let server = &imported.servers[0];
+        let tun = SystemTun::new(1, 1500, 99, vec!["198.18.0.1/30".parse().unwrap()]).unwrap();
+        let resolved_bridge = empty_bridge()
+            .with_policy_resolver("192.0.2.53:5353".parse().unwrap())
+            .unwrap()
+            .with_resolved_cidr_policy()
+            .unwrap();
+        for (suffix, pattern) in [
+            // Суффикс Fake DNS шире правила.
+            ("ru", DomainPattern::Suffix("example.ru".parse().unwrap())),
+            // Правило шире суффикса Fake DNS.
+            (
+                "mail.example.ru",
+                DomainPattern::Suffix("example.ru".parse().unwrap()),
+            ),
+            (
+                "example.ru",
+                DomainPattern::Exact("example.ru".parse().unwrap()),
+            ),
+        ] {
+            let suffixes = [suffix.to_owned()];
+            let policy = Policy {
+                preset_rules: vec![
+                    named_rule(10, Action::Direct, vec![pattern]),
+                    cidr_rule(11, Action::Direct, "192.0.2.0/24"),
+                ],
+                ..Default::default()
+            };
+            assert!(validate_scoped_fake_dns_policy(&policy, &suffixes).is_err());
+            assert!(!SystemFakeDnsBridge::supports_resolved_cidr_policy(
+                &policy, &suffixes
+            ));
+            for bridge in [&empty_bridge(), &resolved_bridge] {
+                for engine in [Engine::Xray, Engine::SingBox] {
+                    assert!(
+                        compile_system_fake_dns_policy(
+                            server,
+                            engine,
+                            port(12556),
+                            port(12552),
+                            &policy,
+                            &tun,
+                            bridge,
+                            &suffixes,
+                        )
+                        .is_err()
+                    );
+                }
+            }
+        }
+        let mut policy = Policy {
+            preset_rules: vec![ru_direct_names()],
+            ..Default::default()
+        };
+        // Пустые и некорректные суффиксы не доказывают отсутствие пересечения.
+        assert!(validate_scoped_fake_dns_policy(&policy, &["bad..name".to_owned()]).is_err());
+        assert!(validate_scoped_fake_dns_policy(&policy, &["other.test".to_owned()]).is_ok());
+        // Direct по имени вместе с CIDR в одном правиле не ослабляется.
+        policy.preset_rules[0]
+            .conditions
+            .destinations
+            .push("192.0.2.0/24".parse().unwrap());
+        assert!(validate_scoped_fake_dns_policy(&policy, &["other.test".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn fake_policies_without_direct_names_are_not_sniffed() {
+        let imported = yonik_import::import_bytes(
+            b"vless://00112233-4455-6677-8899-aabbccddeeff@10.203.0.2:24443?security=none".to_vec(),
+        )
+        .unwrap();
+        let server = &imported.servers[0];
+        let tun = SystemTun::new(1, 1500, 99, vec!["198.18.0.1/30".parse().unwrap()]).unwrap();
+        let suffixes = ["fake.test".to_owned()];
+        let names = Policy {
+            user_rules: vec![fake_proxy_rule()],
+            ..Default::default()
+        };
+        let literal = Policy {
+            user_rules: vec![fake_proxy_rule()],
+            preset_rules: vec![cidr_rule(11, Action::Direct, "192.0.2.0/24")],
+            ..Default::default()
+        };
+        let resolved_bridge = empty_bridge()
+            .with_policy_resolver("192.0.2.53:5353".parse().unwrap())
+            .unwrap()
+            .with_resolved_cidr_policy()
+            .unwrap();
+        let scoped_bridge = empty_bridge();
+        for engine in [Engine::Xray, Engine::SingBox] {
+            for (policy, bridge) in [
+                (&names, &scoped_bridge),
+                (&literal, &scoped_bridge),
+                (&literal, &resolved_bridge),
+            ] {
+                let config = compile_system_fake_dns_policy(
+                    server,
+                    engine,
+                    port(12556),
+                    port(12552),
+                    policy,
+                    &tun,
+                    bridge,
+                    &suffixes,
+                )
+                .unwrap();
+                assert!(!config.value.to_string().contains("sniff"));
+            }
+        }
     }
 }

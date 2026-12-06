@@ -198,7 +198,7 @@ fn system_inbound_retains_profile_and_never_enables_automatic_network_control() 
     }
 }
 #[test]
-fn system_policy_preserves_authenticated_probe_and_rejects_unproven_domain_input() {
+fn system_policy_preserves_authenticated_probe_and_sniffs_domain_input() {
     let report = source();
     let mut policy = Policy::default();
     for engine in [Engine::Xray, Engine::SingBox] {
@@ -224,6 +224,25 @@ fn system_policy_preserves_authenticated_probe_and_rejects_unproven_domain_input
         action: Action::Direct,
     });
     for engine in [Engine::Xray, Engine::SingBox] {
+        let config = compile_system_policy(
+            &report.servers[0],
+            engine,
+            NonZeroU16::new(10808).unwrap(),
+            NonZeroU16::new(10809).unwrap(),
+            &policy,
+            &settings(),
+        )
+        .unwrap();
+        assert!(config.probe_auth().is_some());
+        assert_eq!(config.probe_port().get(), 10809);
+    }
+    // Приватная зона по имени требует гарантии, которую sniffing не даёт.
+    policy.private_domains.push(yonik_domain::PrivateDomain {
+        domain: DomainPattern::Suffix("corp.example".parse().unwrap()),
+        vpn: yonik_domain::VpnId::new(1).unwrap(),
+        available: false,
+    });
+    for engine in [Engine::Xray, Engine::SingBox] {
         assert!(
             compile_system_policy(
                 &report.servers[0],
@@ -234,6 +253,180 @@ fn system_policy_preserves_authenticated_probe_and_rejects_unproven_domain_input
                 &settings()
             )
             .is_err()
+        );
+    }
+}
+
+fn ru_direct_like_policy() -> Policy {
+    Policy {
+        user_rules: vec![Rule {
+            id: 7,
+            enabled: true,
+            action: Action::Block,
+            conditions: Conditions {
+                destinations: vec!["203.0.113.7/32".parse().unwrap()],
+                ..Default::default()
+            },
+        }],
+        preset_rules: vec![
+            Rule {
+                id: 1,
+                enabled: true,
+                action: Action::Direct,
+                conditions: Conditions {
+                    domains: vec![
+                        DomainPattern::Suffix("example.ru".parse().unwrap()),
+                        DomainPattern::Exact("exact.example.su".parse().unwrap()),
+                    ],
+                    ..Default::default()
+                },
+            },
+            Rule {
+                id: 2,
+                enabled: true,
+                action: Action::Direct,
+                conditions: Conditions {
+                    destinations: vec![
+                        "192.0.2.0/24".parse().unwrap(),
+                        "2001:db8:52::/48".parse().unwrap(),
+                    ],
+                    ..Default::default()
+                },
+            },
+        ],
+        ..Policy::default()
+    }
+}
+
+fn system_policy_value(engine: Engine, policy: &Policy) -> serde_json::Value {
+    value(
+        compile_system_policy(
+            &source().servers[0],
+            engine,
+            NonZeroU16::new(10808).unwrap(),
+            NonZeroU16::new(10809).unwrap(),
+            policy,
+            &settings(),
+        )
+        .unwrap(),
+    )
+}
+
+#[test]
+fn system_policy_with_domain_rules_sniffs_tun_names_without_changing_destination() {
+    let policy = ru_direct_like_policy();
+    for engine in [Engine::Xray, Engine::SingBox] {
+        let config = system_policy_value(engine, &policy);
+        let tun = config["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|inbound| inbound["tag"] == "system-tun")
+            .unwrap();
+        match engine {
+            Engine::Xray => {
+                assert_eq!(
+                    tun["sniffing"],
+                    serde_json::json!({"enabled":true,"destOverride":["http","tls","quic"],
+                        "routeOnly":true})
+                );
+                let rules = config["routing"]["rules"].as_array().unwrap();
+                assert_eq!(config["routing"]["domainStrategy"], "AsIs");
+                assert_eq!(
+                    rules[0],
+                    serde_json::json!({"type":"field","inboundTag":["probe"],"outboundTag":"proxy"})
+                );
+                // Локальный SOCKS сохраняет IP-only guard, system-tun его не получает.
+                assert_eq!(
+                    rules[1],
+                    serde_json::json!({"type":"field","inboundTag":["local","probe"],
+                        "domain":["regexp:."],"outboundTag":"block"})
+                );
+                assert_eq!(rules[2]["ip"], serde_json::json!(["203.0.113.7/32"]));
+                assert_eq!(rules[2]["outboundTag"], "block");
+                assert_eq!(
+                    rules[3]["domain"],
+                    serde_json::json!(["domain:example.ru", "full:exact.example.su"])
+                );
+                assert_eq!(rules[3]["outboundTag"], "direct");
+                assert_eq!(
+                    rules[4]["ip"],
+                    serde_json::json!(["192.0.2.0/24", "2001:db8:52::/48"])
+                );
+                assert_eq!(rules[4]["outboundTag"], "direct");
+                assert_eq!(rules[5]["outboundTag"], "proxy");
+                assert_eq!(rules.len(), 6);
+            }
+            Engine::SingBox => {
+                assert!(tun.get("sniff").is_none());
+                let rules = config["route"]["rules"].as_array().unwrap();
+                assert_eq!(
+                    rules[0],
+                    serde_json::json!({"inbound":["system-tun"],"action":"sniff",
+                        "sniffer":["http","tls","quic"]})
+                );
+                assert_eq!(
+                    rules[1],
+                    serde_json::json!({"inbound":["probe"],"action":"route","outbound":"proxy"})
+                );
+                assert_eq!(
+                    rules[2],
+                    serde_json::json!({"inbound":["local","probe"],"domain_regex":["."],
+                        "action":"reject"})
+                );
+                assert_eq!(rules[3]["ip_cidr"], serde_json::json!(["203.0.113.7/32"]));
+                assert_eq!(rules[3]["action"], "reject");
+                assert_eq!(rules[4]["domain_suffix"], serde_json::json!(["example.ru"]));
+                assert_eq!(rules[4]["domain"], serde_json::json!(["exact.example.su"]));
+                assert_eq!(rules[4]["outbound"], "direct");
+                assert_eq!(
+                    rules[5]["ip_cidr"],
+                    serde_json::json!(["192.0.2.0/24", "2001:db8:52::/48"])
+                );
+                assert_eq!(rules[5]["outbound"], "direct");
+                assert_eq!(rules[6]["outbound"], "proxy");
+                assert_eq!(rules.len(), 7);
+                assert!(
+                    rules
+                        .iter()
+                        .all(|rule| rule.get("override_address").is_none())
+                );
+            }
+        }
+        // Маршрут прокси и метка выхода не зависят от sniffing.
+        let proxy = &config["outbounds"][0];
+        match engine {
+            Engine::Xray => assert_eq!(proxy["streamSettings"]["sockopt"]["mark"], 99),
+            Engine::SingBox => assert_eq!(proxy["routing_mark"], 99),
+        }
+    }
+}
+
+#[test]
+fn system_policy_without_domain_rules_keeps_ip_only_output() {
+    let mut policy = ru_direct_like_policy();
+    policy.preset_rules[0].enabled = false;
+    for engine in [Engine::Xray, Engine::SingBox] {
+        let config = system_policy_value(engine, &policy);
+        let text = config.to_string();
+        assert!(!text.contains("sniff"));
+        let rules = match engine {
+            Engine::Xray => config["routing"]["rules"].as_array().unwrap().clone(),
+            Engine::SingBox => config["route"]["rules"].as_array().unwrap().clone(),
+        };
+        // Прежний guard IP-only действует на все входы и не сужается.
+        assert_eq!(
+            rules[1],
+            match engine {
+                Engine::Xray => serde_json::json!({"type":"field","domain":["regexp:."],
+                    "outboundTag":"block"}),
+                Engine::SingBox => serde_json::json!({"domain_regex":["."],"action":"reject"}),
+            }
+        );
+        assert!(
+            rules[2..]
+                .iter()
+                .all(|rule| rule.get("domain").is_none() && rule.get("domain_suffix").is_none())
         );
     }
 }

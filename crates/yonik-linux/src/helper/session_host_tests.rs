@@ -1,6 +1,6 @@
 use super::{
     RecoveryFailure, RecoveryHost, ServiceError, endpoint, keep_after_stop, parse_worker_uid,
-    recover_ordered, same_link_contract,
+    recover_ordered, requires_unbound_direct, same_link_contract,
 };
 
 struct StartupJournal(std::path::PathBuf);
@@ -1344,4 +1344,72 @@ async fn native_epoch_overflow_permanently_closes_reservation() {
     assert!(backend.native_owner.reserve().is_err());
     assert!(backend.invalidate().is_err());
     assert!(backend.native_owner.reserve().is_err());
+}
+
+fn ru_direct_wire(domains_enabled: bool) -> String {
+    let lines = |text: &'static str| {
+        text.lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+    };
+    let domains = lines(include_str!(
+        "../../../yonik-desktop/assets/ru-direct/ru-standard.domains.txt"
+    ));
+    let mut cidrs = lines(include_str!(
+        "../../../yonik-desktop/assets/ru-direct/ru-standard.ipv4.txt"
+    ));
+    cidrs.extend(lines(include_str!(
+        "../../../yonik-desktop/assets/ru-direct/ru-standard.ipv6.txt"
+    )));
+    assert_eq!((domains.len(), cidrs.len()), (1683, 709));
+    serde_json::json!({"version":1,"default_action":"proxy","user_rules":[],
+        "preset_rules":[
+            {"id":1,"enabled":domains_enabled,"action":"direct","domain":[],"domain_suffix":domains,
+                "ip_cidr":[],"executable_paths":[]},
+            {"id":2,"enabled":true,"action":"direct","domain":[],"domain_suffix":[],
+                "ip_cidr":cidrs,"executable_paths":[]}],
+        "lan":[],"private_networks":[],"private_domains":[]})
+    .to_string()
+}
+
+#[test]
+fn full_ru_direct_preset_fits_wire_and_compiles_for_tun_but_needs_public_direct_egress() {
+    let wire = ru_direct_wire(true);
+    // Запрос Prepare и ответ helper ограничены 64 KiB вместе с профилем сервера.
+    assert!(wire.len() < 56 * 1024, "{}", wire.len());
+    let policy = yonik_engine::policy_wire::SystemPolicy::parse(&wire).unwrap();
+    let report = yonik_import::import_bytes(
+        b"vless://11111111-1111-1111-1111-111111111111@192.0.2.1:443?security=tls&sni=edge.example"
+            .to_vec(),
+    )
+    .unwrap();
+    let tun =
+        yonik_engine::SystemTun::new(1, 1500, 99, vec!["198.18.0.1/30".parse().unwrap()]).unwrap();
+    for engine in [yonik_engine::Engine::Xray, yonik_engine::Engine::SingBox] {
+        let config = yonik_engine::compile_system_policy(
+            &report.servers[0],
+            engine,
+            std::num::NonZeroU16::new(10808).unwrap(),
+            std::num::NonZeroU16::new(10809).unwrap(),
+            policy.policy(),
+            &tun,
+        )
+        .unwrap();
+        let mut bytes = Vec::new();
+        config.write_sensitive(&mut bytes).unwrap();
+        assert!(String::from_utf8(bytes).unwrap().contains("sniff"));
+    }
+    // Direct по имени ведёт к произвольному IP: публичная блокировка не
+    // выпускает worker туда напрямую, поэтому helper отказывает явно.
+    assert!(requires_unbound_direct(&policy));
+    // Список CIDR пресета превышает число явных Direct-префиксов firewall.
+    assert!(
+        policy.enabled_direct_prefixes().count()
+            > crate::managed_network::firewall::MAX_BOUND_DIRECT
+    );
+    let cidr_only = yonik_engine::policy_wire::SystemPolicy::parse(&ru_direct_wire(false)).unwrap();
+    assert!(!requires_unbound_direct(&cidr_only));
+    let proxy_names = yonik_engine::policy_wire::SystemPolicy::parse(r#"{"version":1,"default_action":"direct","user_rules":[{"id":1,"enabled":true,"action":"proxy","domain":[],"domain_suffix":["example.test"],"ip_cidr":[],"executable_paths":[]}],"preset_rules":[],"lan":[],"private_networks":[],"private_domains":[]}"#).unwrap();
+    assert!(!requires_unbound_direct(&proxy_names));
 }

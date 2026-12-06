@@ -22,7 +22,7 @@ pub(crate) fn validate_fake_dns_policy(
     policy_resolver: Option<SocketAddr>,
 ) -> Result<(), ClientError> {
     if policy_resolver.is_some()
-        && yonik_engine::SystemFakeDnsBridge::supports_resolved_cidr_policy(policy)
+        && yonik_engine::SystemFakeDnsBridge::supports_resolved_cidr_policy(policy, suffixes)
     {
         return Ok(());
     }

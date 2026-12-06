@@ -1199,6 +1199,25 @@ fn checked_route(route: &KernelRoute, owner: Ownership, table: u32) -> Result<u3
         .ok_or(ServiceError::Unsupported)
 }
 
+/// Direct по имени из sniffing ведёт к произвольному публичному IP.
+/// Публичная блокировка выпускает worker напрямую только к явным
+/// Direct-префиксам (`BoundDirect`), поэтому такое соединение было бы молча
+/// сброшено nft. Пока прямой выход к произвольным адресам не согласован,
+/// политика отклоняется явно.
+fn requires_unbound_direct(policy: &yonik_engine::policy_wire::SystemPolicy) -> bool {
+    policy
+        .policy()
+        .user_rules
+        .iter()
+        .chain(&policy.policy().preset_rules)
+        .any(|rule| {
+            rule.enabled
+                && rule.action == yonik_engine::resource_bundle::Action::Direct
+                && !rule.conditions.domains.is_empty()
+                && rule.conditions.destinations.is_empty()
+        })
+}
+
 fn bound_literal_direct(
     policy: &yonik_engine::policy_wire::SystemPolicy,
     baseline: &LinuxTopology,
@@ -1877,14 +1896,23 @@ impl Backend {
             return Err(ServiceError::Busy);
         }
         let policy = request.policy.map(Arc::new);
+        if policy.as_deref().is_some_and(requires_unbound_direct) {
+            return Err(ServiceError::Unsupported);
+        }
         let attribution_required = policy
             .as_ref()
             .is_some_and(|policy| policy.requires_attribution());
         let resolved_cidrs = request.fake_dns_domains.is_some()
             && request.fake_dns_policy_resolver.is_some()
-            && policy.as_ref().is_some_and(|policy| {
-                yonik_engine::SystemFakeDnsBridge::supports_resolved_cidr_policy(policy.policy())
-            });
+            && policy
+                .as_ref()
+                .zip(request.fake_dns_domains.as_ref())
+                .is_some_and(|(policy, suffixes)| {
+                    yonik_engine::SystemFakeDnsBridge::supports_resolved_cidr_policy(
+                        policy.policy(),
+                        suffixes,
+                    )
+                });
         if let Some(suffixes) = &request.fake_dns_domains {
             if attribution_required || bundle.is_some() {
                 return Err(ServiceError::Unsupported);

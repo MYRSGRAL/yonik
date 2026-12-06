@@ -1,6 +1,6 @@
 //! Системный TUN inbound; сетью и проверкой применённого состояния владеет host.
 use crate::{CompileError, CompiledConfig, Engine, PolicyCompileError, compile};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{fmt, net::IpAddr, num::NonZeroU16, str::FromStr};
 use yonik_domain::Policy;
 use yonik_import::{ParsedServer, Protocol};
@@ -165,8 +165,11 @@ pub fn compile_system(
     attach(compile(server, engine, port)?, tun)
 }
 
-/// Пакетный IP-вход не выдаётся за доменный вход: Names/Fake-DNS требуют
-/// отдельного подтверждённого resolver/provenance пути и пока не включаются.
+/// Пакетный IP-вход не выдаётся за доменный вход. Без правил по имени
+/// политика остаётся IP-only. С правилами по имени system-tun получает
+/// sniffing с `routeOnly`: назначение остаётся исходным IP, а имя из TLS SNI,
+/// HTTP Host или QUIC только участвует в общем порядке правил. Соединение
+/// без распознанного имени решается по IP.
 pub fn compile_system_policy(
     server: &ParsedServer,
     engine: Engine,
@@ -175,11 +178,96 @@ pub fn compile_system_policy(
     policy: &Policy,
     tun: &SystemTun,
 ) -> Result<CompiledConfig, PolicyCompileError> {
-    attach(
-        crate::routing::compile_tun_policy(server, engine, port, probe_port, policy)?,
+    if !crate::routing::has_name_rules(policy) {
+        return attach(
+            crate::routing::compile_tun_policy(server, engine, port, probe_port, policy)?,
+            tun,
+        )
+        .map_err(PolicyCompileError::Server);
+    }
+    let mut config = attach(
+        crate::routing::compile_tun_sniffed_policy(server, engine, port, probe_port, policy)?,
         tun,
     )
-    .map_err(PolicyCompileError::Server)
+    .map_err(PolicyCompileError::Server)?;
+    // Локальный SOCKS передаёт имя без IP: CIDR-правила для него не
+    // вычислимы, поэтому там сохраняется прежний IP-only guard.
+    enable_tun_sniffing(&mut config, Some((crate::routing::INVALID_WIRE_NAME, ".")))
+        .map_err(PolicyCompileError::Server)?;
+    Ok(config)
+}
+
+/// Протоколы, из которых берётся имя для маршрутизации пакетного входа.
+const SNIFFED_PROTOCOLS: [&str; 3] = ["http", "tls", "quic"];
+
+/// Включает sniffing имени на system-tun и выводит этот вход из-под guard
+/// имён. Guard защищает входы, где имя задаёт фактическое назначение; на
+/// system-tun назначение всегда IP, а нераспознанное или некорректное имя
+/// равносильно отсутствию имени и не должно блокировать IP-соединение.
+/// `guard` — (шаблон общего guard, шаблон для остальных входов); `None`,
+/// если guard уже ограничен входами, отличными от system-tun.
+pub(crate) fn enable_tun_sniffing(
+    config: &mut CompiledConfig,
+    guard: Option<(&str, &str)>,
+) -> Result<(), CompileError> {
+    let invalid = CompileError::InvalidParameter;
+    let engine = config.engine;
+    let routing = match engine {
+        Engine::Xray => "routing",
+        Engine::SingBox => "route",
+    };
+    let other_inbounds: Vec<Value> = config.value["inbounds"]
+        .as_array()
+        .ok_or(invalid)?
+        .iter()
+        .map(|inbound| inbound["tag"].clone())
+        .filter(|tag| tag != "system-tun")
+        .collect();
+    if other_inbounds.iter().any(|tag| !tag.is_string()) {
+        return Err(invalid);
+    }
+    let rules = config.value[routing]["rules"]
+        .as_array_mut()
+        .ok_or(invalid)?;
+    if let Some((guard, other_inbounds_guard)) = guard {
+        let expected = match engine {
+            Engine::Xray => {
+                json!({"type":"field","outboundTag":"block","domain":[format!("regexp:{guard}")]})
+            }
+            Engine::SingBox => json!({"action":"reject","domain_regex":[guard]}),
+        };
+        let mut guards = rules.iter_mut().filter(|rule| **rule == expected);
+        let target = guards.next().ok_or(invalid)?;
+        if guards.next().is_some() {
+            return Err(invalid);
+        }
+        *target = match engine {
+            Engine::Xray => json!({"type":"field","inboundTag":other_inbounds,
+                "domain":[format!("regexp:{other_inbounds_guard}")],"outboundTag":"block"}),
+            Engine::SingBox => json!({"inbound":other_inbounds,
+                "domain_regex":[other_inbounds_guard],"action":"reject"}),
+        };
+    }
+    match engine {
+        Engine::Xray => {
+            let mut inbounds = config.value["inbounds"]
+                .as_array_mut()
+                .ok_or(invalid)?
+                .iter_mut()
+                .filter(|inbound| inbound["tag"] == "system-tun");
+            let inbound = inbounds.next().ok_or(invalid)?;
+            if inbounds.next().is_some() {
+                return Err(invalid);
+            }
+            inbound["sniffing"] = json!({"enabled":true,"destOverride":SNIFFED_PROTOCOLS,
+                "routeOnly":true});
+        }
+        Engine::SingBox => rules.insert(
+            0,
+            json!({"inbound":["system-tun"],"action":"sniff","sniffer":SNIFFED_PROTOCOLS}),
+        ),
+    }
+    Ok(())
 }
 /// SystemTUN bound resources сохраняют IP-only gates и существующий native routing.
 #[allow(clippy::too_many_arguments)]
