@@ -249,7 +249,7 @@ def validate_recipe(path: Path) -> None:
     целостность самого архива обеспечивает `sha256sums`.
     """
     approved = {
-        "04be4323ef84d07d5506693a1db4035c4582e72e80cdd04732ff72736be52310",
+        "aa4ff55ff40c295591c5635f8964b24e820bd1a860d1f85a37c6d276a47b5b48",
     }
     normalized, _ = normalize_recipe(path.read_bytes())
     if hashlib.sha256(normalized).hexdigest() not in approved:

@@ -219,6 +219,25 @@ class ArchiveTests(unittest.TestCase):
                     ):
                         arch.validate_recipe(changed)
 
+    def test_recipe_disables_makepkg_lto(self) -> None:
+        # Регрессия B4: slim LTO-объекты C++ CXX-Qt не линкуются rustc.
+        result = subprocess.run(
+            [
+                "bash",
+                "-eu",
+                "-c",
+                'source "$1"; printf "%s\\n" "${options[@]}"',
+                "test",
+                str(RECIPE),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=5,
+        )
+        self.assertIn("!lto", result.stdout.splitlines())
+        self.assertNotIn("lto", result.stdout.splitlines())
+
     def test_package_function(self) -> None:
         root = Path(__file__).parents[2].resolve()
         with tempfile.TemporaryDirectory() as directory:
@@ -233,9 +252,10 @@ class ArchiveTests(unittest.TestCase):
                     "bash",
                     "-eu",
                     "-c",
-                    # makepkg исполняет функции рецепта с umask 0022.
-                    'umask 022; source "$1"; srcdir="$2"; pkgdir="$2/pkg"; '
-                    'CARGO_TARGET_DIR="$2/target"; package',
+                    # makepkg исполняет функции рецепта с umask 0022; target
+                    # по умолчанию ($srcdir/target) проверяем без внешнего env.
+                    "umask 022; unset CARGO_TARGET_DIR; "
+                    'source "$1"; srcdir="$2"; pkgdir="$2/pkg"; package',
                     "test",
                     str(RECIPE),
                     str(work),
