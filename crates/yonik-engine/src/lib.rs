@@ -15,8 +15,8 @@ pub use routing::{
     PolicyCapability, PolicyCompileError, PolicyMode, ProbeAccess, ProbeCredentials, compile_policy,
 };
 pub use system_tun::{
-    SystemFakeDnsBridge, SystemTun, SystemTunAddress, compile_system, compile_system_bound_policy,
-    compile_system_fake_dns_bridge, compile_system_fake_dns_bridge_at,
+    SystemFakeDnsBridge, SystemTun, SystemTunAddress, TunnelDns, compile_system,
+    compile_system_bound_policy, compile_system_fake_dns_bridge, compile_system_fake_dns_bridge_at,
     compile_system_fake_dns_policy, compile_system_fake_dns_policy_at, compile_system_policy,
     validate_scoped_fake_dns_policy,
 };
