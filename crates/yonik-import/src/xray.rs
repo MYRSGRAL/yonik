@@ -597,7 +597,7 @@ fn normalize_vmess(
 }
 
 /// Длина hex-записи SHA-256 закреплённого сертификата.
-const PINNED_CERT_HEX_LEN: usize = 64;
+pub(crate) const PINNED_CERT_HEX_LEN: usize = 64;
 
 /// Прокси-outbound'ы полного профиля как самостоятельные серверы.
 /// Маршрутизация, DNS и балансировщик исходного конфига не переносятся.

@@ -1,4 +1,5 @@
 //! Закрытый переносимый контракт сервера. Сырой URI и настройки ядра не принимаются.
+use crate::xray::PINNED_CERT_HEX_LEN;
 use crate::{Credentials, Endpoint, ParsedServer, Protocol, SecretText, Security, Transport};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{
@@ -74,7 +75,7 @@ closed_dto!(Wire {
     options: Options
 });
 closed_dto!(Auth { kind: String, uuid: Option<SecretString>, username: Option<SecretString>, password: Option<SecretString>, method: Option<SecretString> });
-closed_dto!(#[derive(Default)] Options { sni: Option<String>, fp: Option<String>, alpn: Option<Vec<String>>, pbk: Option<String>, sid: Option<String>, flow: Option<String>, host: Option<String>, path: Option<String>, mode: Option<String>, service_name: Option<String>, authority: Option<String>, spx: Option<String>, cipher: Option<String> });
+closed_dto!(#[derive(Default)] Options { sni: Option<String>, fp: Option<String>, alpn: Option<Vec<String>>, pbk: Option<String>, sid: Option<String>, flow: Option<String>, host: Option<String>, path: Option<String>, mode: Option<String>, service_name: Option<String>, authority: Option<String>, spx: Option<String>, cipher: Option<String>, fm: Option<String>, pin_sha256: Option<String> });
 /// Строки учётных данных скрываются и при диагностике внутренних DTO.
 struct SecretString(String);
 impl From<&str> for SecretString {
@@ -217,6 +218,7 @@ impl ServerIntent {
             Transport::WebSocket => "ws",
             Transport::Grpc => "grpc",
             Transport::Xhttp => "xhttp",
+            Transport::Quic => "quic",
             _ => return Err(IntentError::Unsupported),
         };
         let security = match server.security {
@@ -254,6 +256,7 @@ impl ServerIntent {
             "ws" => Transport::WebSocket,
             "grpc" => Transport::Grpc,
             "xhttp" => Transport::Xhttp,
+            "quic" => Transport::Quic,
             _ => return Err(IntentError::Unsupported),
         };
         let security = match w.security.as_str() {
@@ -312,16 +315,27 @@ impl ServerIntent {
         let p = protocol(&w.protocol)?;
         normalize_host(&w.host)?;
         if w.port == 0
-            || !matches!(w.transport.as_str(), "tcp" | "ws" | "grpc" | "xhttp")
+            || !matches!(
+                w.transport.as_str(),
+                "tcp" | "ws" | "grpc" | "xhttp" | "quic"
+            )
             || !matches!(w.security.as_str(), "none" | "tls" | "reality")
         {
             return Err(IntentError::InvalidValue);
         }
-        if !matches!(p, Protocol::Vless | Protocol::Vmess | Protocol::Trojan)
-            && w.transport != "tcp"
+        // Hysteria2 существует только поверх QUIC с TLS, QUIC — только у Hysteria2.
+        let hysteria = p == Protocol::Hysteria2;
+        if hysteria != (w.transport == "quic")
+            || hysteria && w.security != "tls"
+            || !matches!(
+                p,
+                Protocol::Vless | Protocol::Vmess | Protocol::Trojan | Protocol::Hysteria2
+            ) && w.transport != "tcp"
             || matches!(p, Protocol::Shadowsocks | Protocol::Socks5) && w.security != "none"
             || p == Protocol::Trojan && w.security != "tls"
-            || w.security == "reality" && (p != Protocol::Vless || w.transport != "tcp")
+            // Xray допускает REALITY для RAW, gRPC и XHTTP; ядро проверит сочетание.
+            || w.security == "reality"
+                && (p != Protocol::Vless || !matches!(w.transport.as_str(), "tcp" | "grpc" | "xhttp"))
         {
             return Err(IntentError::Unsupported);
         }
@@ -353,7 +367,7 @@ impl ServerIntent {
                     return Err(IntentError::InvalidValue);
                 }
             }
-            (Protocol::Trojan, "password", (false, false, true, false))
+            (Protocol::Trojan | Protocol::Hysteria2, "password", (false, false, true, false))
                 if a.password.as_deref().is_some_and(|s| !s.is_empty()) => {}
             (Protocol::HttpConnect | Protocol::Socks5, "none", (false, false, false, false)) => {}
             (
@@ -387,6 +401,7 @@ fn protocol(text: &str) -> Result<Protocol, IntentError> {
         "shadowsocks" => Ok(Protocol::Shadowsocks),
         "http_connect" => Ok(Protocol::HttpConnect),
         "socks5" => Ok(Protocol::Socks5),
+        "hysteria2" => Ok(Protocol::Hysteria2),
         _ => Err(IntentError::Unsupported),
     }
 }
@@ -441,6 +456,8 @@ impl Options {
             "authority" => &mut self.authority,
             "spx" => &mut self.spx,
             "scy" => &mut self.cipher,
+            "fm" => &mut self.fm,
+            "pinSHA256" => &mut self.pin_sha256,
             "alpn" => {
                 if self.alpn.is_some() {
                     return Err(IntentError::Unsupported);
@@ -470,6 +487,8 @@ impl Options {
             ("authority", &self.authority),
             ("spx", &self.spx),
             ("scy", &self.cipher),
+            ("fm", &self.fm),
+            ("pinSHA256", &self.pin_sha256),
         ] {
             if let Some(value) = value {
                 pairs.push((key, value.clone()));
@@ -517,7 +536,16 @@ impl Options {
         if let Some(fp) = &self.fp {
             if !matches!(
                 fp.as_str(),
-                "" | "chrome" | "firefox" | "safari" | "ios" | "android" | "edge"
+                "" | "chrome"
+                    | "firefox"
+                    | "safari"
+                    | "ios"
+                    | "android"
+                    | "edge"
+                    | "360"
+                    | "qq"
+                    | "random"
+                    | "randomized"
             ) {
                 return Err(IntentError::Unsupported);
             }
@@ -615,6 +643,20 @@ impl Options {
                         .ok_or(IntentError::InvalidValue)?
                         .trim_matches(['[', ']']),
                 )?;
+            }
+        }
+        // Форму маски проверяет ядро; здесь только закрытый JSON-объект.
+        if let Some(fm) = &self.fm {
+            if !serde_json::from_str::<serde_json::Value>(fm).is_ok_and(|v| v.is_object()) {
+                return Err(IntentError::InvalidValue);
+            }
+        }
+        if let Some(pin) = &self.pin_sha256 {
+            if security != "tls" {
+                return Err(IntentError::Unsupported);
+            }
+            if pin.len() != PINNED_CERT_HEX_LEN || !pin.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(IntentError::InvalidValue);
             }
         }
         if let Some(cipher) = &self.cipher {

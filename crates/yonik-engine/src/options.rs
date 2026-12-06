@@ -270,7 +270,16 @@ pub(crate) fn validate(
         options.fingerprint = take(&mut parameters, "fp");
         if !matches!(
             options.fingerprint.as_str(),
-            "" | "chrome" | "firefox" | "safari" | "ios" | "android" | "edge"
+            "" | "chrome"
+                | "firefox"
+                | "safari"
+                | "ios"
+                | "android"
+                | "edge"
+                | "360"
+                | "qq"
+                | "random"
+                | "randomized"
         ) {
             return Err(CompileError::UnsupportedOption);
         }

@@ -48,7 +48,6 @@ fn expected_fragment() -> Value {
 }
 
 #[test]
-#[ignore = "нужна поддержка fm/pinSHA256 в yonik-import"]
 fn reality_fragment_reaches_xray_and_is_refused_by_sing_box() {
     for transport in [
         "type=tcp",
@@ -72,7 +71,6 @@ fn reality_fragment_reaches_xray_and_is_refused_by_sing_box() {
 }
 
 #[test]
-#[ignore = "нужна поддержка fm/pinSHA256 в yonik-import"]
 fn hysteria2_keeps_tls_options_pin_and_quic_params() {
     let pin = "ab".repeat(32);
     let uri = format!(
@@ -98,7 +96,6 @@ fn hysteria2_keeps_tls_options_pin_and_quic_params() {
 }
 
 #[test]
-#[ignore = "нужна поддержка fm/pinSHA256 в yonik-import"]
 fn mask_transport_mismatch_and_bad_pin_are_errors() {
     let cases = [
         (
@@ -137,7 +134,6 @@ fn mask_transport_mismatch_and_bad_pin_are_errors() {
 }
 
 #[test]
-#[ignore = "нужна поддержка fm/pinSHA256 в yonik-import"]
 fn finalmask_survives_policy_tun_and_fake_dns_wrappers() {
     let server = server(&reality("type=tcp", "192.0.2.10"));
     let tun = SystemTun::new(1, 1500, 99, vec!["198.18.0.1/30".parse().unwrap()]).unwrap();

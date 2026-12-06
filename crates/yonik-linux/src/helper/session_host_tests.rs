@@ -675,6 +675,21 @@ fn supported_tcp_underlays_share_endpoint_but_unbound_udp_is_rejected() {
 }
 
 #[test]
+fn hysteria2_endpoint_is_bound_udp() {
+    let report = yonik_import::import_bytes(
+        b"hysteria2://synthetic-auth@192.0.2.5:443?sni=example.org".to_vec(),
+    )
+    .unwrap();
+    assert_eq!(
+        endpoint(&report.servers[0]),
+        Ok((
+            Some("192.0.2.5".parse().unwrap()),
+            crate::TransportProtocol::Udp
+        ))
+    );
+}
+
+#[test]
 fn link_binding_keeps_devconf_token_and_gso_exact() {
     let mut expected = super::super::tests::link(16, Some(b"tun"), false);
     expected.unknown.push(crate::NetworkAttribute {
