@@ -25,6 +25,40 @@ UID, пути, ifindex, argv, policy JSON и сетевые команды кл�
 - `Capabilities`: `{version:1}` сообщает `public_protection:true`,
   `system_tun:false`, `allow_lan:false`.
 
+### Ошибки и причина отказа
+
+Ошибка возвращается как D-Bus error `cloud.highpriority.yonik.Network1.Error`
+с телом `{version:1,error:"<код>"}`. Коды: `invalid_request`, `unsupported`,
+`busy`, `authorization`, `invalid_handle`, `stale`, `timeout`, `cancelled`,
+`unavailable`.
+
+Отказ `unsupported` может нести необязательное поле `reason` из закрытого
+перечня (`UnsupportedReason`):
+
+| `reason` | Смысл |
+|---|---|
+| `policy` | политика маршрутизации не поддерживается выбранным путём helper |
+| `attribution_unavailable` | атрибуция приложений недоступна |
+| `server_endpoint` | адрес или транспорт сервера непригоден для TUN |
+| `resolver_layout` | схема системного DNS не поддержана |
+| `resolver_tls` | DNS-over-TLS резолвера нельзя безопасно обслужить |
+| `vpn_conflict` | маршрут к прокси или DNS конфликтует с другим VPN |
+| `proxy_route` | маршрут к серверу прокси непригоден для закрепления |
+| `dns_route` | маршрут к системному DNS идёт не через допустимый линк |
+| `engine_config_rejected` | ядро прокси отвергло конфигурацию при проверке |
+| `dns_publication` | не удалось опубликовать DNS туннеля при Apply |
+
+Правила совместимости:
+
+- клиент обязан принимать отсутствие `reason` (helper прежней версии или отказ
+  без уточнения) и незнакомое значение; оба случая — отказ без уточнения, а не
+  ошибка протокола;
+- `reason` у других кодов клиент игнорирует;
+- новый вариант добавляется только вместе с разбором клиента и текстом desktop;
+- клиент прежней версии запрещает неизвестные поля и примет уточнённый отказ
+  как ошибку протокола (`system_unavailable` вместо `system_unsupported`). GUI и
+  helper ставятся одним пакетом, поэтому отдельная capability не вводится.
+
 Состояния: `no_managed_policy`, `verified_rules`, `recovery_required`, `unknown`.
 `verified_rules` означает совпадение правил и актуальность bindings текущего
 процесса; оно не подтверждает полноценную TUN/DNS-сессию. После перезапуска

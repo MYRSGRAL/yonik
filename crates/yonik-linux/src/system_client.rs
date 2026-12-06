@@ -15,6 +15,8 @@ const SERVICE_INTERFACE: &str = SERVICE_NAME;
 
 const MAX_JSON: usize = 64 * 1024;
 
+pub use crate::helper::UnsupportedReason;
+
 struct FakeDnsProfile<'a> {
     domains: &'a [String],
     policy: Option<&'a yonik_engine::policy_wire::SystemPolicy>,
@@ -24,7 +26,8 @@ struct FakeDnsProfile<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClientError {
     InvalidRequest,
-    Unsupported,
+    /// `None` — причина не передана или незнакома этому клиенту.
+    Unsupported(Option<UnsupportedReason>),
     Busy,
     Denied,
     InvalidHandle,
@@ -118,6 +121,9 @@ struct StateReply {
 struct ErrorReply {
     version: u32,
     error: String,
+    /// Helper без поля `reason` остаётся совместимым.
+    #[serde(default)]
+    reason: Option<String>,
 }
 fn decode<T: serde::de::DeserializeOwned>(json: &str) -> Result<T, ClientError> {
     if json.len() > MAX_JSON || !json.trim_start().starts_with('{') {
@@ -144,7 +150,12 @@ fn helper_error(json: &str) -> ClientError {
     }
     match reply.error.as_str() {
         "invalid_request" => ClientError::InvalidRequest,
-        "unsupported" => ClientError::Unsupported,
+        "unsupported" => ClientError::Unsupported(
+            reply
+                .reason
+                .as_deref()
+                .and_then(UnsupportedReason::from_wire),
+        ),
         "busy" => ClientError::Busy,
         "authorization" => ClientError::Denied,
         "invalid_handle" => ClientError::InvalidHandle,
@@ -408,7 +419,7 @@ impl SystemClient {
             .await
         {
             Ok(json) => json,
-            Err(ClientError::Unsupported) => {
+            Err(ClientError::Unsupported(_)) => {
                 return Ok(NativePrepareEligibility {
                     version: 1,
                     can_prepare_attribution: false,
@@ -740,7 +751,7 @@ impl SystemClient {
             .await?
             .canonical_fd_transport
         {
-            return Err(ClientError::Unsupported);
+            return Err(ClientError::Unsupported(None));
         }
         let intent = request.digest().map_err(|_| ClientError::InvalidRequest)?;
         let json = request.encode().map_err(|_| ClientError::InvalidRequest)?;

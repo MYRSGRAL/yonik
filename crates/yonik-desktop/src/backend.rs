@@ -5799,7 +5799,7 @@ async fn run(
                                 actor.state.system_state = "Unknown";
                                 actor.state.status = "Unknown";
                             } else {
-                                if flight.connecting || (flight.mutating && result.is_err()) { system_active = !matches!(result, Err(ClientError::Unsupported | ClientError::Denied | ClientError::InvalidRequest | ClientError::Busy)); }
+                                if flight.connecting || (flight.mutating && result.is_err()) { system_active = !matches!(result, Err(ClientError::Unsupported(_) | ClientError::Denied | ClientError::InvalidRequest | ClientError::Busy)); }
                                 if flight.stopping {
                                     system_active = !matches!(result, Ok(SystemState::NoManagedPolicy | SystemState::VerifiedRules | SystemState::RecoveryRequired));
                                     system_stop = false;
@@ -7161,7 +7161,7 @@ mod routing_regressions {
             retained.is_none(),
             "SystemClient не создаётся при закрытом gate"
         );
-        assert!(matches!(outcome, Err(ClientError::Unsupported)));
+        assert!(matches!(outcome, Err(ClientError::Unsupported(None))));
         let intent = actor
             .native_connect_intent(&control, 0)
             .await
@@ -8245,7 +8245,7 @@ fn record_system(snapshot: &mut Snapshot, state: SystemState) {
 }
 fn helper_cause(error: ClientError) -> Cause {
     match error {
-        ClientError::Unsupported => Cause::HelperUnsupported,
+        ClientError::Unsupported(_) => Cause::HelperUnsupported,
         ClientError::Denied => Cause::HelperDenied,
         ClientError::Cancelled => Cause::HelperCancelled,
         ClientError::Busy => Cause::HelperBusy,
@@ -8262,7 +8262,7 @@ fn helper_cause(error: ClientError) -> Cause {
 
 fn system_error(error: ClientError) -> &'static str {
     match error {
-        ClientError::Unsupported => "system_unsupported",
+        ClientError::Unsupported(_) => "system_unsupported",
         ClientError::Denied => "system_denied",
         ClientError::Cancelled => "cancelled",
         ClientError::Busy => "busy",
@@ -8328,7 +8328,7 @@ impl Flight {
         let task = tokio::spawn(async move {
             if matches!(&operation, Operation::FullProfile(request) if yonik_linux::full_profile_request_preflight(yonik_linux::FullProfileMode::System, request).is_err())
             {
-                return (session, Err(ClientError::Unsupported));
+                return (session, Err(ClientError::Unsupported(None)));
             }
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
             let mut session = match session {
@@ -8456,7 +8456,7 @@ mod system_recovery_tests {
 mod maintenance_command_tests;
 
 mod inline_policy_conversion {
-    use yonik_linux::system_client::ClientError;
+    use yonik_linux::system_client::{ClientError, UnsupportedReason};
 
     use serde::Serialize;
     use yonik_domain::{Action, DomainPattern, PlatformSource, Policy, Rule};
@@ -8464,7 +8464,7 @@ mod inline_policy_conversion {
     use yonik_linux::system_policy::InlinePolicy;
     pub(crate) fn inline_policy(policy: &Policy) -> Result<InlinePolicy, ClientError> {
         if policy.unsupported_selector().is_some() || policy.unsupported_transport().is_some() {
-            return Err(ClientError::Unsupported);
+            return Err(ClientError::Unsupported(Some(UnsupportedReason::Policy)));
         }
         let version = if policy
             .user_rules
@@ -8578,7 +8578,7 @@ mod inline_policy_conversion {
             .iter()
             .any(|d| matches!(d.domain, DomainPattern::Exact(_)))
         {
-            return Err(ClientError::Unsupported);
+            return Err(ClientError::Unsupported(Some(UnsupportedReason::Policy)));
         }
         let wire = Wire {
             version,
@@ -8672,7 +8672,7 @@ mod inline_policy_conversion {
             };
             assert!(matches!(
                 inline_policy(&policy),
-                Err(ClientError::Unsupported)
+                Err(ClientError::Unsupported(Some(UnsupportedReason::Policy)))
             ));
         }
         #[test]
@@ -8699,7 +8699,7 @@ mod inline_policy_conversion {
                 }
                 assert!(matches!(
                     inline_policy(&policy),
-                    Err(ClientError::Unsupported)
+                    Err(ClientError::Unsupported(Some(UnsupportedReason::Policy)))
                 ));
             }
         }

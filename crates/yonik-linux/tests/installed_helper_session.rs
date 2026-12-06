@@ -487,7 +487,7 @@ async fn production_helper_named_proxy_rejects_foreign_resolved_stub() -> Result
         .prepare_profile(&server, Engine::Xray, false, deadline, cancel.clone())
         .await;
     require(
-        matches!(result, Err(ClientError::Unsupported)),
+        matches!(result, Err(ClientError::Unsupported(_))),
         &format!(
             "Ожидался отказ для чужого сокета stub, получено {:?}",
             result.err()
@@ -782,7 +782,7 @@ async fn production_helper_rejects_native_dot_with_private_dns() -> Result {
         require(
             matches!(
                 state,
-                Err(yonik_linux::system_client::ClientError::Unsupported)
+                Err(yonik_linux::system_client::ClientError::Unsupported(_))
             ),
             &format!("{engine:?} Prepare с приватной зоной и нативным DoT: {state:?}"),
         )?;
@@ -1164,7 +1164,7 @@ async fn production_helper_ip_only_direct_rejects_protected_prefixes() -> Result
                 .prepare_profile_policy(&server, engine, false, &policy, deadline(), cancel.clone())
                 .await;
             require(
-                matches!(result, Err(ClientError::Unsupported)),
+                matches!(result, Err(ClientError::Unsupported(_))),
                 "Direct разрешил пересечение с защищённым маршрутом WireGuard",
             )?;
             require(
@@ -3857,7 +3857,7 @@ async fn reject_overlapping_wireguard_route(
     require(
         matches!(
             result,
-            Err(ClientError::Unavailable | ClientError::Unsupported)
+            Err(ClientError::Unavailable | ClientError::Unsupported(_))
         ),
         "Prepare не отклонил пересечение пула Fake-IP с маршрутом WireGuard",
     )?;
@@ -4163,7 +4163,7 @@ async fn production_helper_rejects_private_cidrs_in_fake_dns_profile() -> Result
                 })?;
             } else {
                 require(
-                    matches!(result, Err(ClientError::Unsupported)),
+                    matches!(result, Err(ClientError::Unsupported(_))),
                     &format!("{engine:?}: профиль Fake DNS с приватными CIDR должен быть отклонён"),
                 )?;
             }
