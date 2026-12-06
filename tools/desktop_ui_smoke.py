@@ -136,41 +136,32 @@ def script(url: str, width: int, height: int) -> list[dict[str, object]]:
     click("pasteSourceButton", expect={"window": {"page": 1}})
     steps.append(ui("text", "sourceNameInput", value="Тест А"))
     click("sourceAddConfirmButton")
+    saved = {"subscriptionFeedback": {"text": {"contains": "Добавлено 2, пропущено 1"}}}
     check(
-        {
-            "refreshReviewDialog": {"visible": False},
-            "sourceUrlInput": {"text": ""},
-            "subscriptionFeedback": {
-                "text": {"contains": "Профили сохранены: 2 · пропущено: 1"}
-            },
-        },
+        {"sourceUrlInput": {"text": ""}, **saved},
         when={"pending": False, "busy": False, "profiles_count": 2},
         capture="import-result.png",
     )
+    # Обновление и смена HWID сохраняют частичный отчёт без окна подтверждения;
+    # отправка команды сбрасывает прошлый итог, поэтому ожидание видит новый.
     click("refreshSourceButton")
-    click("approveRefreshButton", when={"pending": True, "busy": False})
     click(
         "sourceOptionsButton",
         when={"pending": False, "busy": False, "profiles_count": 2},
+        expect=saved,
     )
     click(
         "subscriptionHwidChoice", expect={"subscriptionHwidChoice": {"checked": False}}
     )
-    click(
-        "approveRefreshButton",
-        when={"pending": True, "busy": False, "source_hwid_enabled": True},
+    check(
+        saved,
+        when={"pending": False, "busy": False, "source_hwid_enabled": True},
     )
-    click(
-        "refreshSourceButton",
-        when={"pending": False, "busy": False},
-    )
-    click(
-        "approveRefreshButton",
-        when={"pending": True, "busy": False, "source_hwid_enabled": True},
-    )
+    click("refreshSourceButton", when={"pending": False, "busy": False})
     click(
         "sourceOptionsButton",
         when={"pending": False, "busy": False, "profiles_count": 2},
+        expect=saved,
     )
     click(
         "renameSourceButton",
@@ -346,7 +337,7 @@ def script(url: str, width: int, height: int) -> list[dict[str, object]]:
         {
             "window": {"page": 1},
             "profileSearch": {"text": ""},
-            "subscriptionFeedback": {"text": {"contains": "Profiles saved: 2"}},
+            "subscriptionFeedback": {"text": {"contains": "Added 2"}},
         },
         when={
             "source_name": "Тест Б",

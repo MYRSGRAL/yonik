@@ -60,21 +60,33 @@ ApplicationWindow {
         && (desiredSourceId === null || state.source_id === desiredSourceId)
     property bool subscriptionImport: false
     property var subscriptionImportPreviousSource: null
-    property bool handledCleanImport: false
+    // Один автоматический approve_refresh на каждый появившийся отчёт импорта.
+    property bool importAutoConfirmed: false
+    property bool importResultPending: false
+    // Автоматическое сохранение не удалось, отчёт ещё в памяти backend.
+    readonly property bool importFailed: !!state.pending && !state.busy && importAutoConfirmed && !importResultPending
     property int importedCount: 0
     property int skippedImportCount: 0
+    property string importRejectReason: ""
     property string importNotice: ""
     property bool importHasWarnings: false
     property bool localImportActive: false
     property bool localImportObserved: false
-    property bool localImportReview: false
+    // Отчёт в памяти backend получен из локального текста или файла, а не из подписки.
+    property bool localImportSaving: false
+    property double localBackupRequestId: 0
+    // Резервная копия запрошена из строки ошибки сохранения и должна повторить его.
+    property bool importBackupRetry: false
+    readonly property var localBackupAck: !!state.maintenance_ack && localBackupRequestId > 0
+        && state.maintenance_ack.request_id === localBackupRequestId ? state.maintenance_ack : null
     property string commandContext: "connection"
     readonly property string connectionError: state.connection_error || (!state.ready ? state.error || "" : "")
     readonly property string sourceError: state.source_error || ""
     readonly property bool sourceLoading: state.busy && state.refresh_source_id !== undefined && state.refresh_source_id !== null
     function sourceFeedbackText() {
         if (sourceError) return errorText(sourceError)
-        if (state.pending) return tr("Импорт ожидает проверки", "Import awaits review")
+        if (state.pending) return importFailed ? tr("Профили не сохранены", "Profiles not saved")
+                                               : tr("Сохранение профилей…", "Saving profiles…")
         if (sourceLoading) return tr("Загрузка подписки…", "Loading subscription…")
         return importNotice
     }
@@ -94,10 +106,34 @@ ApplicationWindow {
     }
     function showImportResult(saved, skipped) {
         importHasWarnings = skipped > 0 || saved === 0
-        importNotice = saved > 0 ? tr("Профили сохранены: ", "Profiles saved: ") + saved
-                                  : tr("Подходящих профилей нет", "No compatible profiles")
-        if (skipped > 0) importNotice += tr(" · пропущено: ", " · skipped: ") + skipped
+        if (saved === 0) {
+            // Ошибка остаётся видимой до следующего импорта, а не исчезает по таймеру.
+            importNoticeTimer.stop()
+            importNotice = (importRejectReason ? tr("Подходящих профилей нет: ", "No compatible profiles: ") + importRejectReason
+                                               : tr("Подходящих профилей нет", "No compatible profiles"))
+                + tr(". Ничего не сохранено.", ". Nothing was saved.")
+            return
+        }
+        importNotice = skipped > 0 ? tr("Добавлено %1, пропущено %2", "Added %1, skipped %2").arg(saved).arg(skipped)
+                                   : tr("Добавлено %1", "Added %1").arg(saved)
         importNoticeTimer.restart()
+    }
+    // Первое локальное сохранение требует свежую резервную копию; после неё сохранение
+    // повторяется один раз автоматически, чтобы не просить второе подтверждение.
+    onLocalBackupAckChanged: {
+        if (!importBackupRetry || !localBackupAck) return
+        if (localBackupAck.phase === "failed") importBackupRetry = false
+        if (localBackupAck.phase !== "complete" || !state.pending || state.busy || !state.ready || !localImportSaving) return
+        importBackupRetry = false
+        // После разбора всего snapshot: иначе старая source_error сбросит итог повтора.
+        Qt.callLater(retryImport)
+    }
+    function retryImport() {
+        if (!state.pending || state.busy) return
+        importResultPending = true
+        importedCount = state.pending.accepted
+        skippedImportCount = state.pending.rejected
+        send({command: "approve_refresh"})
     }
     function submitLocalImport(command) {
         desiredSourceId = null
@@ -106,7 +142,7 @@ ApplicationWindow {
         searchDelay.stop()
         searchQueued = false
         page = 1
-        localImportReview = true
+        localImportSaving = true
         localImportActive = true
         localImportObserved = false
         send(command)
@@ -149,8 +185,10 @@ ApplicationWindow {
 
     function tr(ru, en) { return language === "ru" ? ru : en }
     function send(command) {
-        const sourceCommands = ["import_text", "import_file", "cancel_local_import", "import_source", "refresh", "cancel_refresh", "rename_source", "delete_source", "set_source_hwid", "select_source", "source_page", "approve_refresh", "discard_refresh", "review_page", "query", "select_profile", "select_catalog", "catalog_favorite"]
+        const sourceCommands = ["import_text", "import_file", "cancel_local_import", "import_source", "refresh", "cancel_refresh", "rename_source", "delete_source", "set_source_hwid", "select_source", "source_page", "approve_refresh", "discard_refresh", "query", "select_profile", "select_catalog", "catalog_favorite"]
         commandContext = sourceCommands.indexOf(command.command) >= 0 ? "source" : "connection"
+        // Итог прошлого импорта не должен выглядеть результатом нового.
+        if (["import_text", "import_file", "import_source", "refresh", "set_source_hwid"].indexOf(command.command) >= 0) importNotice = ""
         if (!state.closed) backend.dispatch(JSON.stringify(command))
     }
     // Общий для всех жизней routing Loader; ID используется только для correlation.
@@ -220,11 +258,10 @@ ApplicationWindow {
                 state = Object.assign({}, state, update)
                 if (commandContext === "source") {
                     subscriptionImport = false
-                    if (handledCleanImport) {
-                        handledCleanImport = false
-                        importedCount = 0
-                        if (state.pending) reviewDialog.open()
-                    }
+                    // Отчёт остаётся в памяти backend; повтор или отмена доступны кнопками рядом с ошибкой.
+                    importResultPending = false
+                    importedCount = 0
+                    skippedImportCount = 0
                 }
                 parseError = ""
                 return
@@ -252,29 +289,33 @@ ApplicationWindow {
             parseError = ""
             if (window.localImportActive && next.busy) window.localImportObserved = true
             if (window.localImportActive && (next.error || (window.localImportObserved && !next.busy))) window.localImportActive = false
-            if (window.localImportObserved && !next.busy && !next.pending) window.localImportReview = false
+            if (!window.localImportActive && !next.busy && !next.pending) window.localImportSaving = false
             if (next.source_error) {
                 subscriptionImport = false
-                handledCleanImport = false
+                importResultPending = false
                 importedCount = 0
                 skippedImportCount = 0
             }
             const newSubscription = subscriptionImport && next.source_id !== null
                 && next.source_id !== subscriptionImportPreviousSource
-            if (next.pending && !next.busy && !reviewDialog.visible && !handledCleanImport) {
-                if (newSubscription) {
-                    subscriptionImport = false
-                    handledCleanImport = true
-                    importedCount = next.pending.accepted
-                    skippedImportCount = next.pending.rejected
-                    send({command: importedCount > 0 ? "approve_refresh" : "discard_refresh"})
-                } else {
-                    reviewDialog.open()
-                }
+            if (next.pending && !next.busy && !importAutoConfirmed) {
+                // Подтверждение без окна: та же команда и тот же commit backend, что у ручного
+                // сохранения, поэтому проверки generation/revision не меняются. Отчёт без
+                // профилей отбрасывается. Ровно одна попытка на отчёт: при ошибке он остаётся
+                // для явного повтора, а не для цикла автоматических повторов.
+                subscriptionImport = false
+                importAutoConfirmed = true
+                importResultPending = true
+                importedCount = next.pending.accepted
+                skippedImportCount = next.pending.rejected
+                // Без принятых профилей причина первой отклонённой строки объясняет ошибку.
+                importRejectReason = importedCount === 0 && next.pending.rows.length > 0 ? importReasonText(next.pending.rows[0].code) : ""
+                send({command: importedCount > 0 ? "approve_refresh" : "discard_refresh"})
             }
+            if (!next.pending) importAutoConfirmed = false
             if (!next.pending && !next.busy && !next.source_error) {
-                if (handledCleanImport) {
-                    handledCleanImport = false
+                if (importResultPending) {
+                    importResultPending = false
                     showImportResult(importedCount, skippedImportCount)
                     importedCount = 0
                     skippedImportCount = 0
@@ -284,7 +325,6 @@ ApplicationWindow {
                     showImportResult(next.total, 0)
                 }
             }
-            if (!next.pending && reviewDialog.visible) reviewDialog.close()
         } catch (_) {
             parseError = tr("Не удалось прочитать состояние приложения.", "Could not read application state.")
         }
@@ -363,7 +403,8 @@ ApplicationWindow {
             + "; DNS — " + (state.network_resolver ? available : unavailable)
             + "; NetworkManager — " + (state.network_manager ? available : unavailable)
     }
-    function reviewText(row) {
+    // Коды совпадают с docs/specs/diagnostic-message-catalog.json.
+    function importReasonText(code) {
         const reasons = {
             malformed_uri: ["Некорректная ссылка", "Malformed URI"],
             unsupported_protocol: ["Протокол не поддерживается", "Unsupported protocol"],
@@ -383,16 +424,8 @@ ApplicationWindow {
             unsafe_option: ["Небезопасная опция", "Unsafe option"],
             legacy_option: ["Устаревшая опция", "Legacy option"]
         }
-        const fields = {
-            source: ["источник", "source"], endpoint: ["адрес", "endpoint"],
-            credentials: ["учётные данные", "credentials"],
-            parameters: ["параметры", "parameters"], payload: ["содержимое", "payload"]
-        }
-        const reason = reasons[row.code]
-        const field = fields[row.field]
-        return (row.kind === "rejected" ? tr("Строка ", "Line ") : tr("Принятый профиль ", "Accepted profile "))
-            + row.position + ": " + (reason ? tr(reason[0], reason[1]) : tr("Требует проверки", "Review required"))
-            + (field ? " (" + tr(field[0], field[1]) + ")" : "")
+        const reason = reasons[code]
+        return reason ? tr(reason[0], reason[1]) : ""
     }
     function isUnsupportedSelector(reason) {
         return reason === "unsupported_selector"
@@ -487,7 +520,7 @@ ApplicationWindow {
     onVisibleChanged: backend.dispatch(JSON.stringify({command: "subscription_visibility", visible: window.visible}))
     Shortcut {
         sequence: "Escape"
-        enabled: !noticesDialog.visible && !subscriptionOptionsDialog.visible && !addDialog.visible && !configImportDialog.visible && !reviewDialog.visible && !renameDialog.visible && !deleteDialog.visible
+        enabled: !noticesDialog.visible && !subscriptionOptionsDialog.visible && !addDialog.visible && !configImportDialog.visible && !renameDialog.visible && !deleteDialog.visible
         onActivated: window.back()
     }
 
@@ -934,7 +967,21 @@ ApplicationWindow {
                     SmallLabel { objectName: "subscriptionFeedback"; Layout.fillWidth: true; maximumLineCount: 3; elide: Text.ElideRight; color: window.sourceError || window.parseError ? window.warning : window.sourceLoading || window.state.pending ? window.muted : window.importHasWarnings ? window.warning : window.mint; text: window.parseError || window.sourceFeedbackText() }
                     ActionButton { objectName: "cancelSourceRefreshButton"; visible: window.sourceLoading; enabled: window.state.busy && window.state.refresh_source_id !== undefined && window.state.refresh_source_id !== null && typeof window.state.refresh_token === "string"; text: window.tr("Отмена", "Cancel"); onClicked: window.send({command: "cancel_refresh", id: window.state.refresh_source_id, token: window.state.refresh_token}) }
                     ActionButton { objectName: "cancelImportButton"; visible: window.state.busy && window.localImportActive; text: window.tr("Отменить импорт", "Cancel import"); onClicked: window.send({command: "cancel_local_import"}) }
-                    ActionButton { objectName: "openReviewButton"; visible: !!window.state.pending; text: window.tr("Проверить", "Review"); onClicked: reviewDialog.open() }
+                    ActionButton { objectName: "importRetryButton"; visible: window.importFailed; enabled: !!window.state.pending && window.state.pending.accepted > 0; text: window.tr("Повторить", "Retry"); onClicked: window.retryImport() }
+                    ActionButton { objectName: "importDiscardButton"; visible: window.importFailed; text: window.tr("Отменить", "Discard"); onClicked: window.send({command: "discard_refresh"}) }
+                }
+                ColumnLayout {
+                    visible: window.localImportSaving && !!window.state.pending && (window.importFailed || window.importBackupRetry)
+                    Layout.fillWidth: true
+                    spacing: 6
+                    SmallLabel { Layout.fillWidth: true; text: window.tr("Перед первым сохранением создайте зашифрованную резервную копию. Сохранение повторится автоматически.", "Create an encrypted backup before the first save. Saving will be retried automatically.") }
+                    Flow {
+                        Layout.fillWidth: true
+                        spacing: 8
+                        ActionButton { objectName: "importBackupButton"; enabled: !window.state.busy && window.state.ready; text: window.tr("Создать резервную копию…", "Create backup…"); onClicked: { window.importBackupRetry = true; localBackupFile.open() } }
+                        ActionButton { objectName: "importBackupCancelButton"; visible: window.localBackupAck !== null && window.state.busy; enabled: window.localBackupAck !== null && window.localBackupAck.phase !== "cancelling"; text: window.tr("Отменить резервную копию", "Cancel backup"); onClicked: window.send({command: "maintenance_cancel", request_id: window.localBackupAck.request_id}) }
+                    }
+                    SmallLabel { objectName: "importBackupFeedback"; Layout.fillWidth: true; visible: window.localBackupAck !== null; text: window.localBackupAck === null ? "" : window.localBackupAck.phase === "complete" ? window.tr("Резервная копия готова.", "Backup ready.") : window.localBackupAck.error ? window.errorText(window.localBackupAck.error) : window.tr("Подготовка резервной копии…", "Preparing backup…") }
                 }
                 RowLayout {
                     TextField { id: search; objectName: "profileSearch"; background: Rectangle { color: window.surface; radius: 10; border.color: search.activeFocus ? window.accent : window.line } Layout.fillWidth: true; placeholderText: window.tr("Поиск серверов", "Search servers"); maximumLength: 256; selectByMouse: true; enabled: window.state.ready; onTextEdited: { window.searchQueued = true; searchDelay.restart() } onAccepted: { searchDelay.stop(); window.query(0) } Accessible.name: window.tr("Поиск серверов", "Search servers") }
@@ -2109,7 +2156,7 @@ ApplicationWindow {
                         highlighted: true
                         enabled: window.state.ready && sourceUrl.text.trim().length > 0 && !window.state.busy && !window.state.pending
                         onClicked: {
-                            window.localImportReview = false
+                            window.localImportSaving = false
                             window.desiredSourceId = null
                             window.desiredProfileId = null
                             window.importNotice = ""
@@ -2169,6 +2216,11 @@ ApplicationWindow {
                 }
                 ActionButton { objectName: "importFileButton"; text: window.tr("Выбрать файл…", "Choose file…"); enabled: window.editable && !window.state.pending; onClicked: localImportFile.open() }
             }
+            // Профили сохраняются сразу после импорта, поэтому резервная копия создаётся до него.
+            SmallLabel { Layout.fillWidth: true; text: window.tr("Перед первым сохранением создайте зашифрованную резервную копию. Исходник сохраняется зашифрованным без изменений.", "Create an encrypted backup before the first save. The original input is stored encrypted without changes.") }
+            ActionButton { objectName: "localImportBackupButton"; enabled: !window.state.busy && window.state.ready && !window.state.pending; text: window.tr("Создать резервную копию…", "Create backup…"); onClicked: { window.importBackupRetry = false; localBackupFile.open() } }
+            ActionButton { objectName: "localImportBackupCancelButton"; visible: window.localBackupAck !== null && window.state.busy; enabled: window.localBackupAck !== null && window.localBackupAck.phase !== "cancelling"; text: window.tr("Отменить резервную копию", "Cancel backup"); onClicked: window.send({command: "maintenance_cancel", request_id: window.localBackupAck.request_id}) }
+            PlainLabel { objectName: "localImportBackupFeedback"; Layout.fillWidth: true; visible: window.localBackupAck !== null; text: window.localBackupAck === null ? "" : window.localBackupAck.phase === "complete" ? window.tr("Резервная копия готова. Можно импортировать профили.", "Backup ready. You can import profiles.") : window.localBackupAck.error ? window.errorText(window.localBackupAck.error) : window.tr("Подготовка резервной копии…", "Preparing backup…") }
         }
     }
     ManualEntry {
@@ -2195,75 +2247,8 @@ ApplicationWindow {
             const url = selectedFile.toString()
             if (!url.startsWith("file:///")) return
             window.maintenanceRequestSequence += 1
+            window.localBackupRequestId = window.maintenanceRequestSequence
             window.send({command: "maintenance_start", request_id: window.maintenanceRequestSequence, operation: "backup", destination: decodeURIComponent(url.substring(7)), revision: window.state.revision || 0})
-        }
-    }
-    DarkDialog {
-        id: reviewDialog
-        objectName: "refreshReviewDialog"
-        anchors.centerIn: parent
-        width: Math.min(window.width - 32, 520)
-        title: window.tr("Проверка импорта", "Review import")
-        modal: true
-        closePolicy: Popup.CloseOnEscape
-        onRejected: window.send({command: "discard_refresh"})
-        contentItem: PanelScroll {
-            id: reviewScroll
-            implicitHeight: Math.min(reviewContent.implicitHeight, window.height - 140)
-            ColumnLayout {
-            id: reviewContent
-            width: reviewScroll.availableWidth
-            spacing: 12
-            PlainLabel { Layout.fillWidth: true; visible: window.localImportReview; text: window.tr("Перед первым сохранением создайте зашифрованную резервную копию. Исходник сохраняется зашифрованным без изменений.", "Create an encrypted backup before the first save. The original input is stored encrypted without changes.") }
-            ActionButton { objectName: "localImportBackupButton"; visible: window.localImportReview; enabled: !window.state.busy && window.state.ready; text: window.tr("Создать резервную копию…", "Create backup…"); onClicked: localBackupFile.open() }
-            ActionButton { objectName: "localImportBackupCancelButton"; visible: window.localImportReview && window.state.busy && !!window.state.maintenance_ack; enabled: !!window.state.maintenance_ack && window.state.maintenance_ack.phase !== "cancelling"; text: window.tr("Отменить резервную копию", "Cancel backup"); onClicked: window.send({command: "maintenance_cancel", request_id: window.state.maintenance_ack.request_id}) }
-            PlainLabel { objectName: "localImportBackupFeedback"; Layout.fillWidth: true; visible: window.localImportReview && !!window.state.maintenance_ack; text: !window.state.maintenance_ack ? "" : window.state.maintenance_ack.phase === "complete" ? window.tr("Резервная копия готова. Можно сохранить профили.", "Backup ready. You can save profiles.") : window.state.maintenance_ack.error ? window.errorText(window.state.maintenance_ack.error) : window.tr("Подготовка резервной копии…", "Preparing backup…") }
-            PlainLabel { Layout.fillWidth: true; visible: window.localImportReview && !!window.sourceError; color: window.warning; text: window.sourceError ? window.errorText(window.sourceError) : "" }
-            SmallLabel { Layout.fillWidth: true; text: window.tr("Проверьте, какие профили будут сохранены.", "Review which profiles will be saved.") }
-            SettingsGroup {
-                PlainLabel { objectName: "importAcceptedCount"; color: window.mint; text: window.tr("Готово к сохранению: ", "Ready to save: ") + (window.state.pending ? window.state.pending.accepted : 0) }
-                PlainLabel { objectName: "importRejectedCount"; visible: !!window.state.pending && window.state.pending.rejected > 0; color: window.warning; text: window.tr("Пропущено: ", "Skipped: ") + (window.state.pending ? window.state.pending.rejected : 0) }
-                PlainLabel { visible: !!window.state.pending && window.state.pending.flagged > 0; color: window.warning; text: window.tr("Требуют внимания: ", "Flagged: ") + (window.state.pending ? window.state.pending.flagged : 0) }
-            }
-            PlainLabel { objectName: "nativeJsonWarning"; Layout.fillWidth: true; color: window.warning; visible: !!window.state.pending && !!window.state.pending.native_json; text: window.tr("Подписка содержит конфигурации Xray в JSON. Сохраняйте их только из доверенного источника.", "This subscription contains Xray JSON configurations. Save them only if you trust the source.") }
-            ListView {
-                id: reviewRows
-                Layout.fillWidth: true
-                Layout.preferredHeight: visible ? Math.min(150, Math.max(42, contentHeight)) : 0
-                visible: !!window.state.pending && window.state.pending.rows_total > 0
-                clip: true
-                spacing: 8
-                model: window.state.pending ? window.state.pending.rows : []
-                delegate: PlainLabel {
-                    required property var modelData
-                    width: reviewRows.width - 20
-                    text: window.reviewText(modelData)
-                }
-                ScrollBar.vertical: ScrollBar { }
-            }
-            RowLayout {
-                visible: !!window.state.pending && window.state.pending.rows_total > 100
-                ActionButton {
-                    text: window.tr("Назад", "Previous")
-                    enabled: !!window.state.pending && window.state.pending.rows_offset > 0 && !window.state.busy
-                    onClicked: { reviewRows.positionViewAtBeginning(); window.send({command: "review_page", offset: Math.max(0, window.state.pending.rows_offset - 100)}) }
-                }
-                SmallLabel { text: window.state.pending ? (window.state.pending.rows_offset + 1) + "–" + Math.min(window.state.pending.rows_offset + 100, window.state.pending.rows_total) + " / " + window.state.pending.rows_total : "" }
-                ActionButton {
-                    text: window.tr("Далее", "Next")
-                    enabled: !!window.state.pending && window.state.pending.rows_offset + 100 < window.state.pending.rows_total && !window.state.busy
-                    onClicked: { reviewRows.positionViewAtBeginning(); window.send({command: "review_page", offset: window.state.pending.rows_offset + 100}) }
-                }
-            }
-            Flow {
-                Layout.fillWidth: true
-                spacing: 8
-                layoutDirection: Qt.RightToLeft
-                ActionButton { objectName: "approveRefreshButton"; text: window.tr("Сохранить профили", "Save profiles"); highlighted: true; enabled: !!window.state.pending && (window.state.pending.accepted > 0 || window.state.pending.native_json) && !window.state.busy; onClicked: window.send({command: "approve_refresh"}) }
-                ActionButton { objectName: "reviewStopButton"; visible: window.state.can_stop; text: window.tr("Отключить", "Disconnect"); onClicked: window.send({command: "stop"}) }
-                ActionButton { objectName: "discardRefreshButton"; text: window.tr("Отмена", "Cancel"); enabled: !window.state.busy; onClicked: window.send({command: "discard_refresh"}) }
-            }
-        }
         }
     }
 }
