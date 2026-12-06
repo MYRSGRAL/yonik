@@ -1,6 +1,6 @@
 use super::{
-    RecoveryFailure, RecoveryHost, ServiceError, endpoint, keep_after_stop, parse_worker_uid,
-    recover_ordered, requires_unbound_direct, same_link_contract,
+    DirectEgress, RecoveryFailure, RecoveryHost, ServiceError, endpoint, keep_after_stop,
+    parse_worker_uid, recover_ordered, same_link_contract,
 };
 
 struct StartupJournal(std::path::PathBuf);
@@ -1373,8 +1373,100 @@ fn ru_direct_wire(domains_enabled: bool) -> String {
     .to_string()
 }
 
+fn egress_topology(default_routes: bool) -> crate::LinuxTopology {
+    let link = |index: u32, name: &str, kind: Option<&[u8]>, loopback: bool| crate::LinuxLink {
+        index,
+        link_type: if loopback { 772 } else { super::ARPHRD_ETHER },
+        flags: super::IFF_UP | if loopback { super::IFF_LOOPBACK } else { 0 },
+        name: name.as_bytes().to_vec(),
+        alias: None,
+        mtu: Some(1500),
+        master: None,
+        parent: None,
+        kind: kind.map(Vec::from),
+        operational_state: Some(6),
+        unknown: vec![],
+    };
+    let route = |destination: &str, length: u8, gateway: Option<&str>, index: u32| {
+        let address: std::net::IpAddr = destination.parse().unwrap();
+        let unspecified: std::net::IpAddr = if address.is_ipv4() {
+            "0.0.0.0".parse().unwrap()
+        } else {
+            "::".parse().unwrap()
+        };
+        crate::LinuxRoute {
+            family: if address.is_ipv4() { 2 } else { 10 },
+            destination: crate::IpPrefix { address, length },
+            source: crate::IpPrefix {
+                address: unspecified,
+                length: 0,
+            },
+            table: 254,
+            preferred_source: None,
+            gateway: gateway.map(|gateway| gateway.parse().unwrap()),
+            output_interface: Some(index),
+            input_interface: None,
+            priority: None,
+            protocol: 3,
+            kind: 1,
+            scope: 0,
+            tos: 0,
+            flags: 0,
+            multipath: vec![],
+            nexthop_id: None,
+            unknown: vec![],
+        }
+    };
+    let mut routes = vec![
+        route("192.0.2.0", 24, None, 2),
+        route("10.8.0.0", 24, None, 4),
+        route("45.0.0.0", 24, None, 4),
+    ];
+    if default_routes {
+        routes.extend([
+            route("0.0.0.0", 0, Some("192.0.2.1"), 2),
+            route("::", 0, Some("fe80::1"), 2),
+            // Маршрут по умолчанию без uplink не даёт выхода публичному Direct.
+            route("0.0.0.0", 0, Some("10.8.0.1"), 4),
+        ]);
+    }
+    crate::LinuxTopology {
+        namespace: crate::NetworkNamespace {
+            device: 1,
+            inode: 2,
+        },
+        links: vec![
+            link(1, "lo", None, true),
+            link(2, "enp1s0", None, false),
+            link(4, "wg0", Some(b"wireguard"), false),
+        ],
+        addresses: vec![],
+        routes,
+        rules: vec![],
+        nexthops: vec![],
+    }
+}
+
+fn expected_public_direct() -> crate::managed_network::firewall::PublicDirect {
+    use crate::managed_network::firewall::{DirectExit, PublicDirect};
+    PublicDirect::new(
+        987,
+        11,
+        vec![
+            DirectExit::new(2, "enp1s0", "192.0.2.1".parse().unwrap()).unwrap(),
+            DirectExit::new(2, "enp1s0", "fe80::1".parse().unwrap()).unwrap(),
+        ],
+        // Префиксы WireGuard: приватный покрыт общим списком, публичный нет.
+        [
+            crate::managed_network::firewall::IpPrefix::new("45.0.0.0".parse().unwrap(), 24)
+                .unwrap(),
+        ],
+    )
+    .unwrap()
+}
+
 #[test]
-fn full_ru_direct_preset_fits_wire_and_compiles_for_tun_but_needs_public_direct_egress() {
+fn full_ru_direct_preset_fits_wire_compiles_for_tun_and_selects_public_direct_egress() {
     let wire = ru_direct_wire(true);
     // Запрос Prepare и ответ helper ограничены 64 KiB вместе с профилем сервера.
     assert!(wire.len() < 56 * 1024, "{}", wire.len());
@@ -1400,16 +1492,113 @@ fn full_ru_direct_preset_fits_wire_and_compiles_for_tun_but_needs_public_direct_
         config.write_sensitive(&mut bytes).unwrap();
         assert!(String::from_utf8(bytes).unwrap().contains("sniff"));
     }
-    // Direct по имени ведёт к произвольному IP: публичная блокировка не
-    // выпускает worker туда напрямую, поэтому helper отказывает явно.
-    assert!(requires_unbound_direct(&policy));
-    // Список CIDR пресета превышает число явных Direct-префиксов firewall.
+    assert!(super::has_named_direct(&policy));
+    let topology = egress_topology(true);
+    // Direct по имени ведёт к произвольному IP: worker получает публичный
+    // выход через шлюз uplink в обоих режимах DNS.
+    for fake_dns in [false, true] {
+        assert_eq!(
+            super::direct_egress(&policy, &topology, 987, 11, fake_dns).unwrap(),
+            DirectEgress::Public(expected_public_direct())
+        );
+    }
+    // Чистый CIDR-Direct сверх лимита точечных префиксов уходит в тот же режим.
+    let cidr_only = yonik_engine::policy_wire::SystemPolicy::parse(&ru_direct_wire(false)).unwrap();
+    assert!(!super::has_named_direct(&cidr_only));
     assert!(
-        policy.enabled_direct_prefixes().count()
+        cidr_only.enabled_direct_prefixes().count()
             > crate::managed_network::firewall::MAX_BOUND_DIRECT
     );
-    let cidr_only = yonik_engine::policy_wire::SystemPolicy::parse(&ru_direct_wire(false)).unwrap();
-    assert!(!requires_unbound_direct(&cidr_only));
-    let proxy_names = yonik_engine::policy_wire::SystemPolicy::parse(r#"{"version":1,"default_action":"direct","user_rules":[{"id":1,"enabled":true,"action":"proxy","domain":[],"domain_suffix":["example.test"],"ip_cidr":[],"executable_paths":[]}],"preset_rules":[],"lan":[],"private_networks":[],"private_domains":[]}"#).unwrap();
-    assert!(!requires_unbound_direct(&proxy_names));
+    assert_eq!(
+        super::direct_egress(&cidr_only, &topology, 987, 11, false).unwrap(),
+        DirectEgress::Public(expected_public_direct())
+    );
+    // Без маршрута по умолчанию через uplink Direct был бы молча сброшен.
+    assert_eq!(
+        super::direct_egress(&policy, &egress_topology(false), 987, 11, false),
+        Err(ServiceError::Unsupported)
+    );
+    // Полная политика сессии с публичным Direct укладывается в лимит правил.
+    let session = crate::managed_network::firewall::PublicBlockPolicy::new(
+        1,
+        Some(9),
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+    )
+    .and_then(|block| block.with_link_control(vec![2]))
+    .and_then(|block| block.with_public_direct(Some(expected_public_direct())))
+    .and_then(|block| block.with_isolated_loopback("127.0.0.53".parse().unwrap(), 987))
+    .and_then(|block| block.with_dhcp_renewal_anchor(true));
+    assert!(session.is_ok(), "{session:?}");
+}
+
+#[test]
+fn policies_without_named_direct_keep_bound_direct_egress() {
+    let parse = |rules: &str| {
+        yonik_engine::policy_wire::SystemPolicy::parse(&format!(
+            r#"{{"version":1,"default_action":"proxy","user_rules":[{rules}],"preset_rules":[],"lan":[],"private_networks":[],"private_domains":[]}}"#
+        ))
+        .unwrap()
+    };
+    let topology = egress_topology(true);
+    let proxy_names = parse(
+        r#"{"id":1,"enabled":true,"action":"proxy","domain":[],"domain_suffix":["example.test"],"ip_cidr":[],"executable_paths":[]}"#,
+    );
+    assert!(!super::has_named_direct(&proxy_names));
+    assert_eq!(
+        super::direct_egress(&proxy_names, &topology, 987, 11, false).unwrap(),
+        DirectEgress::Bound(vec![])
+    );
+    let disabled_names = parse(
+        r#"{"id":1,"enabled":false,"action":"direct","domain":[],"domain_suffix":["example.test"],"ip_cidr":[],"executable_paths":[]}"#,
+    );
+    assert!(!super::has_named_direct(&disabled_names));
+    let literal = parse(
+        r#"{"id":1,"enabled":true,"action":"direct","domain":[],"domain_suffix":[],"ip_cidr":["93.184.216.0/24","2606:2800:220::/48"],"executable_paths":[]}"#,
+    );
+    let DirectEgress::Bound(bound) =
+        super::direct_egress(&literal, &topology, 987, 11, false).unwrap()
+    else {
+        panic!("Явные CIDR в пределах лимита остаются точечными");
+    };
+    let expected: Vec<_> = [
+        ("2606:2800:220::", 48, "fe80::1"),
+        ("93.184.216.0", 24, "192.0.2.1"),
+    ]
+    .into_iter()
+    .map(|(prefix, length, gateway)| {
+        crate::managed_network::firewall::BoundDirect::new(
+            crate::managed_network::firewall::IpPrefix::new(prefix.parse().unwrap(), length)
+                .unwrap(),
+            2,
+            "enp1s0",
+            987,
+            11,
+            gateway.parse().unwrap(),
+        )
+        .unwrap()
+    })
+    .collect();
+    let mut sorted = expected.clone();
+    sorted.sort_unstable();
+    assert_eq!(bound, sorted);
+    // Точечный режим по-прежнему отказывает при пересечении с WireGuard.
+    let private = parse(
+        r#"{"id":1,"enabled":true,"action":"direct","domain":[],"domain_suffix":[],"ip_cidr":["45.0.0.0/16"],"executable_paths":[]}"#,
+    );
+    assert_eq!(
+        super::direct_egress(&private, &topology, 987, 11, false),
+        Err(ServiceError::Unsupported)
+    );
+    // Имя вместе с CIDR в одном правиле: sing-box объединяет условия через ИЛИ.
+    let mixed = parse(
+        r#"{"id":1,"enabled":true,"action":"direct","domain":[],"domain_suffix":["example.test"],"ip_cidr":["93.184.216.0/24"],"executable_paths":[]}"#,
+    );
+    assert!(super::has_named_direct(&mixed));
+    assert!(matches!(
+        super::direct_egress(&mixed, &topology, 987, 11, false).unwrap(),
+        DirectEgress::Public(_)
+    ));
 }

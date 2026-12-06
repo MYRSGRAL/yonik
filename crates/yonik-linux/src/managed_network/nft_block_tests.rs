@@ -1,6 +1,7 @@
 use super::*;
 use crate::managed_network::firewall::{
-    BoundTransport, DHCPCD_CGROUP_PATH, IpPrefix, LanException, PrivateRoute, TransportProtocol,
+    BoundTransport, DHCPCD_CGROUP_PATH, DirectExit, IpPrefix, LanException, PrivateRoute,
+    PublicDirect, TransportProtocol,
 };
 
 fn policy() -> PublicBlockPolicy {
@@ -710,6 +711,24 @@ pub(crate) fn probe(address: &str, protocol: &str, mark: Option<&str>, port: &st
     }
     fixture(&args)["reachable"].as_bool().unwrap()
 }
+fn probe_as(address: &str, protocol: &str, uid: u32, mark: u32, port: u16) -> bool {
+    let (uid, mark, port) = (uid.to_string(), mark.to_string(), port.to_string());
+    fixture(&[
+        "probe",
+        "--address",
+        address,
+        "--protocol",
+        protocol,
+        "--port",
+        &port,
+        "--mark",
+        &mark,
+        "--uid",
+        &uid,
+    ])["reachable"]
+        .as_bool()
+        .unwrap()
+}
 pub(crate) struct Peer(std::process::Child);
 impl Drop for Peer {
     fn drop(&mut self) {
@@ -1018,6 +1037,192 @@ async fn real_public_block_tcp_udp_dual_stack_and_lifetime() {
         .run(Action::Delete(&foreign, handle))
         .await
         .unwrap();
+    drop(journal);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+fn public_direct_policy(loopback: u32, uplink: u32, tun: u32, uid: u32) -> PublicBlockPolicy {
+    let exits = [("198.18.1.2", "uplink"), ("fe80::2", "uplink")]
+        .into_iter()
+        .map(|(gateway, name)| DirectExit::new(uplink, name, gateway.parse().unwrap()).unwrap())
+        .collect();
+    PublicBlockPolicy::new(loopback, Some(tun), vec![], vec![], vec![], vec![])
+        .and_then(|policy| policy.with_link_control(vec![uplink]))
+        .and_then(|policy| policy.with_public_direct(Some(PublicDirect::new(uid, 42, exits, [])?)))
+        .unwrap()
+}
+
+#[test]
+fn public_direct_renders_as_text_and_matches_normalized_listing() {
+    let policy = public_direct_policy(1, 7, 8, 991);
+    let table = block_table(owner(), 2, 5, &policy);
+    assert_eq!(check(&listing(&table, &policy), &table, &policy), Ok(()));
+    let commands = policy.commands(&table.name);
+    let script = String::from_utf8(text::render(&commands, None).unwrap()).unwrap();
+    for line in [
+        "meta nfproto ipv4 ip daddr 10.0.0.0/8 meta skuid 991 meta mark 42 drop",
+        "meta nfproto ipv6 ip6 daddr fc00::/7 meta skuid 991 meta mark 42 drop",
+        "meta l4proto udp udp dport 53 meta skuid 991 meta mark 42 drop",
+        "meta l4proto tcp tcp dport 853 meta skuid 991 meta mark 42 drop",
+        "meta nfproto ipv4 ip daddr != 198.18.1.2 rt ip nexthop 198.18.1.2 meta oif 7 meta oifname \"uplink\" meta l4proto tcp meta skuid 991 meta mark 42 accept",
+        "meta nfproto ipv6 ip6 daddr != fe80::2 rt ip6 nexthop fe80::2 meta oif 7 meta oifname \"uplink\" meta l4proto udp meta skuid 991 meta mark 42 accept",
+    ] {
+        assert!(script.contains(line), "{line}\n{script}");
+    }
+    // Точечный Direct тоже задаёт протокол номером и проходит текстовую форму.
+    let bound = PublicBlockPolicy::new(1, Some(8), vec![], vec![], vec![], vec![])
+        .and_then(|policy| {
+            policy.with_bound_direct(vec![
+                crate::managed_network::firewall::BoundDirect::new(
+                    IpPrefix::new("93.184.216.0".parse().unwrap(), 24).unwrap(),
+                    7,
+                    "uplink",
+                    991,
+                    42,
+                    "198.18.1.2".parse().unwrap(),
+                )
+                .unwrap(),
+            ])
+        })
+        .unwrap();
+    let bound_script =
+        String::from_utf8(text::render(&bound.commands(&table.name), None).unwrap()).unwrap();
+    assert!(bound_script.contains(
+        "ip daddr 93.184.216.0/24 ip daddr != 198.18.1.2 rt ip nexthop 198.18.1.2 meta oif 7 meta oifname \"uplink\" meta l4proto udp meta skuid 991 meta mark 42 accept"
+    ));
+    // Ядро опускает зависимости nfproto/l4proto: проверка сверяет и такую форму.
+    let mut kernel = listing(&table, &policy);
+    for item in kernel["nftables"].as_array_mut().unwrap() {
+        if let Some(expr) = item.pointer_mut("/rule/expr").and_then(Value::as_array_mut) {
+            let payloads: Vec<Value> = expr
+                .iter()
+                .filter_map(|entry| entry.pointer("/match/left/payload/protocol").cloned())
+                .collect();
+            expr.retain(|entry| {
+                let dependency = match (
+                    entry
+                        .pointer("/match/left/meta/key")
+                        .and_then(Value::as_str),
+                    entry.pointer("/match/right").and_then(Value::as_str),
+                ) {
+                    (Some("nfproto"), Some("ipv4")) => "ip",
+                    (Some("nfproto"), Some("ipv6")) => "ip6",
+                    (Some("l4proto"), Some(protocol @ ("tcp" | "udp"))) => protocol,
+                    _ => return true,
+                };
+                !payloads.contains(&json!(dependency))
+            });
+        }
+    }
+    assert_eq!(check(&kernel, &table, &policy), Ok(()));
+}
+
+/// Публичный Direct: worker выходит к публичным адресам только через шлюз
+/// маршрута по умолчанию; не публичные назначения, connected-сети, другой
+/// шлюз, DNS/DoT, чужой uid или метка сбрасываются.
+#[tokio::test]
+#[ignore = "Требует isolated user/net/mount/pid namespace с отображёнными uid 0 и 1"]
+async fn real_public_direct_releases_worker_only_through_gateway() {
+    const WORKER: u32 = 1;
+    const MARK: u32 = 42;
+    let host = std::env::var("YONIK_NFT_TEST_HOST_NETNS").expect("Передайте host netns до unshare");
+    let netns = File::open("/proc/thread-self/ns/net").unwrap();
+    let current = namespace(&netns).unwrap();
+    assert_ne!(host, format!("{}:{}", current.0, current.1));
+    let topology = fixture(&["setup"]);
+    let uplink = topology["uplink"].as_u64().unwrap() as u32;
+    let vpn = topology["vpn"].as_u64().unwrap() as u32;
+    let loopback = topology["loopback"].as_u64().unwrap() as u32;
+    let _peer = peer();
+    let routes = fixture(&["public-gateway"]);
+    let public = ["11.0.0.2", "2a00:1::2"];
+    for address in public {
+        for protocol in ["tcp", "udp"] {
+            for port in ["24081", "53", "853"] {
+                assert!(
+                    probe(address, protocol, Some("42"), port),
+                    "Baseline {address}/{protocol}/{port}: {routes}"
+                );
+            }
+        }
+    }
+    for address in ["12.0.0.2", "13.0.0.2", "10.99.0.2", "fd99::2"] {
+        assert!(probe(address, "tcp", None, "24081"), "Baseline {address}");
+    }
+    let policy = public_direct_policy(loopback, uplink, vpn, WORKER);
+    let owner = Ownership::new(1000, 7, 9, current.0, current.1).unwrap();
+    let mut executor = NftExecutor {
+        executable: File::open("/usr/bin/nft").unwrap(),
+        netns: File::open("/proc/thread-self/ns/net").unwrap(),
+        owner,
+        gate: Arc::new(Semaphore::new(1)),
+    };
+    let path = std::path::PathBuf::from(format!("/tmp/yonik-public-direct-{}", std::process::id()));
+    let mut journal = Journal::open(&path, owner).unwrap();
+    // Установка сверяет правила с листингом ядра (verify_public_block).
+    executor
+        .ensure_public_block(&mut journal, 2, 5, &policy)
+        .await
+        .unwrap();
+    fixture(&["cold-neighbors"]);
+    for address in public {
+        for protocol in ["tcp", "udp"] {
+            assert!(
+                probe_as(address, protocol, WORKER, MARK, 24081),
+                "Worker public Direct {address}/{protocol}"
+            );
+            for port in [53, 853] {
+                assert!(
+                    !probe_as(address, protocol, WORKER, MARK, port),
+                    "DNS/DoT must stay closed {address}/{protocol}/{port}"
+                );
+            }
+            assert!(
+                !probe_as(address, protocol, WORKER, MARK + 1, 24081),
+                "Foreign mark {address}/{protocol}"
+            );
+            assert!(
+                !probe_as(address, protocol, 0, MARK, 24081),
+                "Foreign uid {address}/{protocol}"
+            );
+            assert!(
+                !probe(address, protocol, None, "24081"),
+                "Unmarked public {address}/{protocol}"
+            );
+        }
+    }
+    for address in [
+        // Сам шлюз, его connected-сеть и LAN за uplink.
+        "198.18.1.2",
+        "198.18.1.3",
+        "10.42.0.2",
+        "2001:db8:1::2",
+        "fd42::2",
+        // Публичная connected-сеть и публичная сеть за другим шлюзом.
+        "12.0.0.2",
+        "13.0.0.2",
+        // Приватные адреса за шлюзом по умолчанию.
+        "10.99.0.2",
+        "fd99::2",
+    ] {
+        for protocol in ["tcp", "udp"] {
+            assert!(
+                !probe_as(address, protocol, WORKER, MARK, 24081),
+                "Non-public or off-gateway {address}/{protocol}"
+            );
+        }
+    }
+    executor
+        .remove_public_block(&mut journal, 2, &policy)
+        .await
+        .unwrap();
+    assert!(journal.records().is_empty());
+    for address in ["12.0.0.2", "10.99.0.2"] {
+        assert!(
+            probe_as(address, "tcp", WORKER, MARK, 24081),
+            "Unlock restores {address}"
+        );
+    }
     drop(journal);
     std::fs::remove_dir_all(path).unwrap();
 }
