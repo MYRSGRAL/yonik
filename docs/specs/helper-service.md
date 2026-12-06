@@ -56,6 +56,30 @@ Legacy polkit IDs `cloud.highpriority.tofu.manage-network` и
 ## Межпроцессный lifecycle
 
 Файлы `packaging/` описывают root systemd unit, D-Bus activation/config и polkit.
+
+Helper запускается только D-Bus-активацией: у unit нет секции `[Install]`, он не
+включается при загрузке и не занимает root-процесс, пока клиент не нужен. Запускает
+его клиент (`SystemClient::system` / `on_connection`) при каждом подключении:
+
+1. `org.freedesktop.DBus.StartServiceByName(name, 0)`. Ответы 1 (`SUCCESS`) и 2
+   (`ALREADY_RUNNING`) — успех. Ошибка активации (`ServiceUnknown`, `Spawn.*`,
+   сбой unit) сама по себе не фатальна: решает следующий шаг, а её причина
+   возвращается клиенту, если имени нет. Ожидание активации ограничено общим
+   deadline и отменой подключения; брошенный вызов не прерывает старт в шине.
+2. Подписка на `NameOwnerChanged` для имени, затем `GetNameOwner` закрепляет
+   unique name владельца. Все RPC идут на закреплённый unique name, проверяют
+   `sender` ответа и повторяют `GetNameOwner` после ответа; ни RPC, ни эти
+   проверки новый экземпляр не активируют. Session-bus fallback нет.
+3. Сигнал захвата имени закреплённым владельцем (`new == pinned`, обычно
+   `"" -> pinned` от только что выполненной активации) потерей не считается:
+   unique names на одной шине не переиспользуются. Любое другое изменение
+   владельца, ошибка разбора, переполнение очереди или конец потока необратимо
+   инвалидируют клиента (`OwnerLost`); GUI создаёт новый, и тот при необходимости
+   снова активирует helper (в том числе после падения до `Restart=on-failure`).
+
+Standalone-раскладка activation-файл не ставит: там `StartServiceByName` отвечает
+`ServiceUnknown`, и клиент работает с уже запущенным helper, как раньше.
+
 Сервис требует unified cgroup v2. `ExecStartPre` и entrypoint до эффектов проверяют
 фиксированный cgroup через FD-relative NOFOLLOW: никаких чужих живых PID в своей
 группе и потомках. Чтения, обход и глубина ограничены; неизвестность даёт отказ.
