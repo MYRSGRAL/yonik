@@ -59,6 +59,21 @@ UID, пути, ifindex, argv, policy JSON и сетевые команды кл�
   как ошибку протокола (`system_unavailable` вместо `system_unsupported`). GUI и
   helper ставятся одним пакетом, поэтому отдельная capability не вводится.
 
+### Журнал отказов Prepare/Apply
+
+На каждый отказ Prepare или Apply системного профиля helper пишет в stderr
+(journal при systemd) одну строку с приоритетом sd-daemon `LOG_WARNING`:
+
+```
+<4>yonik-helper: prepare failed stage=<стадия> error=<код> reason=<причина|none>
+```
+
+`stage` — первая стадия операции, вернувшая ошибку (идентификатор из
+фиксированного набора в коде helper); если стадия не отмечена, выводится имя
+операции (`prepare`/`apply`). Адреса, имена, пути, UID и конфигурация в строку не
+попадают. Не более 10 строк за 60 секунд; пропущенные строки учитываются полем
+`suppressed=<n>` следующей записи. Посмотреть: `journalctl -u yonik-helper`.
+
 Состояния: `no_managed_policy`, `verified_rules`, `recovery_required`, `unknown`.
 `verified_rules` означает совпадение правил и актуальность bindings текущего
 процесса; оно не подтверждает полноценную TUN/DNS-сессию. После перезапуска

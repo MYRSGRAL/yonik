@@ -41,6 +41,8 @@ pub(in crate::helper) mod native_owner;
 mod session_bootstrap;
 #[path = "session_dhcp.rs"]
 mod session_dhcp;
+#[path = "session_journal.rs"]
+mod session_journal;
 use session_bootstrap::BootstrapAddress;
 use sha2::Digest;
 use std::{
@@ -55,25 +57,35 @@ use std::{
     time::Duration,
 };
 
-// Диагностика явно включается в тестовом стенде.
-fn diagnostic_result<T, E: std::fmt::Debug>(_stage: &str, result: Result<T, E>) -> Result<T, E> {
-    #[cfg(any(test, feature = "test-support"))]
-    if std::env::var_os("YONIK_SESSION_DIAGNOSTICS").as_deref() == Some(std::ffi::OsStr::new("1")) {
-        eprintln!(
-            "session diagnostic {}: {:?}",
-            _stage,
-            result.as_ref().map(|_| ())
-        );
-    }
-    result
-}
-fn diagnostic_value<T: std::fmt::Debug, E: std::fmt::Debug>(
-    _stage: &str,
+// Подробная диагностика явно включается в тестовом стенде. В production
+// запоминается только идентификатор стадии отказа для журнала helper.
+fn diagnostic_result<T, E: std::fmt::Debug>(
+    stage: &'static str,
     result: Result<T, E>,
 ) -> Result<T, E> {
     #[cfg(any(test, feature = "test-support"))]
     if std::env::var_os("YONIK_SESSION_DIAGNOSTICS").as_deref() == Some(std::ffi::OsStr::new("1")) {
-        eprintln!("session diagnostic {}: {:?}", _stage, result);
+        eprintln!(
+            "session diagnostic {}: {:?}",
+            stage,
+            result.as_ref().map(|_| ())
+        );
+    }
+    if result.is_err() {
+        session_journal::note_failed_stage(stage);
+    }
+    result
+}
+fn diagnostic_value<T: std::fmt::Debug, E: std::fmt::Debug>(
+    stage: &'static str,
+    result: Result<T, E>,
+) -> Result<T, E> {
+    #[cfg(any(test, feature = "test-support"))]
+    if std::env::var_os("YONIK_SESSION_DIAGNOSTICS").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        eprintln!("session diagnostic {}: {:?}", stage, result);
+    }
+    if result.is_err() {
+        session_journal::note_failed_stage(stage);
     }
     result
 }
@@ -1986,7 +1998,11 @@ impl Backend {
     ) -> Result<GuardArtifact, ServiceError> {
         diagnostic_result(
             "prepare_system_profile",
-            self.prepare_profile_inner(uid, request, None, cancel).await,
+            session_journal::journaled(
+                session_journal::Operation::Prepare,
+                self.prepare_profile_inner(uid, request, None, cancel),
+            )
+            .await,
         )
     }
     async fn prepare_profile_inner(
@@ -2474,6 +2490,21 @@ impl Backend {
     }
 
     pub(super) async fn apply_profile(
+        &mut self,
+        uid: u32,
+        artifact: Arc<SessionArtifact>,
+        stamp: NetworkStamp,
+        output: Option<crate::output_transport::ValidatedWriters>,
+        cancel: &mut Cancellation,
+    ) -> Result<ProtectionState, ServiceError> {
+        session_journal::journaled(
+            session_journal::Operation::Apply,
+            self.apply_profile_inner(uid, artifact, stamp, output, cancel),
+        )
+        .await
+    }
+
+    async fn apply_profile_inner(
         &mut self,
         uid: u32,
         artifact: Arc<SessionArtifact>,
