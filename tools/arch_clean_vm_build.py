@@ -506,10 +506,12 @@ def execute(
         guest = """set -euo pipefail
 cd /home/builder/input/packaging/arch
 export RUSTUP_TOOLCHAIN=1.85.1 CARGO_TARGET_DIR=/home/builder/task/target CARGO_BUILD_JOBS=1
+# Флаги и OPTIONS дистрибутива (включая lto) не сбрасываем: сборка идёт как у
+# пользователя, иначе отказ от LTO в рецепте не проверяется. Добавлены только
+# ограничение параллелизма и прежний !autodeps (makepkg берёт последний флаг).
 cat > /home/builder/task/makepkg.conf <<'CONF'
 source /etc/makepkg.conf
-unset RUSTFLAGS CFLAGS CXXFLAGS CPPFLAGS LDFLAGS
-OPTIONS=(strip docs !libtool !staticlibs emptydirs zipman purge !debug !lto !autodeps)
+OPTIONS+=(!autodeps)
 MAKEFLAGS="-j1"
 CONF
 flock -s /home/builder/task makepkg --config /home/builder/task/makepkg.conf --noconfirm
@@ -540,10 +542,15 @@ pacman -Q
                 stdout=stream,
                 check=True,
             )
+        from check_arch_package import recipe_revision
+
+        # recipe_revision допускает только 40 hex: значение безопасно для shell.
+        build_id = "0.1.0+" + recipe_revision(repo)
         run(
             ssh
             + [
-                "set -e; cd /home/builder/input/packaging/arch; sha256sum PKGBUILD yonik-*.tar.gz *.pkg.tar.zst /home/builder/task/target/release/yonik-desktop /home/builder/task/target/release/yonik-helper /home/builder/task/target/release/yonik-worker; bsdtar -xOf *.pkg.tar.zst .BUILDINFO; strings /home/builder/task/target/release/yonik-desktop | grep -F '0.1.0+6cf65a4cf9760a7df68b8eee10f012770b38604d'"
+                "set -e; cd /home/builder/input/packaging/arch; sha256sum PKGBUILD yonik-*.tar.gz *.pkg.tar.zst /home/builder/task/target/release/yonik-desktop /home/builder/task/target/release/yonik-helper /home/builder/task/target/release/yonik-worker; bsdtar -xOf *.pkg.tar.zst .BUILDINFO; "
+                f"strings /home/builder/task/target/release/yonik-desktop | grep -F '{build_id}'"
             ],
             evidence / "binary-provenance.log",
         )
