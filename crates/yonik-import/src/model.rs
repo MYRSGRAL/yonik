@@ -116,6 +116,21 @@ pub struct ParsedServer {
     pub(crate) review_flags: Vec<ReviewFlag>,
 }
 impl ParsedServer {
+    /// ALPN задан ровно `h3`: такой TLS-транспорт идёт поверх QUIC.
+    /// Разбирает параметры так же, как компилятор: VMess хранит их в JSON.
+    pub fn alpn_is_only_h3(&self) -> bool {
+        let text = self.parameters.expose();
+        if self.protocol == Protocol::Vmess {
+            return serde_json::from_str::<serde_json::Value>(text).is_ok_and(|value| {
+                value.get("alpn").and_then(serde_json::Value::as_str) == Some("h3")
+            });
+        }
+        url::form_urlencoded::parse(text.as_bytes())
+            .filter(|(key, _)| key == "alpn")
+            .map(|(_, value)| value == "h3")
+            .reduce(|_, last| last)
+            .unwrap_or(false)
+    }
     pub fn protocol(&self) -> Protocol {
         self.protocol
     }

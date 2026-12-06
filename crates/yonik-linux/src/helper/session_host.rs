@@ -1154,20 +1154,13 @@ fn endpoint(
     server: &yonik_import::ParsedServer,
 ) -> Result<(Option<IpAddr>, crate::TransportProtocol), ServiceError> {
     let address = server.endpoint().host().parse().ok();
-    if address.is_some_and(|ip| !valid_proxy_ip(ip)) {
+    if address.is_some_and(|ip| !crate::host::valid_proxy_ip(ip)) {
         return Err(ServiceError::Unsupported);
     }
     let protocol = crate::system_proxy_transport(server).ok_or(ServiceError::Unsupported)?;
     Ok((address, protocol))
 }
 
-fn valid_proxy_ip(address: IpAddr) -> bool {
-    !(address.is_unspecified()
-        || address.is_loopback()
-        || address.is_multicast()
-        || matches!(address, IpAddr::V4(ip) if ip.is_broadcast() || ip.is_link_local())
-        || matches!(address, IpAddr::V6(ip) if ip.is_unicast_link_local() || ip.to_ipv4().is_some()))
-}
 fn checked_route(route: &KernelRoute, owner: Ownership, table: u32) -> Result<u32, ServiceError> {
     if (route.namespace.device, route.namespace.inode) != owner.namespace()
         || route.kind != RouteKind::Unicast

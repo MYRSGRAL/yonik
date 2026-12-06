@@ -41,10 +41,16 @@ pub fn system_proxy_transport(
     server: &yonik_import::ParsedServer,
 ) -> Option<crate::TransportProtocol> {
     use yonik_import::{Protocol, Transport};
+    // Буквальный адрес прокси должен быть маршрутизируемым одноадресным.
+    if let Ok(address) = server.endpoint().host().parse::<std::net::IpAddr>() {
+        if !valid_proxy_ip(address) {
+            return None;
+        }
+    }
     match (server.protocol(), server.transport()) {
         // XHTTP с ALPN ровно h3 идёт поверх QUIC, а не TCP.
         (Protocol::Vless | Protocol::Vmess | Protocol::Trojan, Transport::Xhttp)
-            if alpn_is_h3(server) =>
+            if server.alpn_is_only_h3() =>
         {
             None
         }
@@ -57,15 +63,14 @@ pub fn system_proxy_transport(
     }
 }
 
-fn alpn_is_h3(server: &yonik_import::ParsedServer) -> bool {
-    // "alpn" и "h3" не меняются при URL-кодировании.
-    server
-        .parameters()
-        .expose()
-        .split('&')
-        .any(|pair| pair == "alpn=h3")
+pub(crate) fn valid_proxy_ip(address: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    !(address.is_unspecified()
+        || address.is_loopback()
+        || address.is_multicast()
+        || matches!(address, IpAddr::V4(ip) if ip.is_broadcast() || ip.is_link_local())
+        || matches!(address, IpAddr::V6(ip) if ip.is_unicast_link_local() || ip.to_ipv4().is_some()))
 }
-
 /// DATA selected-subset check; installed image/source проверяются в prepare.
 pub fn full_profile_plan_preflight(
     mode: FullProfileMode,

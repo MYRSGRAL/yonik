@@ -1602,3 +1602,35 @@ fn policies_without_named_direct_keep_bound_direct_egress() {
         DirectEgress::Public(_)
     ));
 }
+
+#[test]
+fn system_transport_rejects_h3_xhttp_and_unroutable_literal_proxy() {
+    let vmess_h3 = yonik_import::import_bytes(b"vmess://eyJ2IjogIjIiLCAicHMiOiAidCIsICJhZGQiOiAiMTkyLjAuMi41IiwgInBvcnQiOiAiNDQzIiwgImlkIjogIjExMTExMTExLTExMTEtNDExMS04MTExLTExMTExMTExMTExMSIsICJuZXQiOiAieGh0dHAiLCAidGxzIjogInRscyIsICJwYXRoIjogIi94IiwgImFscG4iOiAiaDMifQ==".to_vec()).unwrap();
+    assert!(vmess_h3.servers[0].alpn_is_only_h3());
+    assert_eq!(crate::system_proxy_transport(&vmess_h3.servers[0]), None);
+    for (value, expected) in [
+        (
+            "vless://11111111-1111-4111-8111-111111111111@192.0.2.5:443?security=tls&type=xhttp&path=%2Fx&%61lpn=h3",
+            None,
+        ),
+        (
+            "vless://11111111-1111-4111-8111-111111111111@192.0.2.5:443?security=tls&type=xhttp&path=%2Fx&alpn=h2",
+            Some(crate::TransportProtocol::Tcp),
+        ),
+        (
+            "vless://11111111-1111-4111-8111-111111111111@127.0.0.1:443?security=tls",
+            None,
+        ),
+        (
+            "vless://11111111-1111-4111-8111-111111111111@169.254.1.1:443?security=tls",
+            None,
+        ),
+    ] {
+        let report = yonik_import::import_bytes(value.as_bytes().to_vec()).unwrap();
+        assert_eq!(
+            crate::system_proxy_transport(&report.servers[0]),
+            expected,
+            "{value}"
+        );
+    }
+}

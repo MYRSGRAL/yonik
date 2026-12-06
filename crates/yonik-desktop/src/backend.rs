@@ -1628,6 +1628,12 @@ impl Snapshot {
         } else {
             engine
         };
+        self.ensure_engine_available(engine)
+    }
+
+    /// Доступность именно этого ядра, без подмены для полного профиля:
+    /// настройка ядра сохраняется для обычных серверов.
+    fn ensure_engine_available(&self, engine: EngineChoice) -> Result<()> {
         if self.system_fake_dns_configured() {
             self.validate_system_fake_dns_policy()
         } else {
@@ -2183,7 +2189,7 @@ impl Actor {
                 routing_revision,
                 profile: self.state.selected_profile,
                 source_revision: self.state.revision,
-                engine: match self.state.engine {
+                engine: match self.state.connection_engine() {
                     EngineChoice::Xray => "xray",
                     EngineChoice::SingBox => "sing-box",
                 },
@@ -3270,12 +3276,17 @@ impl Actor {
                             .any(|mode| native_subset_plannable(&profile.entry, mode))
                         {
                             let name = self.state.selected_name.clone().unwrap_or_default();
-                            self.selected = crate::full_profile_servers::first(
-                                &profile,
-                                id,
-                                &name,
-                                self.state.connection_mode == ConnectionMode::System,
-                            );
+                            // Кандидат текущего режима, иначе другого: режим можно
+                            // переключить после выбора, перед подключением выбор
+                            // повторяется с фильтром актуального режима.
+                            let system = self.state.connection_mode == ConnectionMode::System;
+                            self.selected =
+                                crate::full_profile_servers::first(&profile, id, &name, system)
+                                    .or_else(|| {
+                                        crate::full_profile_servers::first(
+                                            &profile, id, &name, !system,
+                                        )
+                                    });
                             if self.selected.is_some() {
                                 self.state.selected_kind = Some(crate::full_profile_servers::KIND);
                             }
@@ -3830,7 +3841,7 @@ impl Actor {
                     return Err(DesktopError("busy"));
                 }
                 if matches!(engine, EngineChoice::SingBox) {
-                    self.state.ensure_connection_engine(engine)?;
+                    self.state.ensure_engine_available(engine)?;
                 }
                 let mut preferences = self.preferences.clone();
                 preferences.engine = match engine {
@@ -6499,7 +6510,7 @@ async fn run(
                             }
                         }
                     }
-                    Command::PresetValidate { request_id, .. } if actor.state.engine.ensure_available().is_err() => {
+                    Command::PresetValidate { request_id, .. } if actor.state.connection_engine().ensure_available().is_err() => {
                         actor.state.presets.ack = Some(presets::Ack { request_id, error: Some(if preset_job.is_some() { "busy" } else { "engine_unavailable" }) });
                         Ok(())
                     }
@@ -6510,7 +6521,7 @@ async fn run(
                         } else if actor.state.routing_revision != Some(expected_revision) {
                             actor.state.presets.ack = Some(presets::Ack { request_id, error: Some("routing_stale") });
                         } else if let (Some(controller), Some(profile), Some(port), Some(probe)) = (&actor.presets, &actor.selected, NonZeroU16::new(actor.state.port), actor.state.port.checked_add(1).and_then(NonZeroU16::new)) {
-                            match controller.compile(&actor.state.routing, &profile.server, actor.state.engine.engine(), port, probe) {
+                            match controller.compile(&actor.state.routing, &profile.server, actor.state.connection_engine().engine(), port, probe) {
                                 Ok(compiled) => {
                                     preset_job = Some(presets::Job::validate(compiled, config.engine_dir.clone(), request_id));
                                     preset_validation = actor.preset_scope();
