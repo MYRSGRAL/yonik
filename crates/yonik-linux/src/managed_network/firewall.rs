@@ -278,6 +278,11 @@ const NON_PUBLIC_PREFIXES: [IpPrefix; 25] = [
 /// DNS и DoT worker к произвольному resolver закрыты: DNS ядра идёт только
 /// через явно разрешённые bootstrap/relay/DoT назначения.
 const PUBLIC_DIRECT_DENIED_PORTS: [u16; 2] = [53, 853];
+/// Исключение LAN не открывает DNS и DoT мимо TUN: запрос к роутеру ушёл бы
+/// провайдеру в обход перехвата. Порт 53 к LAN возвращают в TUN правила RPDB
+/// сессии; всё, что всё же идёт в LAN (сокет привязан к uplink, DoT), сбрасывается.
+const LAN_DENIED_DNS_PORTS: [u16; 2] = [53, 853];
+const LAN_DNS_GUARD_RULES: usize = LAN_DENIED_DNS_PORTS.len() * 2;
 
 const fn v4_prefix(octets: [u8; 4], length: u8) -> IpPrefix {
     IpPrefix {
@@ -844,6 +849,11 @@ impl PublicBlockPolicy {
     fn exception_count(&self) -> usize {
         self.private_routes.len()
             + self.lan.len()
+            + if self.lan.is_empty() {
+                0
+            } else {
+                LAN_DNS_GUARD_RULES
+            }
             + self.transport.len()
             + self.bootstrap_dns.len()
             + self.link_control.len() * 3
@@ -991,9 +1001,15 @@ impl PublicBlockPolicy {
         mut bootstrap_dns: Vec<BoundTransport>,
     ) -> Result<Self, PolicyError> {
         // Проверяем до dedup: дубликаты не обходят ограничение входных данных.
+        let lan_guard = if lan.is_empty() {
+            0
+        } else {
+            LAN_DNS_GUARD_RULES
+        };
         if private_routes
             .len()
             .saturating_add(lan.len())
+            .saturating_add(lan_guard)
             .saturating_add(transport.len())
             .saturating_add(bootstrap_dns.len())
             > MAX_EXCEPTIONS
@@ -1616,6 +1632,30 @@ impl PublicBlockPolicy {
         }
         if let Some(public) = &self.public_direct {
             public.commands(table_name, &mut commands);
+        }
+        if !self.lan.is_empty() {
+            for protocol in [TransportProtocol::Tcp, TransportProtocol::Udp] {
+                let protocol = protocol.name();
+                for port in LAN_DENIED_DNS_PORTS {
+                    let mut expr = Vec::with_capacity(4);
+                    if let Some(tun) = self.tun_ifindex {
+                        expr.push(json!({"match": {
+                            "op": "!=",
+                            "left": {"meta": {"key": "oif"}},
+                            "right": tun.get()
+                        }}));
+                    }
+                    expr.extend([
+                        meta("l4proto", json!(protocol)),
+                        compare(
+                            json!({"payload": {"protocol": protocol, "field": "dport"}}),
+                            json!(port),
+                        ),
+                        json!({"drop": null}),
+                    ]);
+                    commands.push(rule(table_name, expr));
+                }
+            }
         }
         for exception in &self.lan {
             commands.push(rule(
@@ -2865,8 +2905,71 @@ mod tests {
         assert_eq!(rules[2]["add"]["rule"]["expr"][2], json!({"drop":null}));
         assert_eq!(rules[3]["add"]["rule"]["expr"][2]["match"]["right"], 7);
         assert_eq!(rules[4]["add"]["rule"]["expr"][2], json!({"drop":null}));
-        assert_eq!(rules[5]["add"]["rule"]["expr"][2]["match"]["right"], 2);
-        assert_eq!(rules[6]["add"]["rule"]["expr"][0]["match"]["right"], 8);
+        // DNS и DoT мимо TUN закрыты раньше разрешения LAN.
+        let mut guarded = Vec::new();
+        for rule in &rules[5..9] {
+            let expr = &rule["add"]["rule"]["expr"];
+            assert_eq!(
+                expr[0],
+                json!({"match":{"op":"!=","left":{"meta":{"key":"oif"}},"right":8}})
+            );
+            assert_eq!(expr[1]["match"]["left"]["meta"]["key"], "l4proto");
+            assert_eq!(expr[2]["match"]["left"]["payload"]["field"], "dport");
+            assert_eq!(expr[3], json!({"drop":null}));
+            guarded.push((
+                expr[1]["match"]["right"].as_str().unwrap().to_owned(),
+                expr[2]["match"]["right"].as_u64().unwrap(),
+            ));
+        }
+        guarded.sort_unstable();
+        assert_eq!(
+            guarded,
+            [
+                ("tcp".to_owned(), 53),
+                ("tcp".to_owned(), 853),
+                ("udp".to_owned(), 53),
+                ("udp".to_owned(), 853)
+            ]
+        );
+        assert_eq!(rules[9]["add"]["rule"]["expr"][2]["match"]["right"], 2);
+        assert_eq!(rules[10]["add"]["rule"]["expr"][0]["match"]["right"], 8);
+        assert_eq!(rules.len(), 11);
+    }
+    #[test]
+    fn dns_guard_exists_only_with_lan_and_counts_toward_budget() {
+        let without = policy(vec![], vec![], vec![]).commands("owned");
+        assert!(without.iter().all(|rule| {
+            rule["add"]["rule"]["expr"]
+                .as_array()
+                .is_none_or(|expr| !expr.contains(&json!({"drop":null})))
+        }));
+        let lan = vec![LanException::new(prefix("192.168.1.0", 24), 2).unwrap()];
+        // 1 LAN + 4 правила DNS + 123 транспорта = 128.
+        let fits = (0..123u32)
+            .map(|offset| endpoint(&std::net::Ipv4Addr::from(0xc000_0200 + offset).to_string()))
+            .collect::<Vec<_>>();
+        assert!(
+            PublicBlockPolicy::new(1, Some(8), vec![], lan.clone(), fits.clone(), vec![]).is_ok()
+        );
+        let mut over = fits;
+        over.push(endpoint("198.51.100.1"));
+        assert_eq!(
+            PublicBlockPolicy::new(1, Some(8), vec![], lan.clone(), over, vec![]),
+            Err(PolicyError::Limit)
+        );
+        // Без TUN (standalone) DNS к LAN закрыт целиком.
+        let standalone = PublicBlockPolicy::new(1, None, vec![], lan, vec![], vec![])
+            .unwrap()
+            .commands("owned");
+        let guard = standalone
+            .iter()
+            .filter(|rule| {
+                rule["add"]["rule"]["expr"].as_array().is_some_and(|expr| {
+                    expr.last() == Some(&json!({"drop":null})) && expr.len() == 3
+                })
+            })
+            .count();
+        assert_eq!(guard, 4);
     }
     #[test]
     fn endpoint_has_complete_identity_and_ipv6_destination() {
@@ -3049,11 +3152,12 @@ mod tests {
         assert_eq!(replaced.lan, base.lan);
         assert_eq!(replaced.bootstrap_dns, base.bootstrap_dns);
         assert_eq!(replaced.link_control, base.link_control);
+        // 1 приватная сеть + 1 LAN + 4 правила DNS к LAN + 2 транспорта + 3 link control.
         assert_eq!(
-            base.with_additional_transport(&vec![extra; 122]),
+            base.with_additional_transport(&vec![extra; 118]),
             Err(PolicyError::Limit)
         );
-        assert!(base.with_additional_transport(&vec![extra; 121]).is_ok());
+        assert!(base.with_additional_transport(&vec![extra; 117]).is_ok());
         assert_eq!(
             base.with_additional_transport(&[endpoint("10.1.2.3")]),
             Err(PolicyError::PrivateTransport)
