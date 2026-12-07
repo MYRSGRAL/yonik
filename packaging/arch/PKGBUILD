@@ -9,16 +9,18 @@ license=('GPL-3.0-only')
 depends=('ca-certificates' 'qt6-base' 'qt6-declarative' 'qt6-svg' 'sqlite' 'dbus' 'polkit' 'systemd' 'nftables' 'iproute2' 'gcc-libs' 'glibc')
 makedepends=('rust' 'clang' 'pkgconf' 'python')
 optdepends=('qt6-wayland: запуск в Wayland' 'gnome-keyring: провайдер Secret Service')
-options=('!debug')
+# CXX-Qt собирает C++ через cc-rs с CFLAGS/CXXFLAGS makepkg, а финальную
+# линковку делает rustc (rust-lld) без LTO-плагина GCC: slim LTO-объекты
+# дают undefined symbols.
+options=('!debug' '!lto')
 _revision=6cf65a4cf9760a7df68b8eee10f012770b38604d
 source=("yonik-${_revision}.tar.gz::https://codeload.github.com/MYRSGRAL/yonik/tar.gz/${_revision}")
 sha256sums=('5a3d3d3b4a418d5208436934c3a7f1032d23fc83444d1948060d3c802087f665')
 
 build() {
     cd "$srcdir/yonik-$_revision"
-    # Target задаёт runner, удерживающий flock корня transient-каталога.
-    : "${CARGO_TARGET_DIR:?Укажите внешний transient target под flock}"
-    export CARGO_BUILD_JOBS=1
+    # Внешний target (transient-каталог под flock) задаётся через окружение.
+    export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$srcdir/target}"
     export YONIK_BUILD_ID="0.1.0+$_revision"
     # GNU ld читает rlib раньше forced initializer archives CXX-Qt 0.10.
     # Явные undefined symbols включают нужные initializer objects из rlib.
@@ -32,14 +34,15 @@ build() {
 
 package() {
     cd "$srcdir/yonik-$_revision"
+    local target="${CARGO_TARGET_DIR:-$srcdir/target}"
     python3 tools/compile_notices.py "$srcdir/yonik-notices"
     install -dm755 "$pkgdir/usr/share/licenses/yonik"
     while IFS= read -r notice; do
         install -m644 "$srcdir/yonik-notices/$notice" "$pkgdir/usr/share/licenses/yonik/"
     done < "$srcdir/yonik-notices/payload.list"
-    install -Dm755 "$CARGO_TARGET_DIR/release/yonik-desktop" "$pkgdir/usr/bin/yonik-desktop"
-    install -Dm755 "$CARGO_TARGET_DIR/release/yonik-helper" "$pkgdir/usr/lib/yonik/yonik-helper"
-    install -Dm755 "$CARGO_TARGET_DIR/release/yonik-worker" "$pkgdir/usr/lib/yonik/yonik-worker"
+    install -Dm755 "$target/release/yonik-desktop" "$pkgdir/usr/bin/yonik-desktop"
+    install -Dm755 "$target/release/yonik-helper" "$pkgdir/usr/lib/yonik/yonik-helper"
+    install -Dm755 "$target/release/yonik-worker" "$pkgdir/usr/lib/yonik/yonik-worker"
     install -Dm644 packaging/systemd/*.service packaging/systemd/*.socket -t "$pkgdir/usr/lib/systemd/system/"
     if test -f packaging/systemd/yonik-dhcp-sleep.service; then
         install -Dm644 packaging/systemd/sleep.target.d/50-yonik-dhcp-sleep.conf \
@@ -50,8 +53,8 @@ package() {
     install -Dm644 packaging/dbus/*.service -t "$pkgdir/usr/share/dbus-1/system-services/"
     install -Dm644 packaging/polkit/* -t "$pkgdir/usr/share/polkit-1/actions/"
     install -Dm644 crates/yonik-desktop/assets/yonik.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/cloud.highpriority.yonik.svg"
-    install -dm755 "$pkgdir/usr/share/applications"
-    cat > "$pkgdir/usr/share/applications/cloud.highpriority.yonik.desktop" <<'DESKTOP'
+    # install задаёт mode явно: результат не зависит от umask.
+    install -Dm644 /dev/stdin "$pkgdir/usr/share/applications/cloud.highpriority.yonik.desktop" <<'DESKTOP'
 [Desktop Entry]
 Type=Application
 Name=yonik
