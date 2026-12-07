@@ -83,7 +83,7 @@ Item {
    require(state.ready && !state.closed && (CONTEXT_COUNT===0 || state.scheduler_generation > 0),"actual ready scheduler")
    require(state.error_contexts.every(c=>c.stage===STAGE),"actual stage")
    if(REASON==="scheduler_full") require(state.sources_total===2,"actual full sources")
-   if(REASON==="scheduler_interval_invalid") require(state.sources_total===1 && state.subscription_interval_seconds===86400,"actual repository and unchanged preferences bounds")
+   if(REASON==="scheduler_interval_invalid") require(state.sources_total===1 && state.subscription_interval_seconds===undefined,"actual repository without interval preferences")
    console.log("UI SNAPSHOT " + backend.snapshot_json)
    click("settingsButton"); step++; return
   }

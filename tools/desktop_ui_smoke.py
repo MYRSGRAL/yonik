@@ -366,6 +366,21 @@ def script(url: str, width: int, height: int) -> list[dict[str, object]]:
         },
         capture="tcp.png",
     )
+    # «Запуск»: только два переключателя; цели автоподключения ещё нет —
+    # подключение не удалось, а запоминается лишь успешное.
+    click("homeButton")
+    click(
+        "settingsScheduleButton",
+        expect={
+            "autostartIntoTray": {"visible": True, "checked": False},
+            "startupAutoconnect": {"visible": True, "checked": False},
+            "startupTargetLabel": {
+                "visible": True,
+                "text": {"contains": "Подключитесь к серверу один раз"},
+            },
+        },
+        capture="startup.png",
+    )
     click("homeButton")
     click("settingsAppearanceButton")
     steps.append(
