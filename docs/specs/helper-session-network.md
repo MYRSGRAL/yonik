@@ -1,8 +1,11 @@
 # Типизированный профиль и сетевой план сессии
 
 Продолжение [плана интеграции](https://github.com/MYRSGRAL/yonik/blob/c454a0d7398529aaf095dc70c6329aa4e3370052/docs/superpowers/plans/2026-11-10-system-session-integration.md).
-Этот срез готовит вход и сетевую часть SystemSessionHost. Сам авторизованный
-session host, его IPC и GUI пока не реализованы; `system_tun:false` сохраняется.
+Этот срез готовит вход и сетевую часть SystemSessionHost. Авторизованный
+session host, его IPC и GUI описаны в [helper-service](helper-service.md).
+Capability `system_tun` осталась legacy-флагом standalone helper: под systemd
+она `false`, но клиент не использует её как условие для политики без
+атрибуции — допустимость Prepare решает helper.
 
 ## ServerIntent
 

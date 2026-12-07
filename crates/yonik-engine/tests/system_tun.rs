@@ -1,7 +1,8 @@
 use std::num::NonZeroU16;
 use yonik_domain::{Action, Conditions, DomainPattern, Policy, Rule};
 use yonik_engine::{
-    CompileError, Engine, SystemTun, SystemTunAddress, compile_system, compile_system_policy,
+    CompileError, Engine, SystemTun, SystemTunAddress, TunnelDns, compile_system,
+    compile_system_policy,
 };
 
 fn settings() -> SystemTun {
@@ -572,4 +573,301 @@ fn malformed_runtime_settings_are_rejected_before_configuration() {
         .is_err()
     );
     assert_eq!(format!("{:?}", settings()), "SystemTun(<скрыто>)");
+}
+
+fn tunnel_dns_policies() -> Vec<(&'static str, Policy)> {
+    let lan_direct = Policy {
+        user_rules: vec![Rule {
+            id: 9,
+            enabled: true,
+            action: Action::Direct,
+            conditions: Conditions {
+                destinations: vec!["192.168.0.0/16".parse().unwrap()],
+                ..Default::default()
+            },
+        }],
+        lan: vec!["10.0.0.0/8".parse().unwrap()],
+        private_networks: vec![yonik_domain::PrivateNetwork {
+            network: "172.16.0.0/12".parse().unwrap(),
+            vpn: yonik_domain::VpnId::new(1).unwrap(),
+            available: false,
+        }],
+        ..Policy::default()
+    };
+    vec![
+        ("без правил", Policy::default()),
+        ("RU Direct", ru_direct_like_policy()),
+        ("Direct 192.168.0.0/16", lan_direct),
+    ]
+}
+
+fn compile_tunnel_policy(engine: Engine, policy: &Policy) -> yonik_engine::CompiledConfig {
+    compile_system_policy(
+        &source().servers[0],
+        engine,
+        NonZeroU16::new(10808).unwrap(),
+        NonZeroU16::new(10809).unwrap(),
+        policy,
+        &settings(),
+    )
+    .unwrap()
+}
+
+fn routing_rules(engine: Engine, config: &serde_json::Value) -> Vec<serde_json::Value> {
+    match engine {
+        Engine::Xray => config["routing"]["rules"].as_array().unwrap().clone(),
+        Engine::SingBox => config["route"]["rules"].as_array().unwrap().clone(),
+    }
+}
+
+/// Правило отправляет трафик в Direct или блокирует его (LAN, приватные
+/// сети, guard, правила пользователя и пресета, действие по умолчанию).
+fn is_direct_or_block(engine: Engine, rule: &serde_json::Value) -> bool {
+    match engine {
+        Engine::Xray => rule["outboundTag"] == "direct" || rule["outboundTag"] == "block",
+        Engine::SingBox => rule["action"] == "reject" || rule["outbound"] == "direct",
+    }
+}
+
+fn hijack_rule(engine: Engine) -> serde_json::Value {
+    match engine {
+        Engine::Xray => serde_json::json!({"type":"field","inboundTag":["system-tun"],"port":"53",
+            "network":"tcp,udp","outboundTag":"dns-out"}),
+        Engine::SingBox => {
+            serde_json::json!({"inbound":["system-tun"],"port":[53],"action":"hijack-dns"})
+        }
+    }
+}
+
+/// Probe credentials случайны: сравниваем конфиги без входа probe.
+fn without_probe(mut config: serde_json::Value) -> serde_json::Value {
+    config["inbounds"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|inbound| inbound["tag"] != "probe");
+    config
+}
+
+#[test]
+fn tunnel_dns_resolvers_are_builtin_public_ipv4() {
+    let dns = TunnelDns::builtin();
+    assert_eq!(
+        dns.resolvers(),
+        [
+            "1.1.1.1:53".parse::<std::net::SocketAddrV4>().unwrap(),
+            "8.8.8.8:53".parse().unwrap()
+        ]
+    );
+}
+
+#[test]
+fn tunnel_dns_intercepts_port_53_above_every_policy_rule() {
+    for (name, policy) in tunnel_dns_policies() {
+        for engine in [Engine::Xray, Engine::SingBox] {
+            let config = value(
+                compile_tunnel_policy(engine, &policy)
+                    .with_tunnel_dns(&TunnelDns::builtin())
+                    .unwrap(),
+            );
+            let rules = routing_rules(engine, &config);
+            assert_eq!(rules[0], hijack_rule(engine), "{name} {engine:?}");
+            assert_eq!(
+                rules
+                    .iter()
+                    .filter(|rule| **rule == hijack_rule(engine))
+                    .count(),
+                1
+            );
+            let first_direct_or_block = rules
+                .iter()
+                .position(|rule| is_direct_or_block(engine, rule))
+                .unwrap();
+            match engine {
+                Engine::Xray => {
+                    // DNS-модуль ходит к резолверам только через proxy, и это
+                    // правило выше любых Block/Direct на их адреса.
+                    assert_eq!(
+                        rules[1],
+                        serde_json::json!({"type":"field","inboundTag":["tunnel-dns"],
+                            "outboundTag":"proxy"}),
+                        "{name}"
+                    );
+                    assert!(first_direct_or_block > 1, "{name}");
+                    assert_eq!(
+                        config["dns"],
+                        serde_json::json!({"servers":["tcp://1.1.1.1:53","tcp://8.8.8.8:53"],
+                            "queryStrategy":"UseIPv4","tag":"tunnel-dns"})
+                    );
+                    let outbounds = config["outbounds"].as_array().unwrap();
+                    assert_eq!(outbounds[0]["tag"], "proxy", "proxy остаётся первым");
+                    let dns_out: Vec<_> = outbounds
+                        .iter()
+                        .filter(|outbound| outbound["tag"] == "dns-out")
+                        .collect();
+                    // Не-A/AAAA пересылаются основному резолверу по TCP через proxy.
+                    assert_eq!(
+                        dns_out,
+                        [&serde_json::json!({"tag":"dns-out","protocol":"dns",
+                            "settings":{"rewriteNetwork":"tcp","rewriteAddress":"1.1.1.1",
+                                "rewritePort":53,"rules":[{"action":"hijack","qType":"1,28"},
+                                {"action":"direct"}]},
+                            "streamSettings":{"sockopt":{"dialerProxy":"proxy"}}})],
+                        "{name}"
+                    );
+                }
+                Engine::SingBox => {
+                    assert!(first_direct_or_block > 0, "{name}");
+                    assert_eq!(
+                        config["dns"],
+                        serde_json::json!({"servers":[{"type":"tcp","tag":"tunnel-dns",
+                            "server":"1.1.1.1","server_port":53,"detour":"proxy"}],
+                            "final":"tunnel-dns","strategy":"ipv4_only"})
+                    );
+                    let tun = config["inbounds"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|inbound| inbound["tag"] == "system-tun")
+                        .unwrap();
+                    assert_eq!(tun["dns_mode"], "disabled", "сетью владеет helper");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn tunnel_dns_is_idempotent_and_independent_of_dns_copy_order() {
+    let dns = TunnelDns::builtin();
+    for (name, policy) in tunnel_dns_policies() {
+        for engine in [Engine::Xray, Engine::SingBox] {
+            let once = compile_tunnel_policy(engine, &policy)
+                .with_tunnel_dns(&dns)
+                .unwrap();
+            let once_value = value(
+                compile_tunnel_policy(engine, &policy)
+                    .with_tunnel_dns(&dns)
+                    .unwrap(),
+            );
+            let twice = value(once.with_tunnel_dns(&dns).unwrap());
+            assert_eq!(
+                without_probe(twice),
+                without_probe(once_value.clone()),
+                "{name} {engine:?}"
+            );
+            let dns_first = value(
+                compile_tunnel_policy(engine, &policy)
+                    .with_tunnel_dns(&dns)
+                    .unwrap()
+                    .route_tun_dns_via_proxy()
+                    .unwrap(),
+            );
+            let copies_first = value(
+                compile_tunnel_policy(engine, &policy)
+                    .route_tun_dns_via_proxy()
+                    .unwrap()
+                    .with_tunnel_dns(&dns)
+                    .unwrap(),
+            );
+            assert_eq!(
+                without_probe(dns_first.clone()),
+                without_probe(copies_first),
+                "{name} {engine:?}"
+            );
+            // Копии 53/853 остаются перед каждым Direct-правилом политики
+            // (не LAN), перехват стоит выше них.
+            let rules = routing_rules(engine, &dns_first);
+            let (out, dns_port) = match engine {
+                Engine::Xray => ("outboundTag", serde_json::json!("53,853")),
+                Engine::SingBox => ("outbound", serde_json::json!([53, 853])),
+            };
+            let policy_directs = routing_rules(engine, &once_value)
+                .iter()
+                .filter(|rule| rule[out] == "direct")
+                .count()
+                - usize::from(!policy.lan.is_empty());
+            let copies: Vec<usize> = rules
+                .iter()
+                .enumerate()
+                .filter(|(_, rule)| rule["port"] == dns_port)
+                .map(|(index, _)| index)
+                .collect();
+            assert_eq!(copies.len(), policy_directs, "{name} {engine:?}");
+            for index in copies {
+                assert!(index > 0);
+                assert_eq!(rules[index][out], "proxy");
+                assert_eq!(rules[index + 1][out], "direct");
+            }
+            assert_eq!(rules[0], hijack_rule(engine));
+        }
+    }
+}
+
+#[test]
+fn tunnel_dns_without_policy_creates_routing() {
+    for engine in [Engine::Xray, Engine::SingBox] {
+        let config = value(
+            compile_system(
+                &source().servers[0],
+                engine,
+                NonZeroU16::new(10808).unwrap(),
+                &settings(),
+            )
+            .unwrap()
+            .with_tunnel_dns(&TunnelDns::builtin())
+            .unwrap(),
+        );
+        let rules = routing_rules(engine, &config);
+        assert_eq!(rules[0], hijack_rule(engine));
+        match engine {
+            Engine::Xray => assert_eq!(rules.len(), 2),
+            Engine::SingBox => {
+                assert_eq!(rules.len(), 1);
+                assert_eq!(config["route"]["final"], "proxy");
+            }
+        }
+    }
+}
+
+#[test]
+fn tunnel_dns_rejects_config_without_system_tun_or_with_own_dns() {
+    let bridge = yonik_engine::SystemFakeDnsBridge::new(
+        "198.18.0.2".parse().unwrap(),
+        vec!["198.18.4.0/24".parse().unwrap()],
+        NonZeroU16::new(12553).unwrap(),
+        NonZeroU16::new(12554).unwrap(),
+        NonZeroU16::new(12555).unwrap(),
+    )
+    .unwrap();
+    let tun = SystemTun::new(1, 1500, 99, vec!["198.18.0.1/30".parse().unwrap()]).unwrap();
+    let remote = yonik_import::import_bytes(
+        b"vless://00112233-4455-6677-8899-aabbccddeeff@192.0.2.10:24443?security=tls&sni=secret.example"
+            .to_vec(),
+    )
+    .unwrap();
+    for engine in [Engine::Xray, Engine::SingBox] {
+        // В Fake DNS запросы принимает собственный stub helper.
+        assert!(matches!(
+            yonik_engine::compile_system_fake_dns_bridge(
+                &remote.servers[0],
+                engine,
+                NonZeroU16::new(12556).unwrap(),
+                &tun,
+                &bridge,
+            )
+            .unwrap()
+            .with_tunnel_dns(&TunnelDns::builtin()),
+            Err(CompileError::InvalidParameter)
+        ));
+        assert!(matches!(
+            yonik_engine::compile(
+                &source().servers[0],
+                engine,
+                NonZeroU16::new(10808).unwrap()
+            )
+            .unwrap()
+            .with_tunnel_dns(&TunnelDns::builtin()),
+            Err(CompileError::InvalidParameter)
+        ));
+    }
 }
