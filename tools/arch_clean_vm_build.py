@@ -25,6 +25,31 @@ PRIMARY = "1B9A16984A4E8CB448712D2AE0B78BF4326C6F8F"
 IMAGE = "Arch-Linux-x86_64-cloudimg-20261101.620452.qcow2"
 BASE = Path("/home/myrs/projects/yonik/local/validation/vm-base")
 SLOT = "/home/myrs/projects/yonik/local/orchestration/with-rust-slot"
+# Страж B4 в VM. Guest собирает rustup 1.85.1, где rustc линкует через cc и
+# GNU ld с liblto_plugin: LTO-объекты C/C++ там линкуются, и успешный makepkg
+# не доказывает отказ от LTO (B4 воспроизводится только с ld.lld из rust Arch
+# или rustc >= 1.90). Поэтому объекты cc-rs проверяются напрямую: секции
+# .gnu.lto_ означают, что makepkg подмешал LTOFLAGS. Пустой набор — тоже отказ,
+# иначе неверный путь дал бы ложный PASS. readelf вызывается вне конвейера,
+# чтобы его ошибка (не-ELF, например bitcode clang) завершала скрипт.
+LTO_OBJECT_SCAN = """check_no_lto_objects() {
+  local objects=() object sections lto=0
+  mapfile -d '' objects < <(find "$1" -type f \\( -name '*.o' -o -name '*.a' \\) -print0)
+  if (( ${#objects[@]} == 0 )); then
+    echo "lto-scan: в $1 нет объектов C/C++" >&2
+    return 1
+  fi
+  for object in "${objects[@]}"; do
+    sections=$(readelf -SW "$object")
+    if [[ $sections == *.gnu.lto_* ]]; then
+      echo "lto-scan: LTO-секции в $object" >&2
+      lto=1
+    fi
+  done
+  (( lto == 0 )) || return 1
+  echo "lto-scan: ${#objects[@]} объектов без .gnu.lto_"
+}
+"""
 
 
 def run(command: list[str], log: Path | None = None) -> str:
@@ -503,22 +528,29 @@ def execute(
             ],
             evidence / "toolchain.log",
         )
-        guest = """set -euo pipefail
+        guest = (
+            """set -euo pipefail
 cd /home/builder/input/packaging/arch
 export RUSTUP_TOOLCHAIN=1.85.1 CARGO_TARGET_DIR=/home/builder/task/target CARGO_BUILD_JOBS=1
 # Флаги и OPTIONS дистрибутива (включая lto) не сбрасываем: сборка идёт как у
-# пользователя, иначе отказ от LTO в рецепте не проверяется. Добавлены только
-# ограничение параллелизма и прежний !autodeps (makepkg берёт последний флаг).
+# пользователя. Сам успешный makepkg на rustc 1.85.1 (GNU ld с LTO-плагином)
+# отказ от LTO не проверяет — это делает check_no_lto_objects ниже вместе с
+# seal и юнит-тестом рецепта. Добавлены только ограничение параллелизма и
+# прежний !autodeps (makepkg берёт последний флаг).
 cat > /home/builder/task/makepkg.conf <<'CONF'
 source /etc/makepkg.conf
 OPTIONS+=(!autodeps)
 MAKEFLAGS="-j1"
 CONF
 flock -s /home/builder/task makepkg --config /home/builder/task/makepkg.conf --noconfirm
+"""
+            + LTO_OBJECT_SCAN
+            + """check_no_lto_objects /home/builder/task/target/release/build
 sha256sum *.pkg.tar.zst
 rustc --version
 pacman -Q
 """
+        )
         (evidence / "guest-build.sh").write_text(guest)
         with (root / "build.sh").open("w") as out:
             out.write(guest)
