@@ -151,7 +151,7 @@ struct TunnelDnsParts {
     dns: Value,
     /// Отдельный DNS outbound (только Xray).
     outbound: Option<Value>,
-    /// Правила, которые встают в начало списка маршрутизации.
+    /// Правила перехвата; место в списке задаёт `with_tunnel_dns`.
     rules: Vec<Value>,
 }
 impl TunnelDnsParts {
@@ -224,11 +224,15 @@ impl CompiledConfig {
     /// встроенным резолверам по TCP через proxy. Хост (`resolv.conf`,
     /// resolved) не меняется, поэтому способ не зависит от менеджера DNS.
     ///
-    /// Правила перехвата встают первыми: выше LAN, приватных сетей, правил
-    /// пользователя, пресета и действия по умолчанию. Служебные правила
-    /// probe, guard и sniff не относятся ни к порту 53 system-tun, ни к
-    /// DNS-модулю, поэтому их порядок не важен. Число `policy_rules`
-    /// отсчитывается с конца и не меняется.
+    /// Правила перехвата встают ниже служебных правил (probe, guard, sniff)
+    /// и Block приватных сетей и зон политики, но выше LAN Direct, правил
+    /// пользователя, пресета и действия по умолчанию. Запрос к resolver VPN
+    /// из сохранённой приватной сети после отключения VPN блокируется, а не
+    /// уходит публичному резолверу (fail-closed). Место определяется
+    /// счётчиками хвостовых правил `policy_rules` и `lan_rules`, а не
+    /// содержимым правил; сами счётчики не меняются. Без политики
+    /// (`policy_rules == 0`) Block приватных сетей нет, и перехват встаёт
+    /// первым.
     ///
     /// Повторный вызов с теми же резолверами не меняет конфиг; сочетается с
     /// `route_tun_dns_via_proxy` в любом порядке. Конфиг Fake DNS или с
@@ -280,7 +284,15 @@ impl CompiledConfig {
             .or_insert_with(|| json!([]))
             .as_array_mut()
             .ok_or(invalid)?;
-        rules.splice(0..0, parts.rules);
+        let index = if self.policy_rules == 0 {
+            0
+        } else {
+            rules
+                .len()
+                .checked_sub(self.policy_rules + self.lan_rules)
+                .ok_or(invalid)?
+        };
+        rules.splice(index..index, parts.rules);
         if let Some(outbound) = parts.outbound {
             root.get_mut("outbounds")
                 .and_then(Value::as_array_mut)
@@ -296,7 +308,9 @@ impl CompiledConfig {
     /// прямой выход на эти порты закрыт nft, и запрос к resolver из
     /// Direct-CIDR иначе пропадает. Перед каждым Direct-правилом пользователя,
     /// пресета и действия по умолчанию ставится его копия с портами DNS и
-    /// выходом proxy; Block, LAN и приватные сети не затрагиваются.
+    /// выходом proxy; Block, LAN и приватные сети не затрагиваются. Копии
+    /// входят в `policy_rules`, чтобы позиция перехвата `with_tunnel_dns`
+    /// не зависела от порядка вызовов.
     /// Только для конфигов без Fake DNS: там DNS принимает собственный stub.
     pub fn route_tun_dns_via_proxy(mut self) -> Result<Self, CompileError> {
         let (key, port, network, proxy) = match self.engine {
@@ -321,6 +335,7 @@ impl CompiledConfig {
             .len()
             .checked_sub(self.policy_rules)
             .ok_or(CompileError::InvalidParameter)?;
+        let mut copies = 0;
         while index < rules.len() {
             let direct = match engine {
                 Engine::Xray => rules[index]["outboundTag"] == "direct",
@@ -336,9 +351,11 @@ impl CompiledConfig {
                 dns[proxy.0] = json!(proxy.1);
                 rules.insert(index, dns);
                 index += 1;
+                copies += 1;
             }
             index += 1;
         }
+        self.policy_rules += copies;
         Ok(self)
     }
 
@@ -575,4 +592,190 @@ pub(crate) fn attach(
         }
     }
     Ok(config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use yonik_domain::{Action, Conditions, DomainPattern, PrivateDomain, Rule, VpnId};
+
+    fn port(value: u16) -> NonZeroU16 {
+        NonZeroU16::new(value).unwrap()
+    }
+
+    fn rules(config: &CompiledConfig) -> &Vec<Value> {
+        let routing = match config.engine {
+            Engine::Xray => "routing",
+            Engine::SingBox => "route",
+        };
+        config.value[routing]["rules"].as_array().unwrap()
+    }
+
+    fn domain_rule(id: u64, action: Action, domain: &str) -> Rule {
+        Rule {
+            id,
+            enabled: true,
+            action,
+            conditions: Conditions {
+                domains: vec![DomainPattern::Suffix(domain.parse().unwrap())],
+                ..Default::default()
+            },
+        }
+    }
+
+    /// Правило с единственным доменным суффиксом `domain`.
+    fn matches_domain(engine: Engine, rule: &Value, domain: &str) -> bool {
+        match engine {
+            Engine::Xray => rule["domain"] == json!([format!("domain:{domain}")]),
+            Engine::SingBox => rule["domain_suffix"] == json!([domain]),
+        }
+    }
+
+    /// Публичный компилятор system-tun не принимает приватные зоны (имя
+    /// без гарантии sniffing), поэтому конфиг с Block зоны собирается из
+    /// Names-политики и system-tun вручную: порядок задаёт общий emit.
+    #[test]
+    fn tunnel_dns_stays_below_private_zone_block() {
+        let imported = yonik_import::import_bytes(
+            b"vless://00112233-4455-6677-8899-aabbccddeeff@127.0.0.1:24443?security=tls&sni=secret.example"
+                .to_vec(),
+        )
+        .unwrap();
+        let tun = SystemTun::new(1, 1500, 99, vec!["198.18.0.1/30".parse().unwrap()]).unwrap();
+        let policy = Policy {
+            private_domains: vec![PrivateDomain {
+                domain: DomainPattern::Suffix("corp.internal".parse().unwrap()),
+                vpn: VpnId::new(1).unwrap(),
+                available: false,
+            }],
+            user_rules: vec![
+                domain_rule(1, Action::Direct, "user-direct.example"),
+                domain_rule(2, Action::Block, "user-block.example"),
+            ],
+            preset_rules: vec![
+                domain_rule(3, Action::Direct, "preset-direct.example"),
+                domain_rule(4, Action::Block, "preset-block.example"),
+            ],
+            ..Policy::default()
+        };
+        for engine in [Engine::Xray, Engine::SingBox] {
+            let base = crate::routing::compile_policy_resources(
+                &imported.servers[0],
+                engine,
+                port(10808),
+                port(10809),
+                &policy,
+                crate::PolicyMode::Names,
+                None,
+            )
+            .unwrap();
+            let config = attach(base, &tun)
+                .unwrap()
+                .with_tunnel_dns(&TunnelDns::builtin())
+                .unwrap();
+            let parts = TunnelDnsParts::new(engine, &TunnelDns::builtin());
+            let rules = rules(&config);
+            let hijack = rules
+                .iter()
+                .position(|rule| *rule == parts.rules[0])
+                .unwrap();
+            let position = |domain: &str| {
+                rules
+                    .iter()
+                    .position(|rule| matches_domain(engine, rule, domain))
+                    .unwrap()
+            };
+            let order = [
+                position("corp.internal"),
+                hijack,
+                position("user-direct.example"),
+                position("user-block.example"),
+                position("preset-direct.example"),
+                position("preset-block.example"),
+                rules.len() - 1,
+            ];
+            assert!(
+                order.windows(2).all(|pair| pair[0] < pair[1]),
+                "{engine:?}: {order:?}"
+            );
+            let zone = &rules[order[0]];
+            match engine {
+                Engine::Xray => assert_eq!(zone["outboundTag"], "block"),
+                Engine::SingBox => assert_eq!(zone["action"], "reject"),
+            }
+        }
+    }
+
+    #[test]
+    fn dns_copies_join_policy_tail() {
+        let imported = yonik_import::import_bytes(
+            b"vless://00112233-4455-6677-8899-aabbccddeeff@127.0.0.1:24443?security=tls&sni=secret.example"
+                .to_vec(),
+        )
+        .unwrap();
+        let tun = SystemTun::new(1, 1500, 99, vec!["198.18.0.1/30".parse().unwrap()]).unwrap();
+        let direct = |id, cidr: &str| Rule {
+            id,
+            enabled: true,
+            action: Action::Direct,
+            conditions: Conditions {
+                destinations: vec![cidr.parse().unwrap()],
+                ..Default::default()
+            },
+        };
+        let policy = Policy {
+            lan: vec!["192.168.1.0/24".parse().unwrap()],
+            user_rules: vec![direct(1, "198.51.100.0/24")],
+            default_action: Action::Direct,
+            ..Policy::default()
+        };
+        for engine in [Engine::Xray, Engine::SingBox] {
+            let base = attach(
+                crate::routing::compile_tun_policy(
+                    &imported.servers[0],
+                    engine,
+                    port(10808),
+                    port(10809),
+                    &policy,
+                )
+                .unwrap(),
+                &tun,
+            )
+            .unwrap();
+            assert_eq!((base.policy_rules, base.lan_rules), (2, 1), "{engine:?}");
+            let copied = base.route_tun_dns_via_proxy().unwrap();
+            // Оба Direct-правила политики получили копию, LAN — нет.
+            assert_eq!(
+                (copied.policy_rules, copied.lan_rules),
+                (4, 1),
+                "{engine:?}"
+            );
+            let tail = rules(&copied).len() - copied.policy_rules - copied.lan_rules;
+            let lan = &rules(&copied)[tail];
+            assert!(lan.get("port").is_none(), "{engine:?}");
+            match engine {
+                Engine::Xray => assert_eq!(lan["ip"], json!(["192.168.1.0/24"])),
+                Engine::SingBox => assert_eq!(lan["ip_cidr"], json!(["192.168.1.0/24"])),
+            }
+        }
+    }
+
+    #[test]
+    fn tunnel_dns_rejects_counters_beyond_rules() {
+        let imported = yonik_import::import_bytes(
+            b"vless://00112233-4455-6677-8899-aabbccddeeff@127.0.0.1:24443?security=tls&sni=secret.example"
+                .to_vec(),
+        )
+        .unwrap();
+        let tun = SystemTun::new(1, 1500, 99, vec!["198.18.0.1/30".parse().unwrap()]).unwrap();
+        for engine in [Engine::Xray, Engine::SingBox] {
+            let mut config =
+                compile_system(&imported.servers[0], engine, port(10808), &tun).unwrap();
+            config.policy_rules = 1;
+            assert!(matches!(
+                config.with_tunnel_dns(&TunnelDns::builtin()),
+                Err(CompileError::InvalidParameter)
+            ));
+        }
+    }
 }
