@@ -5630,7 +5630,16 @@ async fn run(
                                     actor.state.routing_ack = Some(RoutingAck { request_id, saved_id: None, error: result.as_ref().err().map(|e| system_error(*e)) });
                                 }
                             }
-                            if stale {
+                            if stale && flight.connecting && !reached_helper {
+                                // Отменённое подключение не получило клиента шины: Prepare не
+                                // отправлялся, а до него сессии не было (Connect требует
+                                // `!can_stop`). Stop без helper оставил бы «возможно
+                                // активную» сессию, которую нельзя остановить.
+                                system_active = false;
+                                system_stop = false;
+                                actor.state.system_state = "Unknown";
+                                actor.state.status = "Disconnected";
+                            } else if stale {
                                 system_stop |= flight.mutating || system_active;
                                 actor.state.system_state = "Unknown";
                                 actor.state.status = "Unknown";
