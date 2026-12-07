@@ -220,6 +220,9 @@ DNS даёт одну проверку); до нового итога показ
 повторится сама. Smoke-test (`--smoke-test`) не обращается к внешней сети:
 итог проверки задаёт `--smoke-connectivity online|offline` (по умолчанию
 `online`), а стенды backend — `HostConfig::with_connectivity_probe`.
+По умолчанию `HostConfig::new` проверку не выполняет (итога нет, статус
+«Проверка соединения…»); встроенные цели включает только production-запуск
+(`HostConfig::with_internet_check`).
 
 `stop` — приоритетная отмена сессии, refresh и TCP; отдельной универсальной
 команды `cancel` нет. `{"command":"stop"}` и `shutdown` (выход, а также

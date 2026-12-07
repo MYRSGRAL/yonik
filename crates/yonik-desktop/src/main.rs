@@ -99,6 +99,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // запросов и по умолчанию подтверждает доступ.
         let online = smoke_connectivity.unwrap_or(true);
         config = config.with_connectivity_probe(move || std::future::ready(online));
+    } else {
+        config = config.with_internet_check();
     }
     bridge_impl::configure(config).map_err(|_| "Конфигурация уже задана")?;
     let data_dir = data_dir.to_str().ok_or("Путь данных должен быть UTF-8")?;

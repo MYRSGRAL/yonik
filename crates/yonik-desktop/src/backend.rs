@@ -99,7 +99,9 @@ impl HostConfig {
             system_subscription_policy: true,
             background_updates: true,
             schedule_observer: None,
-            connectivity_probe: default_connectivity_probe(),
+            // Без сети: встроенные цели включает только production-запуск
+            // (`with_internet_check`), стенды и тесты не уходят мимо туннеля.
+            connectivity_probe: Arc::new(|| Box::pin(std::future::pending())),
             startup_observer: StartupObserver::default(),
             startup_xdg_root: crate::startup_xdg::config_root(),
             start_hidden: false,
@@ -241,6 +243,12 @@ impl HostConfig {
         self.connectivity_probe = Arc::new(move || Box::pin(probe()));
         self
     }
+    /// Проверка связности встроенными целями `generate_204` через туннель
+    /// (ADR-021). Включает только production-запуск: по умолчанию
+    /// [`HostConfig::new`] проверка без итога и внешних запросов.
+    pub fn with_internet_check(self) -> Self {
+        self.with_connectivity_probe(yonik_linux::check_internet)
+    }
     /// Read-only наблюдение effective policy после загрузки schedule, вне GUI JSON.
     pub fn with_schedule_observer(
         mut self,
@@ -249,15 +257,6 @@ impl HostConfig {
         self.schedule_observer = Some(Arc::new(observer));
         self
     }
-}
-
-/// Встроенные цели `generate_204` через туннель. Unit-тесты backend сетью не
-/// пользуются: проверка без итога, тесты задают свою.
-fn default_connectivity_probe() -> connectivity::Probe {
-    #[cfg(not(test))]
-    return Arc::new(|| Box::pin(yonik_linux::check_internet()));
-    #[cfg(test)]
-    return Arc::new(|| Box::pin(std::future::pending()));
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -618,6 +617,21 @@ impl EngineChoice {
         match self {
             Self::Xray => Engine::Xray,
         }
+    }
+}
+
+#[cfg(test)]
+mod connectivity_probe_default_tests {
+    use super::*;
+
+    /// Стенд без `with_connectivity_probe` не получает итога и не делает
+    /// внешних запросов: встроенные цели включает только `with_internet_check`.
+    #[test]
+    fn host_config_по_умолчанию_не_проверяет_сеть() {
+        let config = HostConfig::new("/unused-data".into(), "/unused-engine".into());
+        let mut probe = (config.connectivity_probe)();
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(probe.as_mut().poll(&mut context).is_pending());
     }
 }
 
