@@ -126,6 +126,8 @@ pub enum PreparedError {
     Stale,
     ArtifactTooLarge,
     Unsupported,
+    /// Отказ с причиной; сохраняет её через factory брокера до ответа IPC.
+    Refused(super::service::UnsupportedReason),
     Unavailable,
     Cancelled,
     Timeout,
@@ -142,7 +144,7 @@ impl std::fmt::Display for PreparedError {
             Self::Capacity => "Достигнут предел подготовленных запросов",
             Self::InvalidHandle => "Недействительный подготовленный запрос",
             Self::Stale => "Подготовленный запрос устарел",
-            Self::Unsupported => "Запрошенный режим не поддерживается",
+            Self::Unsupported | Self::Refused(_) => "Запрошенный режим не поддерживается",
             Self::ArtifactTooLarge => "Подготовленная конфигурация слишком велика",
             Self::Unavailable => "Подготовка недоступна",
             Self::Cancelled => "Подготовленный запрос отменён",

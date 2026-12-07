@@ -2,6 +2,7 @@
 use super::{
     ServiceError, SessionNetworkPlan,
     protection_host::{ARPHRD_ETHER, IFF_UP},
+    service::UnsupportedReason,
     session_network::MAX_RESOLVER_RULES,
     systemd_network_service::Daemon,
 };
@@ -92,7 +93,18 @@ impl ResolverSource {
     }
 }
 
+/// Отказ на шаге DNS-over-TLS резолвера; прочие ошибки не меняются.
+fn tls_refusal(error: ServiceError) -> ServiceError {
+    error.or_reason(UnsupportedReason::ResolverTls)
+}
+
 async fn resolver_source() -> Result<ResolverSource, ServiceError> {
+    resolver_source_inner()
+        .await
+        .map_err(|error| error.or_reason(UnsupportedReason::ResolverLayout))
+}
+
+async fn resolver_source_inner() -> Result<ResolverSource, ServiceError> {
     #[cfg(feature = "test-support")]
     if std::env::var("YONIK_TEST_LITERAL_DNS").as_deref() == Ok("1") {
         return tokio::task::spawn_blocking(crate::resolver::read_fixture_dns_source)
@@ -806,7 +818,8 @@ impl PreparedFakeDns {
             .as_deref()
             .filter(|_| !mediated_global_dns)
             .map(native_resolver_peers)
-            .transpose()?
+            .transpose()
+            .map_err(tls_refusal)?
             .unwrap_or_default();
         let mut upstreams = match (&source, &resolved) {
             (ResolverSource::Literal(snapshot, _), _) => snapshot
@@ -885,7 +898,7 @@ impl PreparedFakeDns {
             }
         }
         let dot_policy = if let Some(mode) = relay_mode {
-            Some(resolver_dot_policy(mode).await?)
+            Some(resolver_dot_policy(mode).await.map_err(tls_refusal)?)
         } else {
             None
         };
@@ -896,7 +909,7 @@ impl PreparedFakeDns {
             .map(|&(peer, _)| peer)
             .collect::<BTreeSet<_>>();
         if dot_policy.is_some() && client_endpoints.len() != upstreams.len() {
-            return Err(ServiceError::Unsupported);
+            return Err(ServiceError::Refused(UnsupportedReason::ResolverTls));
         }
         if mediated_global_dns {
             let snapshot = resolved.as_ref().ok_or(ServiceError::Unavailable)?;
@@ -920,11 +933,14 @@ impl PreparedFakeDns {
                     .find(|(endpoint, _)| SocketAddr::new(endpoint.address, endpoint.port) == peer)
                     .ok_or(ServiceError::Unavailable)?;
                 client = if mediated_global_dns {
-                    local_dns_client(peer, &mut client_endpoints)?
+                    local_dns_client(peer, &mut client_endpoints)
                 } else {
-                    fallback_dot_client(peer, &mut client_endpoints)?
-                };
-                tls_relay(loopback, mark, endpoint, socket, policy).await?
+                    fallback_dot_client(peer, &mut client_endpoints)
+                }
+                .map_err(tls_refusal)?;
+                tls_relay(loopback, mark, endpoint, socket, policy)
+                    .await
+                    .map_err(tls_refusal)?
             } else {
                 PlainDnsRelay::bind(loopback, peer, mark)
                     .await
@@ -942,7 +958,11 @@ impl PreparedFakeDns {
                 && !mediated_global_dns
         }) {
             let remaining = SystemFakeDnsBridge::MAX_PLAIN_DNS_PEERS - plain.len();
-            plain.extend(uplink_tls_relays(snapshot, loopback, mark, remaining).await?);
+            plain.extend(
+                uplink_tls_relays(snapshot, loopback, mark, remaining)
+                    .await
+                    .map_err(tls_refusal)?,
+            );
         }
         let peers = plain
             .iter()
@@ -1098,13 +1118,13 @@ impl PreparedFakeDns {
                         LIMIT,
                     )
                     .await
-                    .map_err(|_| ServiceError::Unsupported)?,
+                    .map_err(|_| ServiceError::Refused(UnsupportedReason::DnsPublication))?,
                 )
             }
             Some(_) => Some(
                 prepare_link_dns(ifindex, self.marker, &publication_domains, LIMIT)
                     .await
-                    .map_err(|_| ServiceError::Unsupported)?,
+                    .map_err(|_| ServiceError::Refused(UnsupportedReason::DnsPublication))?,
             ),
             None => None,
         };

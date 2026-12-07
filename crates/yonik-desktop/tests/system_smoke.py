@@ -66,6 +66,16 @@ def fixture(address: str, scenario: str, log: Path) -> None:
                         name=NAME + ".Error",
                     )
                 )
+            elif scenario == "refused":
+                # Уточнённый отказ helper даёт конкретный текст, а не общий.
+                error(
+                    dbus.exceptions.DBusException(
+                        json.dumps(
+                            dict(version=1, error="unsupported", reason="vpn_conflict")
+                        ),
+                        name=NAME + ".Error",
+                    )
+                )
             elif scenario in ("cancel", "stale", "policy-edit", "shutdown", "timeout"):
                 GLib.timeout_add(
                     35000 if scenario == "timeout" else 2000,
@@ -264,9 +274,10 @@ def run(binary: Path, output: Path, scenario: str) -> None:
                     )
                     for _ in range(8)
                 ]
-            if scenario in ("unsupported", "denied", "timeout"):
+            if scenario in ("unsupported", "refused", "denied", "timeout"):
                 error = {
                     "unsupported": "system_unsupported",
+                    "refused": "system_vpn_conflict",
                     "denied": "system_denied",
                     "timeout": "system_timeout",
                 }[scenario]
@@ -548,7 +559,15 @@ def run(binary: Path, output: Path, scenario: str) -> None:
                     and "Apply" not in calls
                     and "Stop" not in calls
                 )
-            if scenario in ("denied", "cancel", "stale", "policy-edit", "shutdown", "timeout"):
+            if scenario in (
+                "denied",
+                "refused",
+                "cancel",
+                "stale",
+                "policy-edit",
+                "shutdown",
+                "timeout",
+            ):
                 assert "Apply" not in calls
             if scenario in ("normal", "recovery"):
                 assert all(
@@ -574,6 +593,7 @@ if __name__ == "__main__":
         for scenario in sys.argv[3:] or [
             "normal",
             "unsupported",
+            "refused",
             "denied",
             "cancel",
             "applycancel",
