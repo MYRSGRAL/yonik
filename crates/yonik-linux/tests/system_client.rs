@@ -1320,17 +1320,21 @@ async fn cold_start_activates_helper_and_keeps_owner_fence() {
     assert_ne!(bus.owner(&observer).await, first);
 }
 
+/// Нет service-файла и владельца: helper не установлен (`ServiceUnknown`), а
+/// не упал — desktop показывает «Отключено», а не неизвестное состояние.
 #[tokio::test]
-async fn no_owner_without_service_file_is_unavailable_before_deadline() {
+async fn no_owner_without_service_file_is_not_installed_before_deadline() {
     let bus = ActivationBus::new(Activation::Absent);
     let (_keep, cancel) = Cancellation::new();
     let started = Instant::now();
     let result =
         SystemClient::on_connection(bus.bus.connect().await, activation_deadline(), cancel).await;
-    assert_eq!(result.err(), Some(ClientError::Unavailable));
+    assert_eq!(result.err(), Some(ClientError::NotInstalled));
     assert!(started.elapsed() < Duration::from_secs(2));
 }
 
+/// Отказ активации установленного helper (`Spawn.*`, упавший unit) — не
+/// «не установлен»: блокировка kill switch переживает падение helper.
 #[tokio::test]
 async fn activation_failure_is_unavailable() {
     let bus = ActivationBus::new(Activation::Exec("/bin/false"));

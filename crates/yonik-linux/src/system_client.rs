@@ -42,7 +42,14 @@ pub enum ClientError {
     Stale,
     Timeout,
     Cancelled,
+    /// Helper есть, но не ответил: отказ активации установленного сервиса
+    /// (unit упал, `start-limit-hit`), ошибка шины или ответ `unavailable`.
+    /// Блокировка kill switch при этом могла остаться.
     Unavailable,
+    /// Сервиса helper нет: системной шины нет, либо имя на ней не
+    /// зарегистрировано и не активируемо (`ServiceUnknown`). Helper не
+    /// установлен и сеть не менял.
+    NotInstalled,
     Deadline,
     OwnerLost,
     Protocol,
@@ -155,6 +162,20 @@ fn version(version: u32) -> Result<(), ClientError> {
 fn remote(_error: zbus::Error) -> ClientError {
     ClientError::Unavailable
 }
+/// Ответ `StartServiceByName`: имя не активируемо. Прочие ошибки активации
+/// (`Spawn.*`, отказ systemd unit) означают установленный, но упавший helper.
+fn activation_error(error: zbus::Error) -> ClientError {
+    const SERVICE_UNKNOWN: &str = "org.freedesktop.DBus.Error.ServiceUnknown";
+    match &error {
+        zbus::Error::MethodError(name, _, _) if name.as_str() == SERVICE_UNKNOWN => {
+            ClientError::NotInstalled
+        }
+        zbus::Error::FDO(error) if matches!(**error, zbus::fdo::Error::ServiceUnknown(_)) => {
+            ClientError::NotInstalled
+        }
+        _ => remote(error),
+    }
+}
 /// `NameOwnerChanged` о захвате имени уже закреплённым владельцем.
 fn is_pinned_acquisition(message: &zbus::Message, pinned: &str) -> bool {
     message
@@ -208,7 +229,10 @@ impl SystemClient {
             _ = cancel.cancelled() => Err(ClientError::Cancelled),
             _ = tokio::time::sleep_until(deadline) => Err(ClientError::Deadline),
             result = async {
-                let connection = Connection::system().await.map_err(remote)?;
+                // Без системной шины нет и D-Bus-активируемого helper.
+                let connection = Connection::system()
+                    .await
+                    .map_err(|_| ClientError::NotInstalled)?;
                 Self::on_connection(connection, deadline, setup_cancel).await
             } => result,
         }
@@ -282,7 +306,7 @@ impl SystemClient {
                 &(SERVICE_NAME, 0u32),
             )
             .await
-            .map_err(remote)?;
+            .map_err(activation_error)?;
         match reply
             .body()
             .deserialize::<u32>()

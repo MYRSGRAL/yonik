@@ -178,9 +178,11 @@ block. Per-application rules can’t be combined with the local network and othe
 VPN exceptions yet: turn one of them off. Changes apply when connecting; while a
 session runs and the changes affect routing, the section offers **Reconnect to
 apply**. The network stays blocked while reconnecting, so traffic does not
-bypass the VPN. If the new settings would prevent connecting (for example, an
-application rule together with the exceptions), the section names the reason and
-the current connection keeps running. A full Xray profile sets its own routing.
+bypass the VPN; if the new connection fails, it stays blocked until you
+connect again, **Unblock network** or **Disconnect**. If the new settings would
+prevent connecting (for example, an application rule together with the
+exceptions), the section names the reason and the current connection keeps
+running. A full Xray profile sets its own routing.
 
 Do not roll back to the previous version after installing this one: if you
 changed the mode, the Russian sites switch or the exceptions, the previous
@@ -220,11 +222,12 @@ VPN. If the connection drops on its own (the engine crashed, the network changed
 the helper restarted, the computer slept), the network stays blocked so that
 traffic does not bypass the VPN. The main screen then shows "Network blocked"
 with the reason: press **Connect** or **Unblock network** (the same action is in
-**Settings → Connection** and in the tray **Disconnect** item). If the block
-cannot be removed on quit, the application stays open and shows its window;
-quitting again leaves the network blocked: remove the block after the next
-launch. Do not flush
-network state manually.
+**Settings → Connection** and in the tray **Disconnect** item). Switching the
+server or routing while connecting cancels the connection the same way as
+**Disconnect**. If the block cannot be removed on quit, the application stays
+open and shows its window; quitting again leaves the network blocked: on the
+next launch the application shows "Network blocked" right away, remove the
+block there. Do not flush network state manually.
 
 Diagnostics offers a sanitized export and bounded rotating disk logs. Check
 the exported contents before sharing; software checks do not establish physical
