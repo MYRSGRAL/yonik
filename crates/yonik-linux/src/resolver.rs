@@ -86,7 +86,9 @@ pub use config::*;
 #[cfg(feature = "test-support")]
 pub(crate) use plain::{FIXTURE_DNS_SOURCE, read_fixture_dns_source};
 pub use plain::{PlainResolverSnapshot, read_system_resolv_conf};
-pub(crate) use plain::{SYSTEM_RESOLV_CONF, plain_resolver_path, read_managed_resolv_conf};
+pub(crate) use plain::{
+    SYSTEM_RESOLV_CONF, plain_resolver_path, read_host_resolv_conf, read_managed_resolv_conf,
+};
 #[cfg(feature = "test-support")]
 pub use resolve1::{Resolve1ApplyError, Resolve1Prepared, apply_link_dns, prepare_link_dns};
 pub use resolve1::{

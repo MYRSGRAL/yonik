@@ -735,6 +735,48 @@ fn proxy_route_refusals_carry_proxy_route_reason() {
 }
 
 #[test]
+fn bootstrap_answer_only_through_another_vpn_is_a_vpn_conflict() {
+    use super::ProxyRouteSelection;
+    let owner = crate::managed_network::Ownership::new(1000, 77, 1, 1, 2).unwrap();
+    let topology = egress_topology(false);
+    let uplink = proxy_kernel_route(owner);
+    let mut wireguard = uplink.clone();
+    wireguard.output_interface = std::num::NonZeroU32::new(4);
+    let mut unpinned = uplink.clone();
+    unpinned.nexthop_id = Some(7);
+    let proxy_route = ServiceError::Refused(UnsupportedReason::ProxyRoute);
+    let vpn_conflict = ServiceError::Refused(UnsupportedReason::VpnConflict);
+
+    // Единственный ответ bootstrap ведёт в WireGuard: перебор не прерывается,
+    // итог — vpn_conflict, а не proxy_route.
+    let mut selection = ProxyRouteSelection::new(owner, 987, Some(&topology));
+    assert_eq!(selection.accept(Ok(&wireguard)), Ok(false));
+    assert_eq!(selection.refusal(), vpn_conflict);
+    // Следующий ответ через uplink выбирается.
+    assert_eq!(selection.accept(Ok(&uplink)), Ok(true));
+
+    // Без маршрута через другой VPN остаётся общий отказ маршрута.
+    let mut selection = ProxyRouteSelection::new(owner, 987, Some(&topology));
+    assert_eq!(selection.accept(Ok(&unpinned)), Ok(false));
+    assert_eq!(selection.accept(Err(ServiceError::Unavailable)), Ok(false));
+    assert_eq!(selection.refusal(), proxy_route);
+    // Причина vpn_conflict не теряется после следующего неудачного ответа.
+    assert_eq!(selection.accept(Ok(&wireguard)), Ok(false));
+    assert_eq!(selection.accept(Ok(&unpinned)), Ok(false));
+    assert_eq!(selection.refusal(), vpn_conflict);
+
+    // Литеральный адрес: маршрут через WireGuard выбран пользователем явно,
+    // а ошибка маршрута сразу завершает Prepare.
+    let mut selection = ProxyRouteSelection::new(owner, 987, None);
+    assert_eq!(selection.accept(Ok(&wireguard)), Ok(true));
+    assert_eq!(selection.accept(Ok(&unpinned)), Err(proxy_route));
+    assert_eq!(
+        selection.accept(Err(ServiceError::Unavailable)),
+        Err(ServiceError::Unavailable)
+    );
+}
+
+#[test]
 fn refusal_reason_refinement_keeps_other_errors() {
     use crate::helper::PreparedError;
     let dns = UnsupportedReason::DnsRoute;
@@ -789,31 +831,14 @@ fn worker_check_separates_engine_rejection_from_infrastructure() {
     }
 }
 
+// WireGuard сам по себе больше не отказ: решают маршруты к DNS и к ответам
+// (`session_bootstrap::tests`), а приватное имя отклоняется до любого DNS.
 #[tokio::test]
-async fn bootstrap_refuses_wireguard_and_private_names_before_any_dns() {
+async fn bootstrap_refuses_private_names_before_any_dns() {
     let owner = crate::managed_network::Ownership::new(1000, 77, 1, 1, 2).unwrap();
     let (_keep, mut cancel) = crate::Cancellation::new();
     let private = std::collections::BTreeSet::new();
     let topology = egress_topology(false);
-    assert!(
-        topology
-            .links
-            .iter()
-            .any(|link| link.kind.as_deref() == Some(b"wireguard"))
-    );
-    let result = super::BootstrapAddress::resolve(
-        &"proxy.example".parse().unwrap(),
-        &private,
-        &topology,
-        owner,
-        987,
-        &mut cancel,
-    )
-    .await;
-    assert_eq!(
-        result.err(),
-        Some(ServiceError::Refused(UnsupportedReason::VpnConflict))
-    );
     let result = super::BootstrapAddress::resolve(
         &"proxy.local".parse().unwrap(),
         &private,
@@ -1689,6 +1714,158 @@ fn full_ru_direct_preset_fits_wire_compiles_for_tun_and_selects_public_direct_eg
     .and_then(|block| block.with_isolated_loopback("127.0.0.53".parse().unwrap(), 987))
     .and_then(|block| block.with_dhcp_renewal_anchor(true));
     assert!(session.is_ok(), "{session:?}");
+}
+
+#[test]
+fn system_config_without_fake_dns_resolves_application_dns_in_the_tunnel() {
+    use yonik_engine::Engine;
+    let json = |config: yonik_engine::CompiledConfig| {
+        let mut bytes = Vec::new();
+        config.write_sensitive(&mut bytes).unwrap();
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+    };
+    let report = yonik_import::import_bytes(
+        b"vless://11111111-1111-1111-1111-111111111111@192.0.2.1:443?security=tls&sni=edge.example"
+            .to_vec(),
+    )
+    .unwrap();
+    let server = &report.servers[0];
+    let tun =
+        yonik_engine::SystemTun::new(1, 1500, 99, vec!["198.18.0.1/30".parse().unwrap()]).unwrap();
+    let port = std::num::NonZeroU16::new(10808).unwrap();
+    let probe = std::num::NonZeroU16::new(10809).unwrap();
+    // RU Direct с LAN и сохранённой сетью отключённого VPN (его resolver
+    // 10.8.0.1): перехват обязан встать ниже её Block и выше любого Direct.
+    const VPN_NETWORK: &str = "10.8.0.0/24";
+    const LAN_NETWORK: &str = "192.168.1.0/24";
+    let mut wire: serde_json::Value = serde_json::from_str(&ru_direct_wire(true)).unwrap();
+    wire["lan"] = serde_json::json!([LAN_NETWORK]);
+    wire["private_networks"] =
+        serde_json::json!([{"cidr": VPN_NETWORK, "vpn": 1, "available": false}]);
+    let policy = yonik_engine::policy_wire::SystemPolicy::parse(&wire.to_string()).unwrap();
+    for engine in [Engine::Xray, Engine::SingBox] {
+        let routing = match engine {
+            Engine::Xray => "routing",
+            Engine::SingBox => "route",
+        };
+        let cidrs = |rule: &serde_json::Value| match engine {
+            Engine::Xray => rule["ip"].clone(),
+            Engine::SingBox => rule["ip_cidr"].clone(),
+        };
+        let is_direct = |rule: &serde_json::Value| match engine {
+            Engine::Xray => rule["outboundTag"] == "direct",
+            Engine::SingBox => rule["outbound"] == "direct",
+        };
+        let is_block = |rule: &serde_json::Value| match engine {
+            Engine::Xray => rule["outboundTag"] == "block",
+            Engine::SingBox => rule["action"] == "reject",
+        };
+        let is_hijack = |rule: &serde_json::Value| match engine {
+            Engine::Xray => {
+                rule["inboundTag"] == serde_json::json!(["system-tun"])
+                    && rule["port"] == "53"
+                    && rule["outboundTag"] == "dns-out"
+            }
+            Engine::SingBox => {
+                rule["inbound"] == serde_json::json!(["system-tun"])
+                    && rule["action"] == "hijack-dns"
+            }
+        };
+        let policy_config = || {
+            yonik_engine::compile_system_policy(server, engine, port, probe, policy.policy(), &tun)
+                .unwrap()
+        };
+        let public = || DirectEgress::Public(expected_public_direct());
+        // Та же функция собирает конфиг в Prepare для всех веток без Fake DNS.
+        // Публичный Direct бывает только у политики.
+        for (name, policy, egress) in [
+            (
+                "policy",
+                Some((policy.policy(), probe)),
+                DirectEgress::default(),
+            ),
+            ("policy public", Some((policy.policy(), probe)), public()),
+            ("plain", None, DirectEgress::default()),
+        ] {
+            let compile = super::SystemCompile {
+                server,
+                endpoint: "192.0.2.1".parse().unwrap(),
+                engine,
+                port,
+                tun: &tun,
+            };
+            let value = json(
+                super::compile_without_fake_dns(compile, policy, None, &egress)
+                    .unwrap_or_else(|error| panic!("{engine:?} {name}: {error:?}")),
+            );
+            let rules = value[routing]["rules"].as_array().unwrap();
+            let hijacks: Vec<usize> = rules
+                .iter()
+                .enumerate()
+                .filter(|(_, rule)| is_hijack(rule))
+                .map(|(index, _)| index)
+                .collect();
+            assert_eq!(hijacks.len(), 1, "{engine:?} {name}: {rules:?}");
+            let hijack = hijacks[0];
+            // Блок перехвата: у Xray за ним выход DNS-модуля в proxy, у
+            // sing-box перед ним sniffing DNS на порту 53.
+            let (start, end) = match engine {
+                Engine::Xray => {
+                    assert_eq!(
+                        rules[hijack + 1],
+                        serde_json::json!({"type":"field","inboundTag":["tunnel-dns"],
+                            "outboundTag":"proxy"}),
+                        "{name}"
+                    );
+                    assert_eq!(value["dns"]["queryStrategy"], "UseIPv4");
+                    (hijack, hijack + 1)
+                }
+                Engine::SingBox => {
+                    let sniff = &rules[hijack - 1];
+                    assert_eq!(sniff["inbound"], serde_json::json!(["system-tun"]));
+                    assert_eq!(sniff["action"], "sniff", "{name}");
+                    assert_eq!(value["dns"]["servers"][0]["detour"], "proxy");
+                    (hijack - 1, hijack)
+                }
+            };
+            // Ни один Direct (LAN, RU Direct, действие по умолчанию) не стоит
+            // выше перехвата, иначе DNS приложений ушёл бы мимо туннеля.
+            assert!(
+                rules[..start].iter().all(|rule| !is_direct(rule)),
+                "{engine:?} {name}: {rules:?}"
+            );
+            if policy.is_none() {
+                // Без политики приватных Block нет: перехват встаёт первым.
+                assert_eq!(start, 0, "{engine:?} {name}");
+                continue;
+            }
+            let position = |matches: &dyn Fn(&serde_json::Value) -> bool| {
+                rules
+                    .iter()
+                    .position(matches)
+                    .unwrap_or_else(|| panic!("{engine:?} {name}: {rules:?}"))
+            };
+            // Запрос к resolver отключённого VPN блокируется (fail-closed), а
+            // не уходит публичному резолверу через перехват.
+            let private_block =
+                position(&|rule| is_block(rule) && cidrs(rule) == serde_json::json!([VPN_NETWORK]));
+            assert!(private_block < start, "{engine:?} {name}: {rules:?}");
+            let lan = position(&|rule| {
+                is_direct(rule)
+                    && cidrs(rule)
+                        .as_array()
+                        .is_some_and(|cidrs| cidrs.iter().any(|cidr| cidr == LAN_NETWORK))
+            });
+            let ru_direct = position(&|rule| is_direct(rule) && *rule != rules[lan]);
+            assert!(end < lan, "{engine:?} {name}: {rules:?}");
+            assert!(lan < ru_direct, "{engine:?} {name}: {rules:?}");
+        }
+        // Конфиг bundle закреплён дайджестами клиента и не меняется.
+        for egress in [DirectEgress::default(), public()] {
+            let bundle = json(super::system_dns(policy_config(), &egress, true).unwrap());
+            assert!(bundle.get("dns").is_none());
+        }
+    }
 }
 
 #[test]

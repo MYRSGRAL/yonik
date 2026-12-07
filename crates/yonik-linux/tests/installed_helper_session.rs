@@ -348,6 +348,102 @@ async fn production_helper_resolved_fake_dns() -> Result {
     installed_fake_dns(None, HelperLifecycle::Normal, None, None).await
 }
 
+/// Без Fake DNS systemd-resolved привязывает запросы к uplink, и перехват
+/// порта 53 в TUN видит их только после публикации DNS на TUN-линке.
+/// `YONIK_VM_TUNNEL_DNS_NAME` — имя, которое DNS-модуль ядра разрешает через
+/// прокси стенда (выход прокси к 1.1.1.1:53/TCP или его подмена).
+#[cfg(feature = "test-support")]
+#[tokio::test]
+#[ignore = "одноразовая VM с systemd-resolved (stub) и выходом прокси к встроенному DNS"]
+async fn production_helper_resolved_tunnel_dns() -> Result {
+    use yonik_linux::{ResolvConfLayout, Resolve1Scope};
+
+    guard()?;
+    require(
+        rustix::process::geteuid().is_root(),
+        "Требуется VM root controller",
+    )?;
+    let _lock = vm_lock::acquire()?;
+    require(
+        matches!(
+            yonik_linux::inspect_host_resolv_conf(),
+            ResolvConfLayout::ResolvedStub | ResolvConfLayout::ResolvedStaticStub
+        ),
+        "Стенд без stub systemd-resolved",
+    )?;
+    let name = std::env::var("YONIK_VM_TUNNEL_DNS_NAME")
+        .map_err(|_| io::Error::other("Не задано YONIK_VM_TUNNEL_DNS_NAME"))?;
+    wait_for_fixture_link().await?;
+    let connection = zbus::Connection::system().await?;
+    let empty = json!({"version":1});
+    require(
+        call(&connection, "State", empty.clone()).await?["state"] == "no_managed_policy",
+        "VM не чистая",
+    )?;
+    let imported = yonik_import::import_bytes(
+        b"vless://00112233-4455-6677-8899-aabbccddeeff@10.203.0.2:24443?security=none".to_vec(),
+    )?;
+    let server = yonik_import::ServerIntent::from_server(&imported.servers[0])?;
+    let prepared = call(
+        &connection,
+        "Prepare",
+        json!({"version":1,"mode":"system_profile","engine":"xray","kill_switch":true,"server":server}),
+    )
+    .await?;
+    let applied = call(
+        &connection,
+        "Apply",
+        json!({"version":1,"handle":prepared["handle"]}),
+    )
+    .await?;
+    require(
+        applied["state"] == "tunnel_starting",
+        "Apply не запустил сессию",
+    )?;
+    let tunnel_link = || async {
+        let (_keep, mut cancel) = yonik_linux::Cancellation::new();
+        let snapshot =
+            yonik_linux::read_resolve1_snapshot(&mut cancel, Duration::from_secs(4)).await?;
+        Ok::<_, Box<dyn std::error::Error>>(snapshot.domains.iter().find_map(|domain| {
+            match domain.scope {
+                Resolve1Scope::Link(index)
+                    if domain.name == "."
+                        && snapshot.endpoints.iter().any(|endpoint| {
+                            endpoint.scope == domain.scope
+                                && endpoint.address == std::net::IpAddr::from([1, 1, 1, 1])
+                        }) =>
+                {
+                    Some(index)
+                }
+                _ => None,
+            }
+        }))
+    };
+    let checked = async {
+        require(
+            tunnel_link().await?.is_some(),
+            "resolved не получил DNS и ~. на TUN-линке",
+        )?;
+        let address = getent_fake_dns("ahostsv4", &name).await?;
+        require(
+            address.is_ipv4(),
+            "NSS через resolved не разрешил имя через туннель",
+        )
+    }
+    .await;
+    call(&connection, "Stop", empty.clone()).await?;
+    call(&connection, "Unlock", empty.clone()).await?;
+    checked?;
+    require(
+        tunnel_link().await?.is_none(),
+        "Публикация DNS осталась после Stop",
+    )?;
+    require(
+        call(&connection, "State", empty).await?["state"] == "no_managed_policy",
+        "Остались ресурсы",
+    )
+}
+
 #[cfg(feature = "test-support")]
 #[tokio::test]
 #[ignore = "выделенная Debian VM с контролируемым DNS за veth"]
