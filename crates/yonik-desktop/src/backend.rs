@@ -7690,6 +7690,8 @@ mod network_cancel_tests {
             connecting,
             stopping: false,
             mutating: connecting,
+            unlocking: false,
+            disconnecting: false,
             network_cancel: window,
             background: !connecting,
         }
