@@ -349,16 +349,16 @@
     {
       "code": "SYSTEM_UNAVAILABLE",
       "message_key": "system_unavailable",
-      "ru": "Helper недоступен. Проверьте состояние сети.",
-      "en": "Helper unavailable. Check network state.",
+      "ru": "Системный помощник недоступен. Убедитесь, что он установлен и служба yonik-helper запущена (systemctl status yonik-helper).",
+      "en": "The system helper is unavailable. Make sure it is installed and the yonik-helper service is running (systemctl status yonik-helper).",
       "stage": "operation",
       "retryable": false
     },
     {
       "code": "ENGINE_CONFIG",
       "message_key": "engine_config",
-      "ru": "Профиль несовместим с выбранным ядром. Проверьте параметры подключения.",
-      "en": "The profile is incompatible with the selected engine. Check connection settings.",
+      "ru": "Этот сервер нельзя использовать для системного подключения. Выберите другой сервер.",
+      "en": "This server cannot be used for the system connection. Choose another server.",
       "stage": "operation",
       "retryable": false
     },
