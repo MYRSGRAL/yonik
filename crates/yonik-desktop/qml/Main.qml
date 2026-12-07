@@ -1715,7 +1715,17 @@ ApplicationWindow {
                                             text: "TCP"
                                             font.weight: Font.DemiBold
                                         }
-                                        HelpButton { explanation: window.tr("Три прямые TCP-пробы через обычную сеть. Не проверяет HTTPS, авторизацию или скорость. DNS и TCP вместе — до 5 секунд. После смены сети повторите проверку.", "Three direct TCP samples over the regular network. Does not check HTTPS, authentication or throughput. DNS and TCP together take up to 5 seconds. Rerun after network changes.") + "\n" + window.networkObservationText() }
+                                        // Сокеты GUI без метки обхода во время сессии идут в системный TUN.
+                                        HelpButton { explanation: (window.state.can_stop
+                                            ? window.tr("Три TCP-пробы через текущее подключение: задержка других серверов включает путь через текущий сервер. Не проверяет HTTPS, авторизацию или скорость. DNS и TCP вместе — до 5 секунд. После смены сети повторите проверку.", "Three TCP samples through the current connection: latency to other servers includes the path through the current server. Does not check HTTPS, authentication or throughput. DNS and TCP together take up to 5 seconds. Rerun after network changes.")
+                                            : window.tr("Три прямые TCP-пробы через обычную сеть. Не проверяет HTTPS, авторизацию или скорость. DNS и TCP вместе — до 5 секунд. После смены сети повторите проверку.", "Three direct TCP samples over the regular network. Does not check HTTPS, authentication or throughput. DNS and TCP together take up to 5 seconds. Rerun after network changes.")) + "\n" + window.networkObservationText() }
+                                    }
+                                    SmallLabel {
+                                        objectName: "tcpRouteNote"
+                                        Layout.fillWidth: true
+                                        visible: !!window.state.can_stop
+                                        text: window.tr("Подключение активно: пробы других серверов идут через него, а не напрямую.", "Connection is active: samples to other servers go through it, not directly.")
+                                        wrapMode: Text.Wrap
                                     }
                                     RowLayout {
                                         Layout.fillWidth: true
