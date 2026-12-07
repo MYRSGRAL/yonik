@@ -8419,31 +8419,21 @@ impl Flight {
                     }
                 }
                 Operation::PolicyConnect(server, engine, policy, _, options) => {
-                    let prepared = if options.suffixes.is_empty() {
-                        session
-                            .prepare_policy(
-                                revision,
-                                &server,
-                                engine,
-                                &policy,
-                                deadline,
-                                cancellation.clone(),
-                            )
-                            .await
-                    } else {
-                        session
-                            .prepare_fake_dns_policy(
-                                revision,
-                                &server,
-                                engine,
-                                &policy,
-                                &options,
-                                deadline,
-                                cancellation.clone(),
-                            )
-                            .await
+                    let request = PolicyConnectRequest {
+                        server: &server,
+                        engine,
+                        policy: &policy,
+                        options: &options,
                     };
-                    match prepared {
+                    match prepare_policy_connect(
+                        &mut session,
+                        revision,
+                        request,
+                        deadline,
+                        cancellation.clone(),
+                    )
+                    .await
+                    {
                         Ok(()) => session.apply(revision, deadline, cancellation).await,
                         Err(error) => Err(error),
                     }
@@ -8466,6 +8456,175 @@ impl Flight {
             stopping,
             mutating,
             cancel_on_network_change,
+        }
+    }
+}
+
+/// Входы Prepare системной политики из `Operation::PolicyConnect`.
+struct PolicyConnectRequest<'a> {
+    server: &'a yonik_import::ServerIntent,
+    engine: Engine,
+    policy: &'a yonik_linux::system_policy::InlinePolicy,
+    options: &'a FakeDnsOptions,
+}
+
+/// Граница Prepare политики; тест подменяет IPC фейковой сессией.
+trait PolicyPrepare {
+    async fn prepare_policy(
+        &mut self,
+        revision: ProfileRevision,
+        request: &PolicyConnectRequest<'_>,
+        deadline: tokio::time::Instant,
+        cancel: Cancellation,
+    ) -> std::result::Result<(), ClientError>;
+    async fn prepare_fake_dns_policy(
+        &mut self,
+        revision: ProfileRevision,
+        request: &PolicyConnectRequest<'_>,
+        deadline: tokio::time::Instant,
+        cancel: Cancellation,
+    ) -> std::result::Result<(), ClientError>;
+}
+
+impl PolicyPrepare for SystemSession {
+    async fn prepare_policy(
+        &mut self,
+        revision: ProfileRevision,
+        request: &PolicyConnectRequest<'_>,
+        deadline: tokio::time::Instant,
+        cancel: Cancellation,
+    ) -> std::result::Result<(), ClientError> {
+        SystemSession::prepare_policy(
+            self,
+            revision,
+            request.server,
+            request.engine,
+            request.policy,
+            deadline,
+            cancel,
+        )
+        .await
+    }
+    async fn prepare_fake_dns_policy(
+        &mut self,
+        revision: ProfileRevision,
+        request: &PolicyConnectRequest<'_>,
+        deadline: tokio::time::Instant,
+        cancel: Cancellation,
+    ) -> std::result::Result<(), ClientError> {
+        SystemSession::prepare_fake_dns_policy(
+            self,
+            revision,
+            request.server,
+            request.engine,
+            request.policy,
+            request.options,
+            deadline,
+            cancel,
+        )
+        .await
+    }
+}
+
+/// Без суффиксов Fake DNS — обычный Prepare inline-политики. Флаг
+/// `system_tun` из Capabilities backend здесь не проверяет: допустимость
+/// политики без атрибуции решает helper.
+async fn prepare_policy_connect(
+    session: &mut impl PolicyPrepare,
+    revision: ProfileRevision,
+    request: PolicyConnectRequest<'_>,
+    deadline: tokio::time::Instant,
+    cancel: Cancellation,
+) -> std::result::Result<(), ClientError> {
+    if request.options.suffixes.is_empty() {
+        session
+            .prepare_policy(revision, &request, deadline, cancel)
+            .await
+    } else {
+        session
+            .prepare_fake_dns_policy(revision, &request, deadline, cancel)
+            .await
+    }
+}
+
+#[cfg(test)]
+mod policy_connect_tests {
+    use super::*;
+
+    /// Сессия без IPC: записывает, какой Prepare отправлен.
+    #[derive(Default)]
+    struct RecordingSession {
+        prepared: Vec<&'static str>,
+    }
+
+    impl PolicyPrepare for RecordingSession {
+        async fn prepare_policy(
+            &mut self,
+            _revision: ProfileRevision,
+            _request: &PolicyConnectRequest<'_>,
+            _deadline: tokio::time::Instant,
+            _cancel: Cancellation,
+        ) -> std::result::Result<(), ClientError> {
+            self.prepared.push("inline");
+            Ok(())
+        }
+        async fn prepare_fake_dns_policy(
+            &mut self,
+            _revision: ProfileRevision,
+            _request: &PolicyConnectRequest<'_>,
+            _deadline: tokio::time::Instant,
+            _cancel: Cancellation,
+        ) -> std::result::Result<(), ClientError> {
+            self.prepared.push("fake_dns");
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn policy_without_fake_dns_suffixes_sends_inline_prepare() {
+        let report = yonik_import::import_bytes(
+            b"vless://11111111-1111-1111-1111-111111111111@example.org:443?security=tls".to_vec(),
+        )
+        .expect("ссылка");
+        let server = yonik_import::ServerIntent::from_server(&report.servers[0]).expect("intent");
+        let policy = yonik_linux::system_policy::InlinePolicy::new(
+            yonik_engine::policy_wire::SystemPolicy::parse(
+                r#"{"version":1,"default_action":"proxy","user_rules":[],"preset_rules":[],"lan":[],"private_networks":[],"private_domains":[]}"#,
+            )
+            .expect("политика"),
+        );
+        assert!(!policy.policy().requires_attribution());
+        let revision = ProfileRevision {
+            source: 1,
+            profile: 1,
+            generation: 1,
+        };
+        for (suffixes, expected) in [
+            (Vec::new(), "inline"),
+            (vec!["example.test".to_owned()], "fake_dns"),
+        ] {
+            let options = FakeDnsOptions {
+                suffixes,
+                policy_resolver: None,
+            };
+            let mut session = RecordingSession::default();
+            let (_keep, cancel) = Cancellation::new();
+            let request = PolicyConnectRequest {
+                server: &server,
+                engine: Engine::Xray,
+                policy: &policy,
+                options: &options,
+            };
+            prepare_policy_connect(
+                &mut session,
+                revision,
+                request,
+                tokio::time::Instant::now() + std::time::Duration::from_secs(1),
+                cancel,
+            )
+            .await
+            .expect("Prepare");
+            assert_eq!(session.prepared, [expected]);
         }
     }
 }
