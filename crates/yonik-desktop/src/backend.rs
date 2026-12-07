@@ -508,7 +508,21 @@ impl Command {
             _ => None,
         }
     }
+    /// Команда меняет цель или политику подключения либо данные источника:
+    /// подключение в полёте отменяется. Избранное ни то, ни другое не меняет.
     fn cancels_policy_connect(&self) -> bool {
+        self.disconnects_policy_connect()
+            || matches!(
+                self,
+                Self::Refresh | Self::Reload | Self::ApproveRefresh | Self::SetSourceHwid { .. }
+            )
+    }
+    /// Отмена подключения сменой сервера, источника или маршрутизации — явное
+    /// отключение: Stop, затем Unlock (ADR-018). Обновление данных того же
+    /// источника (`refresh`, `reload`, `approve_refresh`, `set_source_hwid`)
+    /// цель не выбирает и, как фоновое обновление подписки, блокировку
+    /// сохраняет.
+    fn disconnects_policy_connect(&self) -> bool {
         matches!(
             self,
             Self::EditRouting { .. }
@@ -518,12 +532,7 @@ impl Command {
                 | Self::RoutingDelete { .. }
                 | Self::SelectProfile { .. }
                 | Self::SelectCatalog { .. }
-                | Self::CatalogFavorite { .. }
                 | Self::SelectSource { .. }
-                | Self::Refresh
-                | Self::Reload
-                | Self::ApproveRefresh
-                | Self::SetSourceHwid { .. }
                 | Self::DeleteSource { .. }
                 | Self::SourceChange { .. }
                 | Self::PresetActivate { .. }
@@ -4711,6 +4720,15 @@ async fn run(
                 }
                 if let Some(job) = &preset_job { actor.state.presets.stopping = true; job.stop(); }
                 tunnel.send_replace(false);
+                // Выход в окне «Переподключиться»: нового подключения не будет, и
+                // выход — явное отключение, снимающее и эту блокировку (ADR-018).
+                // Сбой Unlock обрабатывается как при выходе с сессией.
+                if action.shutdown && reconnect_hold && !system_active && !system_stop {
+                    disconnect_unlock = true;
+                    actor.state.system_busy = true;
+                    actor.state.status = stop_status(true);
+                    actor.state.disconnecting = true;
+                }
                 if !action.keep_lock { reconnect_hold = false; }
                 quitting |= action.shutdown;
                 // Сначала все сигналы отмены, затем любые await: spawned TCP не должен
@@ -5256,13 +5274,14 @@ async fn run(
                 }
                 let apply_request = match &envelope.command { Command::RoutingApply { request_id, .. } => Some(*request_id), _ => None };
                 // Отмена до первого await редактирования исключает отправку Apply после принятия edit.
-                // Отмена подключения действием пользователя — явное отключение:
-                // Stop, затем Unlock (ADR-018), а не обрыв с блокировкой.
+                // Смена сервера, источника или маршрутизации — явное отключение:
+                // Stop, затем Unlock (ADR-018); обновление данных источника
+                // отменяет подключение с блокировкой, как автоматическая отмена.
                 if envelope.command.cancels_policy_connect() {
                     if let Some(flight) = system_flight.as_ref().filter(|f| f.connecting) {
                         flight.cancel.send_replace(true);
                         system_stop = true;
-                        disconnect_requested = true;
+                        disconnect_requested |= envelope.command.disconnects_policy_connect();
                     }
                 }
 
@@ -5344,7 +5363,8 @@ async fn run(
                 let manual_review_completion = if scheduled.review.is_none() && matches!(envelope.command, Command::ApproveRefresh | Command::DiscardRefresh) { actor.pending.as_ref().map(|pending| pending.identity()) } else { None };
                 if matches!(envelope.command, Command::SelectProfile { .. } | Command::SelectCatalog { .. } | Command::SelectSource { .. } | Command::Reload | Command::ApproveRefresh) {
                     if let Some(flight) = system_flight.as_ref().filter(|flight| flight.connecting) {
-                        flight.cancel.send_replace(true); system_stop = true; disconnect_requested = true;
+                        flight.cancel.send_replace(true); system_stop = true;
+                        disconnect_requested |= envelope.command.disconnects_policy_connect();
                     }
                 }
                 let local_is_file = matches!(&envelope.command, Command::ImportFile { .. });
@@ -7477,12 +7497,13 @@ type FlightResult = std::result::Result<
     tokio::task::JoinError,
 >;
 /// Итог State запуска (ADR-018): блокировка прошлого запуска показывается
-/// карточкой «Сеть заблокирована», живая сессия — «Отключить». Недоступный
-/// helper (нет системной шины или сервиса: клиент шины не создан) — не ошибка
-/// запуска: helper сеть не менял, `status` — `Disconnected`. Прочие ошибки
-/// (таймаут, занятость, протокол, отказ) оставляют `Unknown` с причиной.
-/// Сессия сохраняется для poll только при правилах helper. Возвращает,
-/// активна ли сессия.
+/// карточкой «Сеть заблокирована», живая сессия — «Отключить». Неустановленный
+/// helper (нет системной шины или сервис на ней неизвестен) — не ошибка
+/// запуска: helper сеть не менял, `status` — `Disconnected`. Отказ активации
+/// установленного helper (unit упал, `start-limit-hit`) и прочие ошибки
+/// (таймаут, занятость, протокол, отказ) оставляют `Unknown` с причиной:
+/// блокировка kill switch переживает падение helper. Сессия сохраняется для
+/// poll только при правилах helper. Возвращает, активна ли сессия.
 fn record_startup_probe(
     snapshot: &mut Snapshot,
     session: &mut Option<SystemSession>,
@@ -7491,7 +7512,7 @@ fn record_startup_probe(
 ) -> bool {
     let (candidate, state) = match result {
         Ok((candidate, Ok(state))) => (candidate, state),
-        Ok((None, Err(ClientError::Unavailable))) => {
+        Ok((None, Err(ClientError::NotInstalled))) => {
             snapshot.system_state = "Unknown";
             snapshot.status = "Disconnected";
             return false;
@@ -7594,7 +7615,7 @@ fn helper_cause(error: ClientError) -> Cause {
         ClientError::InvalidHandle => Cause::HelperInvalidHandle,
         ClientError::Stale => Cause::HelperStale,
         ClientError::Protocol => Cause::HelperProtocol,
-        ClientError::Unavailable => Cause::HelperUnavailable,
+        ClientError::Unavailable | ClientError::NotInstalled => Cause::HelperUnavailable,
     }
 }
 
@@ -7679,6 +7700,16 @@ mod helper_refusal_tests {
         assert_eq!(context.message_key, "system_version_mismatch");
         assert_eq!(context.code, "SYSTEM_VERSION_MISMATCH");
         assert_eq!(system_error(ClientError::Unavailable), "system_unavailable");
+        // Неустановленный helper вне State запуска (Connect, Unlock) — та же
+        // причина, что и недоступный.
+        assert_eq!(
+            system_error(ClientError::NotInstalled),
+            "system_unavailable"
+        );
+        assert_eq!(
+            helper_cause(ClientError::NotInstalled),
+            helper_cause(ClientError::Unavailable)
+        );
     }
 }
 
@@ -8058,9 +8089,10 @@ mod system_recovery_tests {
         }
     }
 
-    /// T18R-1: «Отключено» после State запуска — только когда helper
-    /// недоступен (клиент шины не создан); прочие ошибки — `Unknown` с
-    /// причиной, а не молчаливое «Отключено».
+    /// T18R-1: «Отключено» после State запуска — только когда helper не
+    /// установлен (нет шины или сервиса); прочие ошибки, включая отказ
+    /// активации установленного helper (T18-1), — `Unknown` с причиной, а не
+    /// молчаливое «Отключено».
     #[test]
     fn state_запуска_различает_недоступный_helper_и_ошибку() {
         let mut snapshot = Snapshot::new(true);
@@ -8069,7 +8101,7 @@ mod system_recovery_tests {
         assert!(!record_startup_probe(
             &mut snapshot,
             &mut session,
-            Ok((None, Err(ClientError::Unavailable))),
+            Ok((None, Err(ClientError::NotInstalled))),
             3,
         ));
         assert_eq!(snapshot.status, "Disconnected");
@@ -8079,6 +8111,7 @@ mod system_recovery_tests {
         assert!(session.is_none());
 
         for error in [
+            ClientError::Unavailable,
             ClientError::Timeout,
             ClientError::Deadline,
             ClientError::Busy,
@@ -8798,8 +8831,39 @@ mod integration_policy_cancel_tests {
         ] {
             let command: Command = serde_json::from_value(raw).expect("fixture");
             assert!(command.cancels_policy_connect());
+            assert!(command.disconnects_policy_connect());
         }
         assert!(!Command::PresetCancel { request_id: 4 }.cancels_policy_connect());
+    }
+
+    /// T18-3: избранное не меняет политику подключения и его не отменяет;
+    /// обновление данных источника отменяет, но сеть не открывает (ADR-018).
+    #[test]
+    fn избранное_не_отменяет_а_обновление_источника_не_разблокирует() {
+        let favorite: Command = serde_json::from_value(
+            serde_json::json!({"command":"catalog_favorite","kind":"server","id":1,"page":1,"value":true}),
+        )
+        .expect("fixture");
+        assert!(!favorite.cancels_policy_connect());
+        assert!(!favorite.disconnects_policy_connect());
+        for raw in [
+            serde_json::json!({"command":"refresh"}),
+            serde_json::json!({"command":"reload"}),
+            serde_json::json!({"command":"approve_refresh"}),
+            serde_json::json!({"command":"set_source_hwid","enabled":true}),
+        ] {
+            let command: Command = serde_json::from_value(raw).expect("fixture");
+            assert!(command.cancels_policy_connect());
+            assert!(!command.disconnects_policy_connect());
+        }
+        for raw in [
+            serde_json::json!({"command":"select_profile","id":1,"revision":1}),
+            serde_json::json!({"command":"select_source","id":1}),
+            serde_json::json!({"command":"delete_source","id":1}),
+        ] {
+            let command: Command = serde_json::from_value(raw).expect("fixture");
+            assert!(command.disconnects_policy_connect());
+        }
     }
 }
 
