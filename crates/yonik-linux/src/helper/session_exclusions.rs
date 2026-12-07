@@ -5,7 +5,7 @@
 //! а nftables ограничивает его выход: подсеть VPN — только через интерфейс
 //! этого VPN (при его падении трафик сбрасывается), LAN — только через свой
 //! uplink и без DNS/DoT. В политику ядра прокси префиксы не попадают.
-use super::super::{on_link_lan_routes, physical_links};
+use super::super::{ipv6_link_local, on_link_lan_routes};
 use crate::{
     LinuxTopology,
     helper::{LocalExclusions, ServiceError, UnsupportedReason},
@@ -23,11 +23,22 @@ pub(super) const MAX_VPN_PREFIXES: usize = 32;
 pub(super) const MAX_LAN_PREFIXES: usize = crate::helper::session_network::MAX_LAN_DNS_PREFIXES;
 /// Пар «префикс, линк» LAN: один префикс (например, fe80::/64) есть на каждом uplink.
 pub(super) const MAX_LAN_ENTRIES: usize = 32;
-/// Более широкая подсеть VPN выводила бы из туннеля заметную часть интернета.
+/// Самая широкая подсеть VPN внутри `VPN_PRIVATE_RANGES`.
 const MIN_VPN_IPV4_PREFIX: u8 = 8;
 const MIN_VPN_IPV6_PREFIX: u8 = 16;
-/// Маршрут без carrier (DEAD | LINKDOWN) трафик не несёт.
-const RTNH_F_UNAVAILABLE: u32 = 1 | 16;
+/// Самая широкая подсеть VPN с публичными адресами: маршруты другого VPN может
+/// поднять и пользователь (NetworkManager без пароля), а /8 вывел бы из
+/// туннеля заметную часть интернета.
+const MIN_PUBLIC_VPN_IPV4_PREFIX: u8 = 16;
+const MIN_PUBLIC_VPN_IPV6_PREFIX: u8 = 32;
+/// Непубличные адреса, обычные для VPN: RFC 1918, CGNAT и ULA.
+const VPN_PRIVATE_RANGES: [Prefix; 5] = [
+    (IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)), 8),
+    (IpAddr::V4(Ipv4Addr::new(172, 16, 0, 0)), 12),
+    (IpAddr::V4(Ipv4Addr::new(192, 168, 0, 0)), 16),
+    (IpAddr::V4(Ipv4Addr::new(100, 64, 0, 0)), 10),
+    (IpAddr::V6(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0)), 7),
+];
 /// Группы mDNS: обнаружение принтеров и устройств в LAN.
 const MDNS_IPV4: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
 const MDNS_IPV6: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0xfb);
@@ -160,10 +171,14 @@ fn vpn_exclusions(
         if ipv6_link_local(prefix.0) || matches!(prefix.0, IpAddr::V4(ip) if ip.is_link_local()) {
             continue;
         }
-        let minimum = if prefix.0.is_ipv4() {
-            MIN_VPN_IPV4_PREFIX
-        } else {
-            MIN_VPN_IPV6_PREFIX
+        let private = VPN_PRIVATE_RANGES
+            .iter()
+            .any(|&range| prefix.1 >= range.1 && overlaps(range, prefix));
+        let minimum = match (prefix.0.is_ipv4(), private) {
+            (true, true) => MIN_VPN_IPV4_PREFIX,
+            (true, false) => MIN_PUBLIC_VPN_IPV4_PREFIX,
+            (false, true) => MIN_VPN_IPV6_PREFIX,
+            (false, false) => MIN_PUBLIC_VPN_IPV6_PREFIX,
         };
         if prefix.1 < minimum {
             return Err(ServiceError::Refused(
@@ -204,14 +219,11 @@ fn vpn_exclusions(
 }
 
 fn lan_entries(baseline: &LinuxTopology) -> Result<Vec<LanEntry>, ServiceError> {
-    let eligible = physical_links(baseline);
-    let entries: BTreeSet<_> = on_link_lan_routes(baseline, &eligible)
-        .filter(|route| route.flags & RTNH_F_UNAVAILABLE == 0)
-        .filter_map(|route| {
-            Some(LanEntry {
-                prefix: (route.destination.address, route.destination.length),
-                ifindex: route.output_interface?,
-            })
+    let entries: BTreeSet<_> = on_link_lan_routes(baseline)
+        .into_iter()
+        .map(|(address, length, ifindex)| LanEntry {
+            prefix: (address, length),
+            ifindex,
         })
         .collect();
     let prefixes: BTreeSet<_> = entries.iter().map(|entry| entry.prefix).collect();
@@ -221,10 +233,6 @@ fn lan_entries(baseline: &LinuxTopology) -> Result<Vec<LanEntry>, ServiceError> 
         ));
     }
     Ok(entries.into_iter().collect())
-}
-
-fn ipv6_link_local(address: IpAddr) -> bool {
-    matches!(address, IpAddr::V6(ip) if ip.segments()[0] & 0xffc0 == 0xfe80)
 }
 
 fn host(address: IpAddr) -> Prefix {

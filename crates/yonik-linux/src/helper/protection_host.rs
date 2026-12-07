@@ -12,6 +12,8 @@ use crate::{Cancellation, NetworkMonitor, NetworkStamp, NetworkWatch, read_topol
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeSet,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     num::NonZeroU64,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -33,6 +35,19 @@ const RTPROT_KERNEL: u8 = 2;
 pub(super) const ARPHRD_ETHER: u16 = 1;
 pub(super) const IFF_UP: u32 = 1;
 const IFF_LOOPBACK: u32 = 8;
+/// Маршрут без carrier (DEAD | LINKDOWN) трафик не несёт.
+const RTNH_F_UNAVAILABLE: u32 = 1 | 16;
+/// Непубличные диапазоны, внутри которых on-link сеть может быть LAN:
+/// RFC 1918, IPv4 link-local, ULA и IPv6 link-local. CGNAT 100.64/10 не
+/// входит: на uplink это сегмент провайдера, а не домашняя сеть.
+const LAN_RANGES: [(IpAddr, u8); 6] = [
+    (IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)), 8),
+    (IpAddr::V4(Ipv4Addr::new(172, 16, 0, 0)), 12),
+    (IpAddr::V4(Ipv4Addr::new(192, 168, 0, 0)), 16),
+    (IpAddr::V4(Ipv4Addr::new(169, 254, 0, 0)), 16),
+    (IpAddr::V6(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0)), 7),
+    (IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0)), 10),
+];
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -668,14 +683,11 @@ fn compile_protection(
         .find(|l| l.flags & IFF_LOOPBACK != 0)
         .ok_or(ServiceError::Unavailable)?
         .index;
-    let eligible = physical_links(topology);
-    let controls: Vec<_> = eligible.iter().copied().collect();
+    let controls: Vec<_> = physical_links(topology).into_iter().collect();
     let mut lan = Vec::new();
     if allow_lan {
-        for route in on_link_lan_routes(topology, &eligible) {
-            let index = route.output_interface.ok_or(ServiceError::Unavailable)?;
-            let prefix = IpPrefix::new(route.destination.address, route.destination.length)
-                .map_err(unavailable)?;
+        for (address, length, index) in on_link_lan_routes(topology) {
+            let prefix = IpPrefix::new(address, length).map_err(unavailable)?;
             lan.push(LanException::new(prefix, index).map_err(unavailable)?);
         }
     }
@@ -685,38 +697,88 @@ fn compile_protection(
 }
 /// UP-линки с Ethernet-заголовком, кроме loopback и туннелей другого VPN:
 /// физические uplink, Wi-Fi, мосты и veth.
-pub(super) fn physical_links(topology: &crate::LinuxTopology) -> std::collections::BTreeSet<u32> {
+pub(super) fn physical_links(topology: &crate::LinuxTopology) -> BTreeSet<u32> {
     topology
         .links
         .iter()
-        .filter(|l| {
-            l.flags & IFF_UP != 0
-                && l.flags & IFF_LOOPBACK == 0
-                && l.link_type == ARPHRD_ETHER
-                && !matches!(l.kind.as_deref(), Some(b"tun" | b"wireguard"))
-        })
+        .filter(|l| physical_link(l))
         .map(|l| l.index)
         .collect()
 }
-/// On-link сети LAN: маршруты ядра основной таблицы без шлюза через линки
-/// из `physical_links`. Blanket RFC1918 сюда не входит.
-pub(super) fn on_link_lan_routes<'a>(
-    topology: &'a crate::LinuxTopology,
-    eligible: &'a std::collections::BTreeSet<u32>,
-) -> impl Iterator<Item = &'a crate::LinuxRoute> + 'a {
-    topology.routes.iter().filter(|route| {
-        route.table == RT_TABLE_MAIN
-            && route.protocol == RTPROT_KERNEL
-            && route.kind == 1
-            && route.destination.length > 0
-            && route.gateway.is_none()
-            && route.multipath.is_empty()
-            && route.nexthop_id.is_none()
-            && (route.scope == RT_SCOPE_LINK || route.family == 10 && route.scope == 0)
-            && route
+fn physical_link(l: &crate::LinuxLink) -> bool {
+    l.flags & IFF_UP != 0
+        && l.flags & IFF_LOOPBACK == 0
+        && l.link_type == ARPHRD_ETHER
+        && !matches!(l.kind.as_deref(), Some(b"tun" | b"wireguard"))
+}
+/// On-link сети LAN `(адрес, длина, ifindex)`: маршруты ядра основной таблицы
+/// без шлюза и с carrier через линки из `physical_links`, кроме портов моста
+/// или bond (`master`). Blanket RFC1918 сюда не входит.
+///
+/// Сеть должна целиком лежать в `LAN_RANGES`: иначе DHCP-маска 128.0.0.0,
+/// RA с PIO 2000::/3 или публичный сегмент провайдера вывели бы трафик к
+/// интернету мимо туннеля (TunnelCrack LocalNet, CVE-2023-36672). Link-local
+/// IPv6 есть на каждом линке (в том числе veth контейнеров), поэтому
+/// учитывается только на линке с другой LAN-сетью.
+pub(super) fn on_link_lan_routes(topology: &crate::LinuxTopology) -> Vec<(IpAddr, u8, u32)> {
+    let eligible: BTreeSet<u32> = topology
+        .links
+        .iter()
+        .filter(|link| physical_link(link) && link.master.is_none())
+        .map(|link| link.index)
+        .collect();
+    let routes: BTreeSet<_> = topology
+        .routes
+        .iter()
+        .filter(|route| {
+            route.table == RT_TABLE_MAIN
+                && route.protocol == RTPROT_KERNEL
+                && route.kind == 1
+                && route.destination.length > 0
+                && route.gateway.is_none()
+                && route.multipath.is_empty()
+                && route.nexthop_id.is_none()
+                && route.flags & RTNH_F_UNAVAILABLE == 0
+                && (route.scope == RT_SCOPE_LINK || route.family == 10 && route.scope == 0)
+                && lan_range(route.destination.address, route.destination.length)
+        })
+        .filter_map(|route| {
+            let index = route
                 .output_interface
-                .is_some_and(|index| eligible.contains(&index))
+                .filter(|index| eligible.contains(index))?;
+            Some((route.destination.address, route.destination.length, index))
+        })
+        .collect();
+    let anchored: BTreeSet<u32> = routes
+        .iter()
+        .filter(|&&(address, _, _)| !ipv6_link_local(address))
+        .map(|&(_, _, index)| index)
+        .collect();
+    routes
+        .into_iter()
+        .filter(|&(address, _, index)| !ipv6_link_local(address) || anchored.contains(&index))
+        .collect()
+}
+/// Сеть `address/length` целиком лежит в одном из `LAN_RANGES`. Адрес может
+/// быть неканоническим: проверяются только биты диапазона.
+fn lan_range(address: IpAddr, length: u8) -> bool {
+    LAN_RANGES.iter().any(|&(range, range_length)| {
+        length >= range_length
+            && match (range, address) {
+                (IpAddr::V4(range), IpAddr::V4(address)) => {
+                    let mask = u32::MAX << (32 - u32::from(range_length));
+                    u32::from(address) & mask == u32::from(range)
+                }
+                (IpAddr::V6(range), IpAddr::V6(address)) => {
+                    let mask = u128::MAX << (128 - u32::from(range_length));
+                    u128::from(address) & mask == u128::from(range)
+                }
+                _ => false,
+            }
     })
+}
+pub(super) fn ipv6_link_local(address: IpAddr) -> bool {
+    matches!(address, IpAddr::V6(ip) if ip.segments()[0] & 0xffc0 == 0xfe80)
 }
 impl ProtectionHost for SystemProtectionHost {
     type Artifact = GuardArtifact;

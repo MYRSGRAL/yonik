@@ -61,7 +61,7 @@ polkit относит к его графической сессии, поэто�
 | `dns_route` | маршрут к системному DNS идёт не через допустимый линк |
 | `engine_config_rejected` | ядро прокси отвергло конфигурацию при проверке |
 | `dns_publication` | DNS туннеля или Fake DNS нельзя опубликовать в systemd-resolved: `~.` или нужные домены заняты глобально или другим VPN (без Fake DNS проверяется в Prepare и повторно при Apply) |
-| `local_exclusion_too_broad` | подсеть другого VPN шире /8 (IPv4) или /16 (IPv6) для исключения из TUN |
+| `local_exclusion_too_broad` | подсеть другого VPN для исключения из TUN шире /8 (IPv4) или /16 (IPv6), а с публичными адресами — шире /16 или /32 |
 | `local_exclusion_overlap` | подсеть другого VPN пересекает адреса TUN, fake-пулы, адрес прокси или DNS bootstrap |
 | `local_exclusion_limit` | исключений LAN или других VPN больше, чем допускают журнал, RPDB или nftables |
 

@@ -1499,7 +1499,14 @@ async fn local_exclusions_resume_cleanup_after_reopen() {
     ip(&["link", "set", "lo", "up"]);
     ip(&["link", "add", "exclusion-lan", "type", "dummy"]);
     ip(&["link", "set", "exclusion-lan", "up"]);
-    ip(&["-4", "addr", "add", "192.0.2.1/24", "dev", "exclusion-lan"]);
+    ip(&[
+        "-4",
+        "addr",
+        "add",
+        "192.168.66.1/24",
+        "dev",
+        "exclusion-lan",
+    ]);
     // L3 TUN другого VPN с подключённой очередью: без неё маршрут был бы linkdown.
     ip(&["tuntap", "add", "dev", "exclusionvpn", "mode", "tun"]);
     let _vpn_queue =

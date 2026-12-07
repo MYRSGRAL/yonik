@@ -1,3 +1,4 @@
+use super::super::super::physical_links;
 use super::*;
 use crate::{IpPrefix as NetworkPrefix, LinuxLink, LinuxRoute, NetworkNamespace};
 
@@ -121,6 +122,8 @@ fn lan_только_on_link_маршруты_физических_линков_�
     let baseline = topology(vec![
         route("192.168.1.0/24", ETH),
         route("192.168.1.0/24", WLAN),
+        route("fd00:1::/64", ETH),
+        // Глобальный /64 публичен: LocalNet не должен выводить его из TUN.
         route("2001:db8:1::/64", ETH),
         route("fe80::/64", ETH),
         route("fe80::/64", WLAN),
@@ -145,21 +148,21 @@ fn lan_только_on_link_маршруты_физических_линков_�
         plan.throw_prefixes(),
         [
             prefix("192.168.1.0/24"),
-            prefix("2001:db8:1::/64"),
+            prefix("fd00:1::/64"),
             prefix("fe80::/64")
         ]
     );
     // Link-local IPv6 привязан к линку: правила DNS для него не работают.
     assert_eq!(
         plan.lan_dns_prefixes(),
-        [prefix("192.168.1.0/24"), prefix("2001:db8:1::/64")]
+        [prefix("192.168.1.0/24"), prefix("fd00:1::/64")]
     );
     assert!(plan.private_routes().unwrap().is_empty());
     let exceptions = plan.lan_exceptions().unwrap();
     let expected = [
         ("192.168.1.0/24", ETH),
         ("192.168.1.0/24", WLAN),
-        ("2001:db8:1::/64", ETH),
+        ("fd00:1::/64", ETH),
         ("fe80::/64", ETH),
         ("fe80::/64", WLAN),
         ("224.0.0.251/32", ETH),
@@ -176,6 +179,117 @@ fn lan_только_on_link_маршруты_физических_линков_�
     let mut expected = expected.to_vec();
     expected.sort_unstable();
     assert_eq!(exceptions, expected);
+}
+
+fn lan_only(baseline: &LinuxTopology) -> Result<LocalExclusionPlan, ServiceError> {
+    LocalExclusionPlan::compute(
+        baseline,
+        LocalExclusions {
+            lan: true,
+            local_vpn: false,
+        },
+        &NO_RESERVED,
+    )
+}
+
+#[test]
+fn публичная_или_широкая_on_link_сеть_не_выходит_из_tun() {
+    // TunnelCrack LocalNet: DHCP-маска 128.0.0.0, точечная /20 на чужой
+    // сервис, публичный сегмент IPoE, rogue RA с PIO 2000::/3.
+    for cidr in [
+        "0.0.0.0/1",
+        "10.0.0.0/1",
+        "1.0.0.0/8",
+        "8.0.0.0/7",
+        "95.0.0.0/22",
+        "149.154.160.0/20",
+        "100.64.0.0/10",
+        "172.0.0.0/8",
+        "192.168.0.0/15",
+        "2000::/3",
+        "2001:db8:1::/64",
+        "fc00::/6",
+    ] {
+        let baseline = topology(vec![route(cidr, ETH), route("fe80::/64", ETH)]);
+        let plan = lan_only(&baseline).unwrap();
+        assert!(plan.is_empty(), "{cidr}");
+        assert!(plan.lan_exceptions().unwrap().is_empty(), "{cidr}");
+    }
+    let baseline = topology(vec![
+        route("192.168.1.0/24", ETH),
+        route("10.0.0.0/8", WLAN),
+        route("169.254.0.0/16", WLAN),
+        route("fd12:3456::/64", ETH),
+        route("fe80::/64", ETH),
+        route("95.0.0.0/22", ETH),
+        route("2000::/3", ETH),
+    ]);
+    assert_eq!(
+        lan_only(&baseline).unwrap().throw_prefixes(),
+        [
+            prefix("10.0.0.0/8"),
+            prefix("169.254.0.0/16"),
+            prefix("192.168.1.0/24"),
+            prefix("fd12:3456::/64"),
+            prefix("fe80::/64"),
+        ]
+    );
+}
+
+#[test]
+fn порты_моста_и_link_local_контейнеров_не_расходуют_бюджет() {
+    const VETH_FIRST: u32 = 100;
+    let host = |veths: u32| {
+        let mut routes = vec![
+            route("192.168.1.0/24", WLAN),
+            route("fe80::/64", WLAN),
+            route("172.17.0.0/16", DOCKER),
+            route("fe80::/64", DOCKER),
+        ];
+        let mut baseline = topology(Vec::new());
+        for index in VETH_FIRST..VETH_FIRST + veths {
+            let mut veth = link(
+                index,
+                &format!("veth{index}"),
+                ARPHRD_ETHER,
+                Some(b"veth"),
+                IFF_UP,
+            );
+            veth.master = Some(DOCKER);
+            baseline.links.push(veth);
+            routes.push(route("fe80::/64", index));
+        }
+        // veth без моста только с link-local тоже не LAN.
+        baseline.links.push(link(
+            VETH_FIRST - 1,
+            "vethlone",
+            ARPHRD_ETHER,
+            Some(b"veth"),
+            IFF_UP,
+        ));
+        routes.push(route("fe80::/64", VETH_FIRST - 1));
+        baseline.routes = routes;
+        baseline
+    };
+    let single = lan_only(&host(1)).unwrap().lan_exceptions().unwrap();
+    let baseline = host(25);
+    let plan = lan_only(&baseline).unwrap();
+    let exceptions = plan.lan_exceptions().unwrap();
+    assert_eq!(exceptions.len(), single.len());
+    // wlan0 и docker0: две сети, fe80 и две группы mDNS на каждом.
+    assert_eq!(exceptions.len(), 8);
+    // Пробная сборка из Prepare укладывается в лимит nftables.
+    super::super::session_block_policy(
+        LOOPBACK,
+        VETH_FIRST + 100,
+        physical_links(&baseline).into_iter().collect(),
+        plan.private_routes().unwrap(),
+        exceptions,
+        vec![],
+        vec![],
+        &super::super::DirectEgress::default(),
+    )
+    .unwrap();
 }
 
 #[test]
@@ -229,7 +343,17 @@ fn vpn_подсети_привязаны_к_своему_интерфейсу_и
 
 #[test]
 fn широкая_подсеть_vpn_отклоняется_с_причиной() {
-    for cidr in ["10.0.0.0/7", "64.0.0.0/2", "2000::/3", "fc00::/15"] {
+    for cidr in [
+        "10.0.0.0/7",
+        "64.0.0.0/2",
+        "2000::/3",
+        "fc00::/15",
+        // Публичные подсети VPN — только узкие (/16 и /32).
+        "1.0.0.0/8",
+        "8.8.0.0/15",
+        "2a02::/16",
+        "2001:db8::/31",
+    ] {
         let baseline = topology(vec![route(cidr, WG)]);
         assert_eq!(
             LocalExclusionPlan::compute(&baseline, BOTH, &NO_RESERVED),
@@ -237,7 +361,13 @@ fn широкая_подсеть_vpn_отклоняется_с_причиной(
             "{cidr}"
         );
     }
-    for cidr in ["10.0.0.0/8", "fc00::/16"] {
+    for cidr in [
+        "10.0.0.0/8",
+        "100.64.0.0/10",
+        "fc00::/16",
+        "8.8.0.0/16",
+        "2001:db8::/32",
+    ] {
         let baseline = topology(vec![route(cidr, WG)]);
         assert!(
             LocalExclusionPlan::compute(&baseline, BOTH, &NO_RESERVED).is_ok(),
@@ -376,15 +506,7 @@ async fn real_namespace_local_exclusions_capture_and_guard() {
     ip(&["link", "add", "lan0", "type", "dummy"]);
     ip(&["link", "set", "lan0", "up"]);
     ip(&["-4", "addr", "add", "192.168.77.1/24", "dev", "lan0"]);
-    ip(&[
-        "-6",
-        "addr",
-        "add",
-        "2001:db8:77::1/64",
-        "dev",
-        "lan0",
-        "nodad",
-    ]);
+    ip(&["-6", "addr", "add", "fd00:77::1/64", "dev", "lan0", "nodad"]);
     ip(&[
         "-4",
         "route",
@@ -443,7 +565,7 @@ async fn real_namespace_local_exclusions_capture_and_guard() {
     )
     .unwrap();
     let throw = exclusions.throw_prefixes();
-    for expected in ["10.77.0.0/16", "192.168.77.0/24", "2001:db8:77::/64"] {
+    for expected in ["10.77.0.0/16", "192.168.77.0/24", "fd00:77::/64"] {
         assert!(throw.contains(&prefix(expected)), "{expected}: {throw:?}");
     }
     let plan = plan
@@ -489,7 +611,7 @@ async fn real_namespace_local_exclusions_capture_and_guard() {
             tun_name
         );
         assert_eq!(
-            route_device(&["2001:db8:77::5", "ipproto", protocol, "dport", "53"]),
+            route_device(&["fd00:77::5", "ipproto", protocol, "dport", "53"]),
             tun_name
         );
         // Сокеты worker не возвращаются в собственный TUN.
@@ -506,7 +628,7 @@ async fn real_namespace_local_exclusions_capture_and_guard() {
             "lan0"
         );
     }
-    assert_eq!(route_device(&["2001:db8:77::5"]), "lan0");
+    assert_eq!(route_device(&["fd00:77::5"]), "lan0");
     assert_eq!(route_device(&["198.51.100.7"]), tun_name);
     assert_eq!(route_device(&["198.51.100.7", "mark", &mark]), "lan0");
 
@@ -548,7 +670,7 @@ async fn real_namespace_local_exclusions_capture_and_guard() {
     };
     // LAN открыт, но не DNS мимо TUN (сокет, привязанный к uplink).
     send("192.168.77.5", 9, None).unwrap();
-    send("2001:db8:77::5", 9, None).unwrap();
+    send("fd00:77::5", 9, None).unwrap();
     assert!(denied(send("192.168.77.5", 53, Some(lan0))));
     assert!(denied(send("192.168.77.5", 853, Some(lan0))));
     send("192.168.77.5", 9, Some(lan0)).unwrap();
