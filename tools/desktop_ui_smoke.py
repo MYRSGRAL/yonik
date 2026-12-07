@@ -15,7 +15,7 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from desktop_smoke import Fixture, read_trace
+from desktop_smoke import Fixture, no_system_bus, read_trace
 
 LOG = logging.getLogger("desktop-ui-smoke")
 
@@ -438,11 +438,10 @@ def execute(
         QT_QUICK_CONTROLS_STYLE="Basic",
         QT_FORCE_STDERR_LOGGING="1",
         QT_SCALE_FACTOR=scale,
-        # Без явной private-шины fixture системная шина не имеет сокета:
-        # Connect детерминированно не находит helper и не меняет сеть машины.
-        DBUS_SYSTEM_BUS_ADDRESS=system_bus
-        or os.environ.get("DBUS_SYSTEM_BUS_ADDRESS")
-        or f"unix:path={root / 'no-system-bus'}",
+        # Без явной private-шины fixture системная шина не имеет сокета даже при
+        # унаследованном DBUS_SYSTEM_BUS_ADDRESS: Connect детерминированно не
+        # находит helper и не меняет сеть машины.
+        DBUS_SYSTEM_BUS_ADDRESS=system_bus or no_system_bus(root),
     )
     command = [
         str(binary),
