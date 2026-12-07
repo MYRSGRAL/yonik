@@ -592,6 +592,41 @@ fn явное_отключение_снимает_блокировку_в_доч
     assert_eq!(effects(&helper, calls), ["Stop", "Unlock"]);
     drop(probe);
 
+    // 9. `stop` (например, «Отключить» в трее) во время State запуска
+    // отменяет его без остановки сессии, но сверка не теряется: State
+    // повторяется, и блокировка прошлого запуска всё равно видна.
+    helper.set_state(Some(State::RecoveryRequired));
+    helper.delay_next_state(Duration::from_secs(2));
+    let calls = helper.calls().len();
+    let probe = Probe::start(&directory);
+    probe.wait("готовность при State в полёте", &|v| {
+        v["ready"] == true
+    });
+    wait_call(&helper, calls, "State");
+    probe.send(json!({"command":"stop"}));
+    let previous = probe.wait(
+        "блокировка прошлого запуска после stop",
+        &|v| v["status"] == "RecoveryRequired" && v["system_busy"] == false,
+    );
+    assert_eq!(previous["network_lock"], "network_locked", "{previous}");
+    assert_eq!(previous["can_stop"], false, "{previous}");
+    let states = helper.calls()[calls..]
+        .iter()
+        .filter(|method| **method == "State")
+        .count();
+    assert_eq!(states, 2, "State повторён после отмены");
+    assert!(
+        effects(&helper, calls).is_empty(),
+        "stop без сессии ничего не меняет в сети"
+    );
+    let calls = helper.calls().len();
+    tray_disconnect(&probe);
+    probe.wait("разблокировано после повторного State", &disconnected);
+    assert_eq!(effects(&helper, calls), ["Unlock"]);
+    probe.host.shutdown();
+    assert!(probe.host.wait_closed(DEADLINE));
+    drop(probe);
+
     drop(stop_helper);
     helper_thread.join().expect("поток fake helper");
 }

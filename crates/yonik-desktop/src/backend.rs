@@ -4477,17 +4477,18 @@ async fn run(
     let mut priority_seen = Priority::default().generation;
     // ADR-018: блокировка, оставшаяся от прошлого запуска (сбой Unlock при
     // выходе, аварийное завершение GUI, потеря controller), видна сразу —
-    // read-only State при запуске. Автоподключение уже сверило State само.
+    // read-only State при запуске. Сверка считается выполненной, когда ответ
+    // helper получил State запуска или любая операция, дошедшая до helper
+    // (например, автоподключение). Пока её нет, State запуска повторяется:
+    // после `stop`, отменившего его, и после автоподключения, не дошедшего
+    // до helper (блокировка, отказ preflight, отмена).
+    let mut startup_state_pending = true;
     if startup_command.is_none() {
-        let mut probe = Flight::start(
-            system_session.take(),
-            Operation::State,
-            system_revision(&actor),
+        system_flight = Some(start_startup_probe(
+            &mut actor,
+            &mut system_session,
             control.generation.load(Ordering::SeqCst),
-            actor.event_log.clone(),
-        );
-        probe.startup_probe = true;
-        system_flight = Some(probe);
+        ));
     }
     let mut system_poll = tokio::time::interval(Duration::from_secs(2));
     let mut refreshing: Option<RefreshTask> = None;
@@ -4718,6 +4719,7 @@ async fn run(
             } } => {
                 if system_flight.as_ref().is_some_and(|flight| flight.startup_probe) {
                     system_flight = None;
+                    startup_state_pending = false;
                     system_poll.reset();
                     system_active = record_startup_probe(&mut actor.state, &mut system_session, result);
                     actor.state.can_stop = system_active || system_stop;
@@ -4736,6 +4738,7 @@ async fn run(
                             actor.state.system_tun_available = session.as_ref().is_some_and(SystemSession::system_tun_available);
                             // Без сессии Flight не дошёл до helper: Prepare не отправлялся.
                             let reached_helper = session.is_some();
+                            if reached_helper { startup_state_pending = false; }
                             system_session = session;
                             if !stale {
                                 if let Some(request_id) = flight.request_id {
@@ -5071,6 +5074,10 @@ async fn run(
                     if !matches!(validation, Ok(Ok(()))) {
                         actor.state.startup.attempt = "blocked";
                         actor.state.startup.error = Some(match validation { Ok(Err(error)) => error.key(), _ => "startup_timeout" });
+                        // Автоподключение не сверило State: вместо него State запуска.
+                        if startup_state_pending && system_flight.is_none() && !system_active {
+                            system_flight = Some(start_startup_probe(&mut actor, &mut system_session, control.generation.load(Ordering::SeqCst)));
+                        }
                         actor.emit(); continue;
                     }
                     actor.state.startup.attempt = "attempted";
@@ -5704,6 +5711,21 @@ async fn run(
             flight.disconnecting = true;
             system_flight = Some(flight);
             actor.state.system_busy = true;
+            actor.emit();
+        } else if startup_state_pending
+            && system_flight.is_none()
+            && !system_active
+            && !system_stop
+            && startup_command.is_none()
+            && !quitting
+        {
+            // State запуска отменён (`stop`) или автоподключение не дошло до
+            // helper: блокировка прошлого запуска иначе осталась бы невидимой.
+            system_flight = Some(start_startup_probe(
+                &mut actor,
+                &mut system_session,
+                control.generation.load(Ordering::SeqCst),
+            ));
             actor.emit();
         }
         if quitting {
@@ -7401,6 +7423,22 @@ fn cancel_startup_probe(flight: &mut Option<Flight>) {
         probe.cancel.send_replace(true);
         probe.task.abort();
     }
+}
+/// Read-only State запуска (ADR-018): уступает любой операции пользователя.
+fn start_startup_probe(
+    actor: &mut Actor,
+    session: &mut Option<SystemSession>,
+    generation: u64,
+) -> Flight {
+    let mut probe = Flight::start(
+        session.take(),
+        Operation::State,
+        system_revision(actor),
+        generation,
+        actor.event_log.clone(),
+    );
+    probe.startup_probe = true;
+    probe
 }
 type FlightResult = std::result::Result<
     (
