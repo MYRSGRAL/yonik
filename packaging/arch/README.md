@@ -6,7 +6,9 @@ SHA-256 получен скачиванием GitHub source archive, не выч
 Повторяемость здесь означает закреплённый вход и Cargo.lock; побитовая
 воспроизводимость двух независимых сборок ещё не доказана.
 
-Сборка без установки на host (из каталога с PKGBUILD):
+Сборка без установки на host (из каталога с PKGBUILD): штатный `makepkg`
+со стандартным `/etc/makepkg.conf`; Cargo target по умолчанию —
+`$srcdir/target`. На хосте разработчика target и параллелизм задаются снаружи:
 
 ```sh
 mkdir -p /var/tmp/codex-myrs/transient/yonik-arch-build
@@ -14,6 +16,13 @@ flock -s /var/tmp/codex-myrs/transient/yonik-arch-build env \
   CARGO_TARGET_DIR=/var/tmp/codex-myrs/transient/yonik-arch-build/target \
   CARGO_BUILD_JOBS=1 makepkg --cleanbuild
 ```
+
+Рецепт отключает makepkg LTO (`options=('!lto')`, Arch и CachyOS включают
+его по умолчанию). CXX-Qt собирает C++ через cc-rs с `CFLAGS`/`CXXFLAGS`
+makepkg, а финальную линковку делает rustc без LTO-плагина GCC: slim
+LTO-объекты дают undefined symbols. Если сборка всё же падает на линковке,
+проверить `readelf -SW` объектов из `$CARGO_TARGET_DIR/release/build/` на
+секции `.gnu.lto_`: значит, `-flto` приходит из окружения или makepkg.conf.
 
 Для переносимого архива использовать clean VM и generic x86-64 flags:
 пользовательский makepkg.conf с `-march=native` не подтверждает переносимость.
@@ -36,6 +45,11 @@ python -m unittest discover -s tools/tests -p test_arch_package.py
 доказывает подлинность ELF или работоспособность Qt. Recipe seal отклоняет
 любое изменение shell-рецепта; обновлять его только после независимого review.
 Это фиксированный разрешённый рецепт, а не попытка sandbox произвольного Bash.
+Seal считается по рецепту, где значения снимка (`pkgver`, `pkgrel`,
+`_revision`, `sha256sums`) заменены плейсхолдером; сами значения проверяются
+строгими форматами (`0.1.0.rYYYYMMDD`, число, 40 hex, ровно один 64 hex), и
+каждое присваивается ровно одной строкой. Поэтому bump ревизии не требует
+нового seal, а любая иная правка рецепта требует.
 
 У пакета нет install/uninstall hooks, он не включает/запускает units. D-Bus
 активация после установки возможна при явном обращении клиента. Поставляются

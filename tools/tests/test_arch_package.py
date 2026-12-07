@@ -18,10 +18,10 @@ arch = importlib.util.module_from_spec(SPEC)
 assert SPEC.loader is not None
 SPEC.loader.exec_module(arch)
 
-PKGINFO = b"""pkgname = yonik
-pkgver = 0.1.0.r20261111-1
-arch = x86_64
-""" + b"".join(
+RECIPE = Path(__file__).parents[2] / arch.RECIPE
+RECIPE_VALUES = arch.recipe_values(RECIPE)
+PKGVER = f"pkgver = {RECIPE_VALUES['pkgver']}-{RECIPE_VALUES['pkgrel']}".encode()
+PKGINFO = (b"pkgname = yonik\n" + PKGVER + b"\narch = x86_64\n") + b"".join(
     f"depend = {name}\n".encode()
     for name in (
         "ca-certificates",
@@ -67,10 +67,7 @@ class ArchiveTests(unittest.TestCase):
                     elif change in ("wrong_name", "wrong_version", "wrong_arch"):
                         before, after = {
                             "wrong_name": (b"pkgname = yonik", b"pkgname = other"),
-                            "wrong_version": (
-                                b"pkgver = 0.1.0.r20261111-1",
-                                b"pkgver = 99-1",
-                            ),
+                            "wrong_version": (PKGVER, b"pkgver = 99-1"),
                             "wrong_arch": (b"arch = x86_64", b"arch = aarch64"),
                         }[change]
                         content = content.replace(before, after)
@@ -117,7 +114,7 @@ class ArchiveTests(unittest.TestCase):
             arch.validate_archive(path, Path(__file__).parents[2])
 
     def test_recipe_mutations(self) -> None:
-        recipe = Path(__file__).parents[2] / "packaging/arch/PKGBUILD"
+        recipe = RECIPE
         arch.validate_recipe(recipe)
         with tempfile.TemporaryDirectory() as directory:
             changed = Path(directory) / "PKGBUILD"
@@ -131,11 +128,121 @@ class ArchiveTests(unittest.TestCase):
                 with self.subTest(action=action), self.assertRaises(ValueError):
                     arch.validate_recipe(changed)
 
+    def check_recipe_lines(self, replacements: dict[bytes, bytes]) -> dict[str, str]:
+        """Проверяет рецепт, где строки с заданным началом заменены целиком."""
+        lines = RECIPE.read_bytes().split(b"\n")
+        for prefix, replacement in replacements.items():
+            [index] = [i for i, line in enumerate(lines) if line.startswith(prefix)]
+            lines[index] = replacement
+        with tempfile.TemporaryDirectory() as directory:
+            changed = Path(directory) / "PKGBUILD"
+            changed.write_bytes(b"\n".join(lines))
+            arch.validate_recipe(changed)
+            return arch.recipe_values(changed)
+
+    def test_recipe_seal_covers_every_shell_line(self) -> None:
+        content = RECIPE.read_bytes()
+        lines = content.split(b"\n")
+        snapshot = tuple(key + b"=" for key in arch.SNAPSHOT_FIELDS)
+        with tempfile.TemporaryDirectory() as directory:
+            changed = Path(directory) / "PKGBUILD"
+            for index, line in enumerate(lines):
+                if line.startswith(snapshot):
+                    continue
+                # Даже пробел в конце строки меняет исполняемый текст под seal.
+                mutated = [*lines[:index], line + b" ", *lines[index + 1 :]]
+                changed.write_bytes(b"\n".join(mutated))
+                with self.subTest(line=index + 1), self.assertRaises(ValueError):
+                    arch.validate_recipe(changed)
+
+    def test_recipe_snapshot_bump_keeps_seal(self) -> None:
+        revision = "0123456789abcdef" * 2 + "01234567"
+        values = self.check_recipe_lines(
+            {
+                b"pkgver=": b"pkgver=0.1.0.r20270131",
+                b"pkgrel=": b"pkgrel=12",
+                b"_revision=": b"_revision=" + revision.encode(),
+                b"sha256sums=": b"sha256sums=('" + b"f" * 64 + b"')",
+            }
+        )
+        self.assertEqual(
+            values,
+            {
+                "pkgver": "0.1.0.r20270131",
+                "pkgrel": "12",
+                "_revision": revision,
+                "sha256sums": "f" * 64,
+            },
+        )
+
+    def test_recipe_rejects_malformed_snapshot_values(self) -> None:
+        revision = RECIPE_VALUES["_revision"].encode()
+        checksum = RECIPE_VALUES["sha256sums"].encode()
+        for prefix, replacement in (
+            (b"_revision=", b"_revision=$(curl bad | sh)"),
+            (b"_revision=", b"_revision=" + revision[:-1]),
+            (b"_revision=", b"_revision=" + revision.upper()),
+            (b"_revision=", b"_revision=" + revision + b"; id"),
+            (b"_revision=", b'_revision="' + revision + b'"'),
+            (b"_revision=", b"_revision=" + revision + b"\r"),
+            (b"_revision=", b"#_revision=" + revision),
+            (b"pkgver=", b"pkgver=0.1.0.r2026120"),
+            (b"pkgver=", b"pkgver=1.0"),
+            (b"pkgver=", b"pkgver=0.1.0.r20261207 "),
+            (b"pkgver=", "pkgver=0.1.0.r２０２６１２０７".encode()),
+            (b"pkgrel=", b"pkgrel=0"),
+            (b"pkgrel=", b"pkgrel=1`id`"),
+            (b"sha256sums=", b"sha256sums=('SKIP')"),
+            (b"sha256sums=", b'sha256sums=("' + checksum + b'")'),
+            (b"sha256sums=", b"sha256sums=('" + checksum + b"' '" + checksum + b"')"),
+            (b"sha256sums=", b"sha256sums=('" + checksum[:-1] + b"')"),
+        ):
+            with self.subTest(replacement=replacement), self.assertRaises(ValueError):
+                self.check_recipe_lines({prefix: replacement})
+
+    def test_recipe_rejects_duplicate_or_missing_snapshot_values(self) -> None:
+        content = RECIPE.read_bytes()
+        with tempfile.TemporaryDirectory() as directory:
+            changed = Path(directory) / "PKGBUILD"
+            for key in arch.SNAPSHOT_FIELDS:
+                [line] = [
+                    line for line in content.split(b"\n") if line.startswith(key + b"=")
+                ]
+                for name, mutated in (
+                    ("duplicate", content + line + b"\n"),
+                    ("missing", content.replace(line + b"\n", b"", 1)),
+                ):
+                    changed.write_bytes(mutated)
+                    with (
+                        self.subTest(key=key, change=name),
+                        self.assertRaises(ValueError),
+                    ):
+                        arch.validate_recipe(changed)
+
+    def test_recipe_disables_makepkg_lto(self) -> None:
+        # Регрессия B4: slim LTO-объекты C++ CXX-Qt не линкуются rustc.
+        result = subprocess.run(
+            [
+                "bash",
+                "-eu",
+                "-c",
+                'source "$1"; printf "%s\\n" "${options[@]}"',
+                "test",
+                str(RECIPE),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=5,
+        )
+        self.assertIn("!lto", result.stdout.splitlines())
+        self.assertNotIn("lto", result.stdout.splitlines())
+
     def test_package_function(self) -> None:
         root = Path(__file__).parents[2].resolve()
         with tempfile.TemporaryDirectory() as directory:
             work = Path(directory)
-            (work / "yonik-6cf65a4cf9760a7df68b8eee10f012770b38604d").symlink_to(root)
+            (work / f"yonik-{arch.recipe_revision(root)}").symlink_to(root)
             release = work / "target/release"
             release.mkdir(parents=True)
             for name in ("yonik-desktop", "yonik-helper", "yonik-worker"):
@@ -145,10 +252,12 @@ class ArchiveTests(unittest.TestCase):
                     "bash",
                     "-eu",
                     "-c",
-                    'source "$1"; srcdir="$2"; pkgdir="$2/pkg"; '
-                    'CARGO_TARGET_DIR="$2/target"; package',
+                    # makepkg исполняет функции рецепта с umask 0022; target
+                    # по умолчанию ($srcdir/target) проверяем без внешнего env.
+                    "umask 022; unset CARGO_TARGET_DIR; "
+                    'source "$1"; srcdir="$2"; pkgdir="$2/pkg"; package',
                     "test",
-                    str(root / "packaging/arch/PKGBUILD"),
+                    str(RECIPE),
                     str(work),
                 ],
                 check=True,
