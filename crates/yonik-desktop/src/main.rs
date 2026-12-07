@@ -19,7 +19,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok_or("Не задан домашний каталог данных")?
         // Старый каталог сохраняет доступ к зашифрованной БД после ребрендинга.
         .join("tofu");
-    let mut engine_dir = None;
     let mut explicit_data_dir = false;
     let mut smoke_test = false;
     let mut start_hidden = false;
@@ -50,10 +49,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     arguments.next().ok_or("Не задан --smoke-screenshot")?,
                 ));
             }
+            // Legacy: пункты меню прежних версий передают каталог ядер снятого
+            // локального прокси. Ядро выбирает helper из системного реестра,
+            // поэтому значение принимается для совместимости и не используется.
             Some("--engine-dir") => {
-                engine_dir = Some(PathBuf::from(
-                    arguments.next().ok_or("Не задан --engine-dir")?,
-                ));
+                arguments.next().ok_or("Не задан --engine-dir")?;
             }
             _ => return Err("Неизвестный параметр командной строки".into()),
         }
@@ -70,8 +70,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .mode(0o700)
         .create(&data_dir)?;
     let data_dir = std::fs::canonicalize(data_dir)?;
-    let engine_dir = engine_dir.unwrap_or_else(|| data_dir.join("engines"));
-    let mut config = HostConfig::new(data_dir.clone(), engine_dir).with_start_hidden(start_hidden);
+    let mut config =
+        HostConfig::new(data_dir.clone(), data_dir.join("engines")).with_start_hidden(start_hidden);
     if smoke_test {
         let mut key = zeroize::Zeroizing::new([0_u8; 32]);
         getrandom::getrandom(key.as_mut()).map_err(|_| "Не удалось создать тестовый ключ")?;

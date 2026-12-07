@@ -58,6 +58,9 @@ use zeroize::Zeroizing;
 #[derive(Clone)]
 pub struct HostConfig {
     data_dir: PathBuf,
+    /// Legacy: каталог ядер снятого локального прокси. Desktop его не читает —
+    /// ядро выбирает helper из системного реестра (ADR-011); параметр остаётся
+    /// ради совместимости API тестов, примеров и флага `--engine-dir`.
     engine_dir: PathBuf,
     ephemeral_key: Option<Zeroizing<[u8; 32]>>,
     system_subscription_policy: bool,
@@ -198,6 +201,7 @@ impl HostConfig {
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
     }
+    /// Legacy-значение без потребителей в desktop; см. поле `engine_dir`.
     pub fn engine_dir(&self) -> &Path {
         &self.engine_dir
     }
