@@ -1734,11 +1734,42 @@ fn system_config_without_fake_dns_resolves_application_dns_in_the_tunnel() {
         yonik_engine::SystemTun::new(1, 1500, 99, vec!["198.18.0.1/30".parse().unwrap()]).unwrap();
     let port = std::num::NonZeroU16::new(10808).unwrap();
     let probe = std::num::NonZeroU16::new(10809).unwrap();
-    let policy = yonik_engine::policy_wire::SystemPolicy::parse(&ru_direct_wire(true)).unwrap();
+    // RU Direct с LAN и сохранённой сетью отключённого VPN (его resolver
+    // 10.8.0.1): перехват обязан встать ниже её Block и выше любого Direct.
+    const VPN_NETWORK: &str = "10.8.0.0/24";
+    const LAN_NETWORK: &str = "192.168.1.0/24";
+    let mut wire: serde_json::Value = serde_json::from_str(&ru_direct_wire(true)).unwrap();
+    wire["lan"] = serde_json::json!([LAN_NETWORK]);
+    wire["private_networks"] =
+        serde_json::json!([{"cidr": VPN_NETWORK, "vpn": 1, "available": false}]);
+    let policy = yonik_engine::policy_wire::SystemPolicy::parse(&wire.to_string()).unwrap();
     for engine in [Engine::Xray, Engine::SingBox] {
         let routing = match engine {
             Engine::Xray => "routing",
             Engine::SingBox => "route",
+        };
+        let cidrs = |rule: &serde_json::Value| match engine {
+            Engine::Xray => rule["ip"].clone(),
+            Engine::SingBox => rule["ip_cidr"].clone(),
+        };
+        let is_direct = |rule: &serde_json::Value| match engine {
+            Engine::Xray => rule["outboundTag"] == "direct",
+            Engine::SingBox => rule["outbound"] == "direct",
+        };
+        let is_block = |rule: &serde_json::Value| match engine {
+            Engine::Xray => rule["outboundTag"] == "block",
+            Engine::SingBox => rule["action"] == "reject",
+        };
+        let is_hijack = |rule: &serde_json::Value| match engine {
+            Engine::Xray => {
+                rule["inboundTag"] == serde_json::json!(["system-tun"])
+                    && rule["port"] == "53"
+                    && rule["outboundTag"] == "dns-out"
+            }
+            Engine::SingBox => {
+                rule["inbound"] == serde_json::json!(["system-tun"])
+                    && rule["action"] == "hijack-dns"
+            }
         };
         let policy_config = || {
             yonik_engine::compile_system_policy(server, engine, port, probe, policy.policy(), &tun)
@@ -1767,21 +1798,67 @@ fn system_config_without_fake_dns_resolves_application_dns_in_the_tunnel() {
                 super::compile_without_fake_dns(compile, policy, None, &egress)
                     .unwrap_or_else(|error| panic!("{engine:?} {name}: {error:?}")),
             );
-            // Перехват порта 53 стоит выше RU Direct, LAN и действия по умолчанию.
-            let first = &value[routing]["rules"][0];
-            match engine {
+            let rules = value[routing]["rules"].as_array().unwrap();
+            let hijacks: Vec<usize> = rules
+                .iter()
+                .enumerate()
+                .filter(|(_, rule)| is_hijack(rule))
+                .map(|(index, _)| index)
+                .collect();
+            assert_eq!(hijacks.len(), 1, "{engine:?} {name}: {rules:?}");
+            let hijack = hijacks[0];
+            // Блок перехвата: у Xray за ним выход DNS-модуля в proxy, у
+            // sing-box перед ним sniffing DNS на порту 53.
+            let (start, end) = match engine {
                 Engine::Xray => {
-                    assert_eq!(first["inboundTag"], serde_json::json!(["system-tun"]));
-                    assert_eq!(first["port"], "53");
-                    assert_eq!(first["outboundTag"], "dns-out");
+                    assert_eq!(
+                        rules[hijack + 1],
+                        serde_json::json!({"type":"field","inboundTag":["tunnel-dns"],
+                            "outboundTag":"proxy"}),
+                        "{name}"
+                    );
                     assert_eq!(value["dns"]["queryStrategy"], "UseIPv4");
+                    (hijack, hijack + 1)
                 }
                 Engine::SingBox => {
-                    assert_eq!(first["inbound"], serde_json::json!(["system-tun"]));
-                    assert_eq!(first["action"], "hijack-dns");
+                    let sniff = &rules[hijack - 1];
+                    assert_eq!(sniff["inbound"], serde_json::json!(["system-tun"]));
+                    assert_eq!(sniff["action"], "sniff", "{name}");
                     assert_eq!(value["dns"]["servers"][0]["detour"], "proxy");
+                    (hijack - 1, hijack)
                 }
+            };
+            // Ни один Direct (LAN, RU Direct, действие по умолчанию) не стоит
+            // выше перехвата, иначе DNS приложений ушёл бы мимо туннеля.
+            assert!(
+                rules[..start].iter().all(|rule| !is_direct(rule)),
+                "{engine:?} {name}: {rules:?}"
+            );
+            if policy.is_none() {
+                // Без политики приватных Block нет: перехват встаёт первым.
+                assert_eq!(start, 0, "{engine:?} {name}");
+                continue;
             }
+            let position = |matches: &dyn Fn(&serde_json::Value) -> bool| {
+                rules
+                    .iter()
+                    .position(matches)
+                    .unwrap_or_else(|| panic!("{engine:?} {name}: {rules:?}"))
+            };
+            // Запрос к resolver отключённого VPN блокируется (fail-closed), а
+            // не уходит публичному резолверу через перехват.
+            let private_block =
+                position(&|rule| is_block(rule) && cidrs(rule) == serde_json::json!([VPN_NETWORK]));
+            assert!(private_block < start, "{engine:?} {name}: {rules:?}");
+            let lan = position(&|rule| {
+                is_direct(rule)
+                    && cidrs(rule)
+                        .as_array()
+                        .is_some_and(|cidrs| cidrs.iter().any(|cidr| cidr == LAN_NETWORK))
+            });
+            let ru_direct = position(&|rule| is_direct(rule) && *rule != rules[lan]);
+            assert!(end < lan, "{engine:?} {name}: {rules:?}");
+            assert!(lan < ru_direct, "{engine:?} {name}: {rules:?}");
         }
         // Конфиг bundle закреплён дайджестами клиента и не меняется.
         for egress in [DirectEgress::default(), public()] {
