@@ -355,12 +355,10 @@ fn p07_closed_v2_preserves_disabled_and_rejects_enabled_before_witness() {
             .len(),
         1
     );
-    assert!(draft.system_policy().is_ok());
+    // Выключенное правило не мешает активации, включённое называет селектор.
+    assert_eq!(draft.policy().unwrap().unsupported_selector(), None);
     let enabled = Draft::parse(&raw.replace("false", "true")).unwrap();
-    assert!(matches!(
-        enabled.system_policy(),
-        Err(yonik_engine::policy_input::PolicyInputError::UnsupportedSelector(41))
-    ));
+    assert_eq!(enabled.policy().unwrap().unsupported_selector(), Some(41));
     assert_eq!(
         enabled.explain("1.1.1.1").unwrap()["reason"],
         "unsupported_selector"
@@ -488,11 +486,10 @@ fn p07_bounds_and_v2_required_field() {
         ),
     };
     let mut draft = Draft {
-        ru_direct: None,
-        local_vpn_direct: false,
         version: 2,
         rules: vec![rule.clone()],
         default_action: "direct".into(),
+        ..Draft::default()
     };
     assert!(draft.policy().is_ok());
     draft.rules[0]
@@ -568,22 +565,127 @@ fn транспорт_v3_редактор_roundtrip_и_отказ_активац
     let mut rule = draft.rules[0].clone();
     rule.domains = vec!["other.example".into()];
     draft.put(rule, false).unwrap();
-    let wire = draft.system_policy().unwrap();
-    assert!(
-        wire.policy().user_rules[0]
-            .conditions
-            .transport
-            .constrained()
-    );
+    let policy = draft.policy().unwrap();
+    assert!(policy.user_rules[0].conditions.transport.constrained());
+    assert_eq!(policy.unsupported_transport(), None);
     let after = Draft::parse(&draft.json()).unwrap();
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&after.json()).unwrap()["rules"][0]["transport"],
         before["rules"][0]["transport"]
     );
     draft.rules[0].enabled = true;
-    assert!(matches!(
-        draft.system_policy(),
-        Err(yonik_engine::policy_input::PolicyInputError::UnsupportedTransport(1))
-    ));
+    assert_eq!(draft.policy().unwrap().unsupported_transport(), Some(1));
     assert!(Draft::parse(&raw.replace("\"version\":3", "\"version\":2")).is_err());
+}
+
+#[test]
+fn режим_старого_черновика_сохраняет_его_поведение() {
+    use yonik_desktop::editor::{PresetReference, RoutingMode};
+    let parse = |enabled: &str| {
+        Draft::parse(&format!(
+            r#"{{"version":1,"rules":[{{"id":1,"enabled":{enabled},"executables":[],"domains":["example.org"],"destinations":[],"action":"direct"}}],"default_action":"proxy"}}"#
+        ))
+        .expect("черновик")
+    };
+    // Пустой черновик и выключенные правила отправляли всё в прокси.
+    assert_eq!(Draft::default().effective_mode(), RoutingMode::All);
+    assert_eq!(parse("false").effective_mode(), RoutingMode::All);
+    // Включённое правило, RU Direct, сети VPN или другой «Остальной трафик» —
+    // «По правилам».
+    assert_eq!(parse("true").effective_mode(), RoutingMode::Rules);
+    let mut draft = Draft {
+        ru_direct: Some(PresetReference {
+            snapshot: "a".repeat(64),
+            enabled: true,
+        }),
+        ..Draft::default()
+    };
+    assert_eq!(draft.effective_mode(), RoutingMode::Rules);
+    assert!(draft.active_preset().is_some());
+    draft.ru_direct.as_mut().expect("ссылка").enabled = false;
+    assert_eq!(draft.effective_mode(), RoutingMode::All);
+    let draft = Draft {
+        local_vpn_direct: true,
+        ..Draft::default()
+    };
+    assert_eq!(draft.effective_mode(), RoutingMode::Rules);
+    let mut draft = Draft {
+        default_action: "direct".into(),
+        ..Draft::default()
+    };
+    assert_eq!(draft.effective_mode(), RoutingMode::Rules);
+    // Явный выбор сильнее вывода; LAN без выбора включена.
+    draft.mode = Some(RoutingMode::All);
+    assert_eq!(draft.effective_mode(), RoutingMode::All);
+    assert!(Draft::default().effective_lan());
+}
+
+#[test]
+fn черновик_без_выбора_пишется_без_новых_полей() {
+    let raw = r#"{"version":1,"rules":[],"default_action":"proxy","ru_direct":null}"#;
+    let draft = Draft::parse(raw).expect("черновик");
+    assert_eq!(draft.json(), raw);
+    assert_eq!(draft.mode, None);
+    assert_eq!(draft.lan_direct, None);
+    let mut chosen = draft.clone();
+    chosen.mode = Some(yonik_desktop::editor::RoutingMode::All);
+    chosen.lan_direct = Some(false);
+    let value: serde_json::Value = serde_json::from_str(&chosen.json()).expect("JSON");
+    assert_eq!(value["mode"], "all");
+    assert_eq!(value["lan_direct"], false);
+    assert_eq!(
+        Draft::parse(&chosen.json()).expect("roundtrip").json(),
+        chosen.json()
+    );
+    let unknown = raw.replace("\"ru_direct\"", "\"mode\":\"global\",\"ru_direct\"");
+    assert!(Draft::parse(&unknown).is_err());
+}
+
+#[test]
+fn новая_установка_по_правилам_с_ru_direct_и_исключениями() {
+    use yonik_desktop::editor::RoutingMode;
+    let snapshot = "c".repeat(64);
+    let draft = Draft::new_install(&snapshot);
+    assert_eq!(draft.effective_mode(), RoutingMode::Rules);
+    assert!(draft.effective_lan() && draft.local_vpn_direct);
+    let reference = draft.active_preset().expect("RU Direct");
+    assert!(reference.enabled && reference.snapshot == snapshot);
+    assert_eq!(draft.default_action, "proxy");
+    assert!(draft.rules.is_empty());
+    assert!(Draft::parse(&draft.json()).is_ok());
+    // «Всё через VPN» не применяет список, но не стирает ссылку.
+    let mut all = draft.clone();
+    all.mode = Some(RoutingMode::All);
+    assert!(all.active_preset().is_none());
+    assert!(all.ru_direct_enabled());
+}
+
+#[test]
+fn адрес_возможного_исключения_не_объясняется_политикой() {
+    let mut draft = Draft::default();
+    for address in [
+        "192.168.1.10",
+        "10.1.2.3",
+        "100.64.0.1",
+        "169.254.1.1",
+        "fd00::1",
+        "fe80::1",
+    ] {
+        assert_eq!(
+            draft.explain(address).expect("IP")["reason"],
+            "helper_exclusion",
+            "{address}"
+        );
+    }
+    assert_eq!(draft.explain("8.8.8.8").expect("IP")["origin"], "Default");
+    draft.lan_direct = Some(false);
+    assert_eq!(
+        draft.explain("192.168.1.10").expect("IP")["origin"],
+        "Default"
+    );
+    draft.local_vpn_direct = true;
+    assert_eq!(
+        draft.explain("10.1.2.3").expect("IP")["reason"],
+        "helper_exclusion"
+    );
 }
