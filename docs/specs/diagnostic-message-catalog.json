@@ -171,6 +171,14 @@
       "retryable": false
     },
     {
+      "code": "PROFILE_REMOVED",
+      "message_key": "profile_removed",
+      "ru": "Выбранного сервера больше нет в обновлённой подписке. Выберите другой сервер.",
+      "en": "The selected server is no longer in the updated subscription. Choose another server.",
+      "stage": "operation",
+      "retryable": false
+    },
+    {
       "code": "PROFILE_UNAVAILABLE",
       "message_key": "profile_unavailable",
       "ru": "Профиль недоступен или список изменился. Выберите профиль заново.",

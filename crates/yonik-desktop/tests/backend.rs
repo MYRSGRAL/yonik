@@ -1488,6 +1488,78 @@ fn scheduled_clean_import_requires_review_before_commit_or_discard() {
     }
 }
 
+/// Плановое обновление с полным профилем Xray (всегда с отчётом) при окне в
+/// трее: автоматический approve и discard выбор и `can_connect` сохраняют,
+/// исчезнувший профиль снимает выбор с названной причиной.
+#[test]
+fn scheduled_review_in_tray_keeps_selected_profile() {
+    let profile = |remarks: &str, address: &str| {
+        json!([{"remarks":remarks,"outbounds":[{
+            "tag":"proxy", "protocol":"vless", "settings":{"vnext":[{
+                "address":address, "port":443,
+                "users":[{"id":"11111111-1111-4111-8111-111111111111","encryption":"none"}]
+            }]}, "streamSettings":{"network":"tcp","security":"tls",
+                "tlsSettings":{"serverName":address,"enableSessionResumption":false}}
+        }, {"tag":"direct","protocol":"freedom"}]}])
+        .to_string()
+    };
+    let first = profile("JSON-сервер", "example.invalid");
+    for (approve, second, kept) in [
+        (true, first.clone(), true),
+        (false, first.clone(), true),
+        (true, profile("Другой", "other.invalid"), false),
+    ] {
+        let dir = Directory::new();
+        let (url, server) = fixture(vec![first.clone(), second]);
+        let mut seed = Harness::new(dir.config());
+        seed.wait(|v| v["ready"] == true);
+        seed.send(json!({"command":"import_source","name":"JSON","url":url,"local_exception":true,"route":"direct"}));
+        seed.wait(|v| v["pending"]["native_json"] == true && v["busy"] == false);
+        seed.send(json!({"command":"approve_refresh"}));
+        seed.wait(|v| v["total"] == 1 && v["pending"].is_null());
+        seed.close();
+        сделать_overdue(&dir);
+        // Окно свёрнуто в трей: subscription_visibility не отправляется.
+        let mut app = Harness::new(dir.config());
+        let loaded = app.wait(|v| v["ready"] == true && v["total"] == 1);
+        let id = loaded["profiles"][0]["id"].clone();
+        app.send(
+            json!({"command":"select_catalog","kind":"xray","id":id,"page":loaded["catalog_page"]}),
+        );
+        let selected = app.wait(|v| v["selected_profile"] == id && v["can_connect"] == true);
+        assert_eq!(selected["selected_kind"], "xray_servers");
+        app.host
+            .set_subscription_policy(yonik_linux::SubscriptionPolicy {
+                online: true,
+                ..Default::default()
+            })
+            .expect("доверенный тестовый policy provider");
+        let review = app.wait(|v| v["pending"].is_object());
+        assert_eq!(review["selected_profile"], id);
+        assert_eq!(review["source_id"], loaded["source_id"]);
+        app.send(json!({"command": if approve {"approve_refresh"} else {"discard_refresh"}}));
+        let done = app.wait(|v| {
+            v["pending"].is_null()
+                && v["busy"] == false
+                && (v["can_connect"] == true || !v["connect_blocker"].is_null())
+                && v["connect_blocker"]["code"] != "review_required"
+        });
+        assert!(done["error"].is_null(), "{done}");
+        if kept {
+            assert_eq!(done["selected_profile"], id);
+            assert_eq!(done["can_connect"], true);
+        } else {
+            assert!(done["selected_profile"].is_null());
+            assert_eq!(
+                done["connect_blocker"],
+                json!({"code":"profile_removed","target":"servers"})
+            );
+        }
+        app.close();
+        server.join().expect("loopback fixture");
+    }
+}
+
 #[test]
 fn scheduled_delete_and_shutdown_acknowledge_held_fetch() {
     for action in ["shutdown", "delete", "hwid"] {

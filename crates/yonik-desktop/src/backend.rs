@@ -1975,6 +1975,10 @@ struct Actor {
     selected_native_token: Option<yonik_linux::CatalogSelection>,
     catalog_selections: Vec<(CatalogKind, i64, yonik_linux::CatalogSelection)>,
     catalog_coordinates: Option<(i64, i64, i64, i64)>,
+    /// Выбранный профиль исчез из подписки при её обновлении: вместо общего
+    /// «выберите профиль» Connect называет причину. Снимается любым
+    /// следующим сбросом выбора.
+    selection_removed: bool,
     pending: Option<Box<PendingRefresh>>,
     network: Option<NetworkWatch>,
 }
@@ -2445,7 +2449,11 @@ impl Actor {
         }
         if self.selected.is_none() {
             let Some(profile) = self.selected_native.as_ref() else {
-                return Some(ConnectBlocker::ProfileRequired);
+                return Some(if self.selection_removed {
+                    ConnectBlocker::ProfileRemoved
+                } else {
+                    ConnectBlocker::ProfileRequired
+                });
             };
             if self.selected_native_token.is_none() || Some(profile.source_id) != state.source_id {
                 return Some(ConnectBlocker::ProfileUnavailable);
@@ -2688,6 +2696,7 @@ impl Actor {
             .ok_or_else(|| DesktopError("profile_unavailable").into())
     }
     fn clear_selection(&mut self) {
+        self.selection_removed = false;
         self.selected = None;
         self.selected_native = None;
         self.selected_native_token = None;
@@ -2697,6 +2706,98 @@ impl Actor {
         self.state.selected_profile = None;
         self.state.selected_name = None;
         self.state.tcp_result = None;
+    }
+    /// Обновление подписки `source` записано: каталог перечитывается, а выбор
+    /// сохраняется, пока выбранный профиль остался в подписке. Профиль ищется
+    /// по устойчивой идентичности, как цель автоподключения (ADR-016), и
+    /// привязывается к новому снимку. Исчезнувший профиль снимает выбор с
+    /// явной причиной `profile_removed`. Выбор в другом источнике новый снимок
+    /// не затрагивает.
+    async fn page_keeping_selection(
+        &mut self,
+        target: Option<crate::startup_policy::Target>,
+        source: i64,
+    ) -> SourceResult<()> {
+        use crate::startup_policy::ProfileKind;
+        self.page().await?;
+        let Some(target) = target
+            .filter(|target| target.source_id == source && self.state.source_id == Some(source))
+        else {
+            return Ok(());
+        };
+        if self.selected_target().as_ref() == Some(&target) {
+            return Ok(());
+        }
+        let found = match target.kind {
+            ProfileKind::Server => match self
+                .service()
+                .select_profile(target.profile_id, self.state.revision)
+                .await
+            {
+                Ok(profile)
+                    if profile.profile.source_id == source
+                        && profile.snapshot_revision == self.state.revision =>
+                {
+                    self.clear_selection();
+                    self.state.selected_kind = Some("server");
+                    self.state.selected_profile = Some(target.profile_id);
+                    self.state.selected_name = Some(profile.profile.name.clone());
+                    self.selected = Some(profile);
+                    true
+                }
+                Ok(_)
+                | Err(
+                    SubscriptionError::NotFound
+                    | SubscriptionError::Repository(yonik_linux::RepositoryError::NotFound),
+                ) => false,
+                Err(error) => return Err(SourceFailure::selection(error)),
+            },
+            ProfileKind::FullProfile => self.reselect_full_profile(target.profile_id).await?,
+        };
+        if !found {
+            self.clear_selection();
+            self.selection_removed = true;
+        }
+        Ok(())
+    }
+    /// Полный профиль выбирается только через страницу каталога: просматриваются
+    /// все страницы без фильтров, затем восстанавливается вид пользователя.
+    /// Тот же снимок при восстановлении вида выбор не сбрасывает.
+    async fn reselect_full_profile(&mut self, id: i64) -> SourceResult<bool> {
+        let view = (
+            std::mem::take(&mut self.state.search),
+            std::mem::replace(&mut self.state.favorites_only, false),
+            std::mem::replace(&mut self.state.offset, 0),
+        );
+        let mut found = false;
+        let mut result = self.page().await;
+        while result.is_ok() {
+            let page = self.state.catalog_page;
+            if self
+                .state
+                .profiles
+                .iter()
+                .any(|row| row.kind == "xray" && row.id == id && row.selectable)
+            {
+                result = self.select_catalog(CatalogKind::Xray, id, page).await;
+                found = result.is_ok();
+                break;
+            }
+            let next = self.state.offset + self.state.profiles.len();
+            if self.state.profiles.is_empty() || next >= self.state.total {
+                break;
+            }
+            self.state.offset = next;
+            result = self.page().await;
+        }
+        (
+            self.state.search,
+            self.state.favorites_only,
+            self.state.offset,
+        ) = view;
+        result?;
+        self.page().await?;
+        Ok(found)
     }
     async fn reload(&mut self) -> SourceResult<()> {
         self.sources().await?;
@@ -3040,8 +3141,8 @@ impl Actor {
                     .await
                     .map_err(SourceFailure::subscription)?;
                 self.persist_refresh_completion(identity, true).await?;
-                self.clear_selection();
-                self.page().await
+                self.page_keeping_selection(self.selected_target(), identity.id)
+                    .await
             }
             Command::DiscardRefresh => {
                 if let Some(pending) = self.pending.as_ref() {
@@ -3521,7 +3622,11 @@ impl Actor {
         let outcome = match result.map_err(SourceFailure::subscription) {
             Err(error) => Err(error),
             Ok(result) => match result {
-                RefreshResult::NotModified => self.page().await,
+                // 304 тоже записывает новую ревизию снимка с прежними профилями.
+                RefreshResult::NotModified => {
+                    self.page_keeping_selection(self.selected_target(), identity.id)
+                        .await
+                }
                 RefreshResult::Pending(pending) => {
                     let summary = pending.summary();
                     if summary.needs_review() {
@@ -3537,8 +3642,8 @@ impl Actor {
                             )
                             .await
                             .map_err(SourceFailure::subscription)?;
-                        self.clear_selection();
-                        self.page().await
+                        self.page_keeping_selection(self.selected_target(), identity.id)
+                            .await
                     }
                 }
             },
@@ -3695,6 +3800,7 @@ mod settings_tests {
             selected_native_token: None,
             catalog_selections: Vec::new(),
             catalog_coordinates: None,
+            selection_removed: false,
             pending: None,
             network: None,
         };
@@ -4438,6 +4544,7 @@ async fn run(
         selected_native_token: None,
         catalog_selections: Vec::new(),
         catalog_coordinates: None,
+        selection_removed: false,
         pending: None,
         network: network.clone(),
     };
@@ -4885,9 +4992,15 @@ async fn run(
                 match event {
                     Ok(Some(yonik_linux::SubscriptionScheduleEvent::Review { id })) => {
                         scheduled.review = Some(id);
-                        actor.state.source_id = Some(id);
-                        actor.state.offset = 0;
-                        actor.clear_selection();
+                        // Плановое обновление идёт в фоне и выбор пользователя не
+                        // трогает: отчёт хранится в `scheduled.review`, а не в
+                        // просматриваемом источнике. Источник отчёта показывается,
+                        // только если окно открыто и сервер не выбран.
+                        if scheduled.visible && actor.selected_target().is_none() && actor.state.source_id != Some(id) {
+                            actor.state.source_id = Some(id);
+                            actor.state.offset = 0;
+                            actor.clear_selection();
+                        }
                         if let Err(error) = actor.reload().await { actor.state.command_error(true, error.key()); }
                         if let Some(pending) = scheduled.runtime.review(id) {
                             match pending_dto(pending, 0) {
@@ -4895,6 +5008,12 @@ async fn run(
                                 Err(error) => actor.state.command_error(true, error.key()),
                             }
                         }
+                    }
+                    // 304 записал новую ревизию снимка: просматриваемый каталог
+                    // перечитывается сразу, выбор привязывается к ней же.
+                    Ok(Some(yonik_linux::SubscriptionScheduleEvent::NotModified { id })) if actor.state.source_id == Some(id) => {
+                        let target = actor.selected_target();
+                        if let Err(error) = actor.page_keeping_selection(target, id).await { actor.state.command_error(true, error.key()); }
                     }
                     Ok(Some(yonik_linux::SubscriptionScheduleEvent::Failed { error, .. })) => actor.state.schedule_error(desktop_schedule::ScheduleFailure::service(error), Some(scheduled.generation)),
                     Ok(_) => {},
@@ -5416,8 +5535,11 @@ async fn run(
                         let approve = matches!(envelope.command, Command::ApproveRefresh);
                         let id = scheduled.review.take().expect("review guard");
                         actor.state.pending = None;
+                        let target = actor.selected_target();
                         match scheduled.runtime.finish_review(actor.service(), id, approve, || origin.elapsed()).await {
-                            Ok(_) => { actor.clear_selection(); actor.page().await }
+                            // Отброшенный отчёт ничего не записал: выбор остаётся.
+                            Ok(_) if !approve => actor.page().await,
+                            Ok(_) => actor.page_keeping_selection(target, id).await,
                             Err(error) => Err(SourceFailure::subscription(error)),
                         }
                     }
@@ -5835,6 +5957,7 @@ mod routing_regressions {
                 selected_native_token: None,
                 catalog_selections: Vec::new(),
                 catalog_coordinates: None,
+                selection_removed: false,
                 pending: None,
                 network: None,
             },
@@ -6483,6 +6606,169 @@ mod routing_regressions {
                 .await
                 .err(),
             Some(startup_application::PROFILE_MISSING)
+        );
+        drop(actor);
+        drop(lock);
+        std::fs::remove_dir_all(path).expect("своя fixture");
+    }
+    #[tokio::test]
+    async fn обновление_подписки_сохраняет_выбор_и_называет_исчезнувший_сервер() {
+        let (mut actor, lock, path) = fixture().await;
+        actor.presets = None;
+        actor.source_command(serde_json::from_value(serde_json::json!({"command":"add_source","name":"URI","url":"https://example.org/uri","local_exception":false,"route":"direct","hwid_enabled":false})).expect("источник")).await.expect("источник без fetch");
+        let source = actor.state.source_id.expect("источник");
+        let snapshot = |body| yonik_linux::SnapshotInput {
+            body,
+            metadata: b"{}".to_vec(),
+            validators: None,
+        };
+        actor
+            .routing_repository()
+            .commit_snapshot(source, 1, 0, snapshot(servers(&[(1, "A"), (2, "B")])))
+            .await
+            .expect("первый снимок");
+        actor.page().await.expect("страница");
+        let id = actor
+            .state
+            .profiles
+            .iter()
+            .find(|row| row.name == "B")
+            .expect("сервер B")
+            .id;
+        actor
+            .select_catalog(CatalogKind::Server, id, actor.state.catalog_page)
+            .await
+            .expect("выбор B");
+        actor.state.ready = true;
+        actor.emit();
+        assert!(actor.state.can_connect);
+        let target = actor.selected_target().expect("цель");
+
+        // Новый снимок с тем же сервером: выбор привязан к новой ревизии.
+        actor
+            .routing_repository()
+            .commit_snapshot(
+                source,
+                1,
+                1,
+                snapshot(servers(&[(3, "C"), (2, "B переименован")])),
+            )
+            .await
+            .expect("обновление");
+        actor
+            .page_keeping_selection(Some(target.clone()), source)
+            .await
+            .expect("каталог");
+        actor.emit();
+        assert_eq!(actor.selected_target(), Some(target.clone()));
+        assert_eq!(actor.state.selected_name.as_deref(), Some("B переименован"));
+        assert_eq!(
+            actor.selected.as_ref().map(|p| p.snapshot_revision),
+            Some(actor.state.revision)
+        );
+        assert!(actor.state.can_connect);
+
+        // Снимок другого источника выбор не трогает.
+        actor
+            .page_keeping_selection(Some(target.clone()), source + 100)
+            .await
+            .expect("каталог");
+        assert_eq!(actor.selected_target(), Some(target.clone()));
+
+        // Сервер исчез: выбор снят, причина названа, переход — к серверам.
+        actor
+            .routing_repository()
+            .commit_snapshot(source, 1, 2, snapshot(servers(&[(3, "C")])))
+            .await
+            .expect("сервер удалён");
+        actor
+            .page_keeping_selection(Some(target), source)
+            .await
+            .expect("каталог");
+        actor.emit();
+        assert!(actor.selected_target().is_none());
+        assert!(actor.state.selected_name.is_none());
+        assert_eq!(
+            actor.connect_blocker(),
+            Some(ConnectBlocker::ProfileRemoved)
+        );
+        assert_eq!(
+            serde_json::to_value(actor.state.connect_blocker).expect("dto"),
+            serde_json::json!({"code": "profile_removed", "target": "servers"})
+        );
+        assert!(!actor.state.can_connect);
+        // Тот же каталог без нового снимка причину сохраняет, новый выбор снимает.
+        actor.page().await.expect("каталог");
+        assert_eq!(
+            actor.connect_blocker(),
+            Some(ConnectBlocker::ProfileRemoved)
+        );
+        let other = actor.state.profiles[0].id;
+        actor
+            .select_catalog(CatalogKind::Server, other, actor.state.catalog_page)
+            .await
+            .expect("выбор C");
+        actor.emit();
+        assert!(actor.state.can_connect);
+        drop(actor);
+        drop(lock);
+        std::fs::remove_dir_all(path).expect("своя fixture");
+    }
+    #[tokio::test]
+    async fn обновление_подписки_сохраняет_выбранный_полный_профиль_и_вид_списка() {
+        use crate::startup_policy::{ProfileKind, Target};
+        let (mut actor, lock, path) = fixture().await;
+        actor.presets = None;
+        let original = include_bytes!("../../../tests/fixtures/xray-full-profile-seven.json");
+        actor.source_command(serde_json::from_value(serde_json::json!({"command":"add_source","name":"Полные профили","url":"https://example.org/native","local_exception":false,"route":"direct","hwid_enabled":false})).expect("источник")).await.expect("источник без fetch");
+        let source = actor.state.source_id.expect("источник");
+        let snapshot = || yonik_linux::SnapshotInput {
+            body: original.to_vec(),
+            metadata: b"{}".to_vec(),
+            validators: None,
+        };
+        actor
+            .routing_repository()
+            .commit_snapshot(source, 1, 0, snapshot())
+            .await
+            .expect("DATA snapshot");
+        actor.reload().await.expect("каталог");
+        let id = actor.state.profiles[3].id;
+        actor
+            .select_catalog(CatalogKind::Xray, id, actor.state.catalog_page)
+            .await
+            .expect("выбор полного профиля");
+        let target = actor.selected_target().expect("цель");
+        assert_eq!(target, Target::new(source, id, ProfileKind::FullProfile));
+        // Поиск скрыл выбранный профиль: повторный выбор его всё равно находит,
+        // а поиск пользователя остаётся.
+        actor.state.search = "нет такого профиля".into();
+        actor.page().await.expect("поиск");
+        assert!(actor.state.profiles.is_empty());
+        assert_eq!(actor.selected_target(), Some(target.clone()));
+
+        actor
+            .routing_repository()
+            .commit_snapshot(source, 1, 1, snapshot())
+            .await
+            .expect("тот же снимок с новой ревизией");
+        actor
+            .page_keeping_selection(Some(target.clone()), source)
+            .await
+            .expect("каталог");
+        assert_eq!(actor.selected_target(), Some(target));
+        assert!(actor.selected_native.is_some());
+        assert_eq!(actor.state.search, "нет такого профиля");
+        assert!(actor.state.profiles.is_empty());
+        actor.state.ready = true;
+        actor.emit();
+        assert_ne!(
+            actor.connect_blocker(),
+            Some(ConnectBlocker::ProfileRemoved)
+        );
+        assert_ne!(
+            actor.connect_blocker(),
+            Some(ConnectBlocker::ProfileUnavailable)
         );
         drop(actor);
         drop(lock);

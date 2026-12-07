@@ -57,6 +57,8 @@ ApplicationWindow {
     // Строка каталога "xray" выбирается как полный профиль либо как сервер-кандидат.
     function catalogKind(kind) { return kind === "xray_servers" ? "xray" : kind }
     readonly property bool fullProfileSelected: catalogKind(state.selected_kind) === "xray"
+    // Обновление подписки удалило выбранный сервер: причина вместо общего приглашения выбрать.
+    readonly property bool selectionRemoved: !!state.connect_blocker && state.connect_blocker.code === "profile_removed"
     readonly property bool selectionConfirmed: (desiredProfileId === null || state.selected_profile === desiredProfileId && catalogKind(state.selected_kind) === desiredProfileKind && state.selected_catalog_page === desiredProfilePage)
         && (desiredSourceId === null || state.source_id === desiredSourceId)
     property bool subscriptionImport: false
@@ -543,6 +545,7 @@ ApplicationWindow {
             "import": ["Не удалось распознать профили подписки.", "Could not parse subscription profiles."],
             review_required: ["Сначала подтвердите или отмените текущий импорт.", "Approve or discard the current import first."],
             profile_required: ["Сначала выберите профиль.", "Select a profile first."],
+            profile_removed: ["Выбранного сервера больше нет в обновлённой подписке. Выберите другой сервер.", "The selected server is no longer in the updated subscription. Choose another server."],
             profile_unavailable: ["Профиль недоступен или список изменился. Выберите профиль заново.", "The profile is unavailable or the list has changed. Select the profile again."],
             system_unsupported: ["Системное подключение не поддерживается в текущей конфигурации сети. Подробности — в журнале службы yonik-helper.", "The system connection is not supported in the current network configuration. See the yonik-helper service log for details."],
             system_policy_unsupported: ["Текущие правила маршрутизации нельзя применить в системном подключении. Измените или отключите их.", "The current routing rules cannot be applied to the system connection. Change or disable them."],
@@ -1024,6 +1027,8 @@ ApplicationWindow {
                             : window.state.selected_name ? (!window.selectionConfirmed ? window.tr("Применяем выбор сервера…", "Applying server selection…")
                                 : window.state.connect_blocker ? window.blockerText(window.state.connect_blocker)
                                 : window.tr("Нажмите, чтобы подключиться", "Press to connect"))
+                            : window.selectionRemoved ? window.blockerText(window.state.connect_blocker)
+                            : window.state.sources.length > 0 ? window.tr("Выберите сервер", "Choose a server")
                             : window.tr("Добавьте подписку и выберите сервер", "Add a subscription and choose a server"))
                     }
                     ActionButton {
@@ -1032,7 +1037,7 @@ ApplicationWindow {
                         Layout.alignment: Qt.AlignHCenter
                         Layout.maximumWidth: homeScroll.availableWidth
                         Layout.topMargin: visible ? 10 : 0
-                        visible: window.state.ready && !window.state.can_stop && !!window.state.selected_name && window.selectionConfirmed && !!blocker && !!blocker.target
+                        visible: window.state.ready && !window.state.can_stop && (!!window.state.selected_name && window.selectionConfirmed || window.selectionRemoved) && !!blocker && !!blocker.target
                         text: window.blockerActionText(blocker ? blocker.target : "")
                         onClicked: window.openBlockerTarget(blocker)
                     }
