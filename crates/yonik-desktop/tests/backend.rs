@@ -1272,13 +1272,30 @@ fn strict_bounded_commands_and_priority_shutdown() {
 
 #[test]
 fn startup_failure_remains_closable_and_lock_is_exclusive() {
+    // Снимки до Actor и после отказа open() не объявляют Connect доступным.
+    #[track_caller]
+    fn assert_blocked_until_ready(app: &Harness) {
+        for snapshot in &app.snapshots {
+            let value: Value = serde_json::from_str(snapshot).expect("JSON DTO");
+            assert_eq!(
+                value["can_connect"] == true,
+                value["connect_blocker"].is_null(),
+                "{value}"
+            );
+            if value["ready"] != true {
+                assert_eq!(value["connect_blocker"], json!({"code": "busy"}), "{value}");
+            }
+        }
+    }
     let directory = Directory::new();
     let mut first = Harness::new(directory.config());
     first.wait(|v| v["ready"] == true);
     let mut second = Harness::new(directory.config());
     second.wait(|v| v["error"] == "busy");
     second.close();
+    assert_blocked_until_ready(&second);
     first.close();
+    assert_blocked_until_ready(&first);
     let mut reopened = Harness::new(directory.config());
     reopened.wait(|v| v["ready"] == true);
     reopened.close();
@@ -1290,6 +1307,7 @@ fn startup_failure_remains_closable_and_lock_is_exclusive() {
     let mut failed = Harness::new(invalid);
     failed.wait(|v| v["error"] == "storage");
     failed.close();
+    assert_blocked_until_ready(&failed);
 }
 
 #[test]

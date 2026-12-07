@@ -1735,7 +1735,9 @@ impl Snapshot {
             port: 0,
             search: String::new(),
             favorites_only: false,
-            connect_blocker: None,
+            // Снимки до Actor (старт, отказ open()) тоже соблюдают
+            // `can_connect == connect_blocker.is_none()`.
+            connect_blocker: Some(ConnectBlocker::Initializing.dto()),
             can_connect: false,
             closed: false,
             ephemeral,
@@ -5582,6 +5584,8 @@ async fn run(
         Err(error) => {
             actor.state.schedule_error(error, None);
             actor.state.ready = false;
+            actor.state.connect_blocker = actor.connect_blocker().map(ConnectBlocker::dto);
+            actor.state.can_connect = false;
             actor.state.closed = actor
                 .service
                 .take()
