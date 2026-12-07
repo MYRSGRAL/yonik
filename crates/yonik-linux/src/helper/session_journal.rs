@@ -27,6 +27,10 @@ tokio::task_local! {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Operation {
     Prepare,
+    /// Prepare с правилами для приложений (PrepareBundle).
+    PrepareBundle,
+    /// Prepare полного профиля (PrepareFullProfile).
+    PrepareFull,
     Apply,
 }
 
@@ -34,6 +38,8 @@ impl Operation {
     fn as_str(self) -> &'static str {
         match self {
             Self::Prepare => "prepare",
+            Self::PrepareBundle => "prepare_bundle",
+            Self::PrepareFull => "prepare_full",
             Self::Apply => "apply",
         }
     }
@@ -166,6 +172,19 @@ mod tests {
         assert_eq!(
             line(Operation::Apply, None, ServiceError::Unavailable, 3),
             "<4>yonik-helper: apply failed stage=apply error=unavailable reason=none suppressed=3"
+        );
+        assert_eq!(
+            line(
+                Operation::PrepareBundle,
+                None,
+                ServiceError::Refused(UnsupportedReason::AttributionUnavailable),
+                0,
+            ),
+            "<4>yonik-helper: prepare_bundle failed stage=prepare_bundle error=unsupported reason=attribution_unavailable"
+        );
+        assert_eq!(
+            line(Operation::PrepareFull, None, ServiceError::Busy, 0),
+            "<4>yonik-helper: prepare_full failed stage=prepare_full error=busy reason=none"
         );
         assert_eq!(
             line(

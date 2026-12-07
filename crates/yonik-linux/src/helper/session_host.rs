@@ -1576,6 +1576,18 @@ impl Backend {
         request: crate::helper::profile_intent::FullProfileRequest,
         cancel: &mut Cancellation,
     ) -> Result<GuardArtifact, ServiceError> {
+        session_journal::journaled(
+            session_journal::Operation::PrepareFull,
+            self.prepare_full_profile_inner(uid, request, cancel),
+        )
+        .await
+    }
+    async fn prepare_full_profile_inner(
+        &mut self,
+        uid: u32,
+        request: crate::helper::profile_intent::FullProfileRequest,
+        cancel: &mut Cancellation,
+    ) -> Result<GuardArtifact, ServiceError> {
         use yonik_engine::native_profile::{OwnedIngress, OwnedRuntimePlan};
         request.preflight(cancel)?;
         // Exact graph/image/scope guard до listen/check/worker. Тот же sealed
@@ -1920,20 +1932,35 @@ impl Backend {
         request: crate::helper::service::SystemBundleRequest,
         cancel: &mut Cancellation,
     ) -> Result<GuardArtifact, ServiceError> {
+        session_journal::journaled(
+            session_journal::Operation::PrepareBundle,
+            self.prepare_bundle_profile_inner(uid, request, cancel),
+        )
+        .await
+    }
+    async fn prepare_bundle_profile_inner(
+        &mut self,
+        uid: u32,
+        request: crate::helper::service::SystemBundleRequest,
+        cancel: &mut Cancellation,
+    ) -> Result<GuardArtifact, ServiceError> {
         if self.has_session() || self.worker_uncertain {
             return Err(ServiceError::Busy);
         }
+        // Правила для приложений требуют подтверждённого процесса-клиента.
+        let attribution = ServiceError::Refused(UnsupportedReason::AttributionUnavailable);
         self.ensure_peer_attestation(
-            Arc::clone(request.peer.as_ref().ok_or(ServiceError::Unsupported)?),
+            Arc::clone(request.peer.as_ref().ok_or(attribution)?),
             cancel,
         )
-        .await?;
+        .await
+        .map_err(|error| error.or_reason(UnsupportedReason::AttributionUnavailable))?;
         request
             .peer
             .as_ref()
-            .ok_or(ServiceError::Unsupported)?
+            .ok_or(attribution)?
             .verify_identity()
-            .map_err(|_| ServiceError::Unsupported)?;
+            .map_err(|_| attribution)?;
         let intent = request.intent;
         if intent.digest().map_err(|_| ServiceError::InvalidRequest)? != intent.intent_digest
             || !intent.requirements.system_tun

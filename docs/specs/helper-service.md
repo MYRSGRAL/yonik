@@ -62,16 +62,20 @@ UID, пути, ifindex, argv, policy JSON и сетевые команды кл�
 
 ### Журнал отказов Prepare/Apply
 
-На каждый отказ Prepare или Apply системного профиля helper пишет в stderr
-(journal при systemd) одну строку с приоритетом sd-daemon `LOG_WARNING`:
+На каждый отказ `Prepare`, `PrepareBundleV1`, `PrepareFullProfileV1` или `Apply`
+системного профиля helper пишет в stderr (journal при systemd) одну строку с
+приоритетом sd-daemon `LOG_WARNING`:
 
 ```
-<4>yonik-helper: prepare failed stage=<стадия> error=<код> reason=<причина|none>
+<4>yonik-helper: <операция> failed stage=<стадия> error=<код> reason=<причина|none>
 ```
+
+`операция` — `prepare`, `prepare_bundle`, `prepare_full` или `apply`.
 
 `stage` — первая стадия операции, вернувшая ошибку (идентификатор из
 фиксированного набора в коде helper); если стадия не отмечена, выводится имя
-операции (`prepare`/`apply`). Адреса, имена, пути, UID и конфигурация в строку не
+операции. Сбои, которые helper проглатывает (например, чтение DHCP-лизинга), стадию
+не отмечают. Адреса, имена, пути, UID и конфигурация в строку не
 попадают. Не более 10 строк за 60 секунд; пропущенные строки учитываются полем
 `suppressed=<n>` следующей записи. Посмотреть: `journalctl -u yonik-helper`.
 
