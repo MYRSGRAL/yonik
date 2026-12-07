@@ -2767,6 +2767,12 @@ impl Actor {
             // пользовательские правила к нему не применяются и не блокируют.
             return None;
         }
+        // Черновик не прочитан при старте: Local и System Connect требуют его
+        // ревизию и отказали бы `routing_storage`, а остальные проверки
+        // маршрутизации шли бы по черновику по умолчанию.
+        if self.routing_revision.is_none() {
+            return Some(ConnectBlocker::RoutingStorage);
+        }
         if state.connection_mode == ConnectionMode::System && self.local_only_routing() {
             return Some(ConnectBlocker::RoutingLocalVpnSystem);
         }
@@ -7265,6 +7271,13 @@ mod routing_regressions {
             actor.connect_blocker(),
             Some(ConnectBlocker::FullProfileUnsupported)
         );
+        // Непрочитанный черновик маршрутизации полный профиль тоже не касается.
+        let revision = actor.routing_revision.take();
+        assert_eq!(
+            actor.connect_blocker(),
+            Some(ConnectBlocker::FullProfileUnsupported)
+        );
+        actor.routing_revision = revision;
         let token = actor.selected_native_token.take();
         assert_eq!(
             actor.connect_blocker(),
@@ -7793,6 +7806,20 @@ mod routing_regressions {
         });
         check(&mut actor, Some(ConnectBlocker::ReviewRequired));
         actor.state.pending = None;
+
+        // Черновик не прочитан при старте: причина раньше остальных причин
+        // маршрутизации и в обоих режимах, без перехода в GUI.
+        let revision = actor.routing_revision.take();
+        for mode in [ConnectionMode::Local, ConnectionMode::System] {
+            actor.state.connection_mode = mode;
+            check(&mut actor, Some(ConnectBlocker::RoutingStorage));
+        }
+        assert_eq!(
+            serde_json::to_value(actor.state.connect_blocker).expect("dto"),
+            serde_json::json!({"code": "routing_storage"})
+        );
+        actor.routing_revision = revision;
+        actor.state.connection_mode = ConnectionMode::Local;
 
         // Правило с программой в Local, транспортное правило в System.
         check(

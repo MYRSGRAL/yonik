@@ -28,8 +28,11 @@ JSON-команды передаются `DesktopHost::dispatch`, snapshots пр
 ID правила маршрутизации, `target` — раздел, где причина устраняется:
 `servers`, `routing_rules`, `routing_presets` или `connection`. Временные
 причины (`busy`, `helper_busy`, `review_required`) не имеют `target` и исчезают
-сами. Backend выводит причины в порядке: временные, выбор профиля,
-маршрутизация, ядро и Fake DNS. Пока backend не готов (`ready == false`: старт,
+сами. `routing_storage` (черновик маршрутизации не прочитан при старте:
+повреждён, несовместим или хранилище недоступно) тоже без `target`: в
+приложении он не исправляется, текст каталога просит перезапуск. Backend
+выводит причины в порядке: временные, выбор профиля, маршрутизация (первой —
+`routing_storage`), ядро и Fake DNS. Пока backend не готов (`ready == false`: старт,
 отказ открытия хранилища, закрытие), `connect_blocker == {code: "busy"}`.
 Сломанные правила дают `routing_invalid` раньше недоступного пресета.
 `can_connect == (connect_blocker == null)` в каждом снимке;

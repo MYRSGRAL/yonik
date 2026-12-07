@@ -24,6 +24,11 @@ pub(crate) enum ConnectBlocker {
     Busy,
     HelperBusy,
     ReviewRequired,
+    /// Черновик маршрутизации не прочитан при старте (повреждён, несовместим
+    /// после отката пакета или хранилище недоступно). В приложении его не
+    /// исправить: сохранение тоже требует ревизии, поэтому перехода нет,
+    /// а текст каталога просит перезапуск.
+    RoutingStorage,
     // Устранимые пользователем.
     ProfileRequired,
     ProfileUnavailable,
@@ -47,6 +52,7 @@ impl ConnectBlocker {
             Self::Initializing | Self::Busy => "busy",
             Self::HelperBusy => "helper_busy",
             Self::ReviewRequired => "review_required",
+            Self::RoutingStorage => "routing_storage",
             Self::ProfileRequired => "profile_required",
             Self::ProfileUnavailable => "profile_unavailable",
             Self::FullProfileUnsupported => "full_profile_unsupported",
@@ -61,7 +67,11 @@ impl ConnectBlocker {
 
     pub(crate) fn target(self) -> Option<BlockerTarget> {
         match self {
-            Self::Initializing | Self::Busy | Self::HelperBusy | Self::ReviewRequired => None,
+            Self::Initializing
+            | Self::Busy
+            | Self::HelperBusy
+            | Self::ReviewRequired
+            | Self::RoutingStorage => None,
             Self::ProfileRequired | Self::ProfileUnavailable | Self::FullProfileUnsupported => {
                 Some(BlockerTarget::Servers)
             }
@@ -101,11 +111,12 @@ pub(crate) struct BlockerDto {
 mod tests {
     use super::{BlockerTarget, ConnectBlocker};
 
-    const ALL: [ConnectBlocker; 13] = [
+    const ALL: [ConnectBlocker; 14] = [
         ConnectBlocker::Initializing,
         ConnectBlocker::Busy,
         ConnectBlocker::HelperBusy,
         ConnectBlocker::ReviewRequired,
+        ConnectBlocker::RoutingStorage,
         ConnectBlocker::ProfileRequired,
         ConnectBlocker::ProfileUnavailable,
         ConnectBlocker::FullProfileUnsupported,
@@ -148,16 +159,17 @@ mod tests {
     }
 
     #[test]
-    fn временные_причины_без_перехода_устранимые_с_переходом() {
+    fn только_устранимые_в_приложении_причины_с_переходом() {
         for blocker in ALL {
-            let temporary = matches!(
+            let no_action = matches!(
                 blocker,
                 ConnectBlocker::Initializing
                     | ConnectBlocker::Busy
                     | ConnectBlocker::HelperBusy
                     | ConnectBlocker::ReviewRequired
+                    | ConnectBlocker::RoutingStorage
             );
-            assert_eq!(blocker.target().is_none(), temporary, "{blocker:?}");
+            assert_eq!(blocker.target().is_none(), no_action, "{blocker:?}");
         }
     }
 
@@ -171,6 +183,10 @@ mod tests {
         assert_eq!(
             serde_json::to_value(ConnectBlocker::HelperBusy.dto()).expect("dto"),
             serde_json::json!({"code": "helper_busy"})
+        );
+        assert_eq!(
+            serde_json::to_value(ConnectBlocker::RoutingStorage.dto()).expect("dto"),
+            serde_json::json!({"code": "routing_storage"})
         );
         assert_eq!(
             ConnectBlocker::RoutingLocalVpnSystem.target(),
