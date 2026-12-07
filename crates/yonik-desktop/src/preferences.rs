@@ -1,5 +1,5 @@
 //! Ограниченные настройки без подписок и ключей; исходник ошибки не перезаписывается.
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::IgnoredAny};
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
@@ -8,9 +8,11 @@ use std::{
 };
 
 const MAX_BYTES: usize = 4096;
-fn default_interval() -> u32 {
-    86400
-}
+/// Текущая версия формата. Версия 4 не содержит полей снятых настроек
+/// (ADR-016); версии 1–3 читаются, записывается всегда текущая.
+pub(crate) const VERSION: u8 = 4;
+/// Поле версий 1–3: значение читается и не записывается.
+type Legacy = Option<IgnoredAny>;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -23,60 +25,91 @@ pub(crate) struct Preferences {
     pub autostart_into_tray: bool,
     #[serde(default)]
     pub autoconnect: bool,
+    /// Последний успешно подключённый профиль; записывается автоматически.
     #[serde(default)]
     pub autoconnect_target: Option<crate::startup_policy::Target>,
     #[serde(default)]
     pub repository_identity: Option<crate::startup_identity::Identity>,
-    pub engine: String,
-    pub port: Option<std::num::NonZeroU16>,
-    pub probe_url: String,
-    pub probe_status: u16,
     pub language: String,
-    #[serde(default)]
-    pub proxy_fetch_dns: Option<std::net::SocketAddr>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub system_fake_dns: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub system_fake_dns_policy_resolver: Option<std::net::SocketAddr>,
-    #[serde(default = "default_interval")]
-    pub subscription_interval_seconds: u32,
-    #[serde(default)]
-    pub subscription_background: bool,
+    // Снятые настройки версий 1–3 (ADR-016): ядро, порт и HTTPS-проверка
+    // локального прокси, DNS обновлений через прокси, Fake DNS, интервал и
+    // переключатель фоновых обновлений. Отдельная структура с `flatten`
+    // несовместима с `deny_unknown_fields`, поэтому поля перечислены здесь.
+    #[serde(default, skip_serializing)]
+    engine: Legacy,
+    #[serde(default, skip_serializing)]
+    port: Legacy,
+    #[serde(default, skip_serializing)]
+    probe_url: Legacy,
+    #[serde(default, skip_serializing)]
+    probe_status: Legacy,
+    #[serde(default, skip_serializing)]
+    proxy_fetch_dns: Legacy,
+    #[serde(default, skip_serializing)]
+    system_fake_dns: Legacy,
+    #[serde(default, skip_serializing)]
+    system_fake_dns_policy_resolver: Legacy,
+    #[serde(default, skip_serializing)]
+    subscription_interval_seconds: Legacy,
+    #[serde(default, skip_serializing)]
+    subscription_background: Legacy,
 }
 impl Default for Preferences {
     fn default() -> Self {
         Self {
-            version: 3,
+            version: VERSION,
             revision: 0,
             autostart_into_tray: false,
             autoconnect: false,
             autoconnect_target: None,
             repository_identity: None,
-            engine: "xray".into(),
-            port: None,
-            probe_url: super::backend::DEFAULT_PROBE_URL.into(),
-            probe_status: 204,
             language: "ru".into(),
+            engine: None,
+            port: None,
+            probe_url: None,
+            probe_status: None,
             proxy_fetch_dns: None,
-            system_fake_dns: Vec::new(),
+            system_fake_dns: None,
             system_fake_dns_policy_resolver: None,
-            subscription_interval_seconds: default_interval(),
-            subscription_background: false,
+            subscription_interval_seconds: None,
+            subscription_background: None,
+        }
+    }
+}
+impl Preferences {
+    fn legacy_fields(&self) -> bool {
+        [
+            self.engine,
+            self.port,
+            self.probe_url,
+            self.probe_status,
+            self.proxy_fetch_dns,
+            self.system_fake_dns,
+            self.system_fake_dns_policy_resolver,
+            self.subscription_interval_seconds,
+            self.subscription_background,
+        ]
+        .iter()
+        .any(Option::is_some)
+    }
+    /// Только read migration в память: исходные байты не перезаписываются.
+    /// Следующая запись сохранит версию 4 без снятых полей.
+    fn migrated(self) -> Self {
+        Self {
+            version: VERSION,
+            revision: self.revision,
+            autostart_into_tray: self.autostart_into_tray,
+            autoconnect: self.autoconnect,
+            autoconnect_target: self
+                .autoconnect_target
+                .and_then(crate::startup_policy::Target::migrated),
+            repository_identity: self.repository_identity,
+            language: self.language,
+            ..Self::default()
         }
     }
 }
 
-#[cfg(test)]
-#[test]
-fn system_fake_dns_suffixes_are_optional_and_validated_on_load() {
-    let mut saved = serde_json::to_value(Preferences::default()).unwrap();
-    saved.as_object_mut().unwrap().remove("system_fake_dns");
-    assert!(valid(&serde_json::from_value(saved.clone()).unwrap()));
-    saved["system_fake_dns"] = serde_json::json!(["example.test"]);
-    assert!(valid(&serde_json::from_value(saved.clone()).unwrap()));
-    saved["system_fake_dns"] = serde_json::json!(["127.0.0.1"]);
-    assert!(!valid(&serde_json::from_value(saved).unwrap()));
-}
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum SaveOutcome {
     Durable,
@@ -130,11 +163,8 @@ impl Store {
                     .ok()
                     .filter(valid);
                 store.original = Some(bytes);
-                parsed.map(|mut settings| {
-                    // Только read migration: original bytes остаются нетронутыми.
-                    settings.version = 3;
-                    settings
-                })
+                // Только read migration: original bytes остаются нетронутыми.
+                parsed.map(Preferences::migrated)
             }
             Err(_) => None,
         };
@@ -218,15 +248,14 @@ impl Store {
         let settings = serde_json::from_slice::<Preferences>(&bytes)
             .ok()
             .filter(valid);
-        let Some(mut settings) = settings else {
+        let Some(settings) = settings else {
             self.blocked = true;
             return SaveError::Io(std::io::Error::other(
                 "неизвестный исходник настроек сохранён",
             ));
         };
-        settings.version = 3;
         self.original = Some(bytes);
-        SaveError::Conflict(Box::new(settings))
+        SaveError::Conflict(Box::new(settings.migrated()))
     }
     /// CAS под общим writer lock, который удерживается до directory fsync.
     /// Production-вызовов нет: метод служит тестовым конкурентным writer.
@@ -250,7 +279,7 @@ impl Store {
             let current = self.read()?;
             return Err(self.conflict_locked(current));
         }
-        settings.version = 3;
+        settings = settings.migrated();
         settings.revision = expected_revision
             .checked_add(1)
             .ok_or_else(|| std::io::Error::other("ревизия startup исчерпана"))?;
@@ -324,88 +353,28 @@ impl Store {
     }
 }
 fn valid(p: &Preferences) -> bool {
-    matches!(p.version, 1..=3)
-        && (p.version == 3 || p.repository_identity.is_none())
+    matches!(p.version, 1..=VERSION)
+        && (p.version >= 3 || p.repository_identity.is_none())
         && (p.version != 1
             || (p.revision == 0
                 && !p.autostart_into_tray
                 && !p.autoconnect
                 && p.autoconnect_target.is_none()))
+        // Поля снятых настроек и прежняя форма цели допустимы только до v4.
+        && (p.version < VERSION
+            || (!p.legacy_fields()
+                && p.autoconnect_target
+                    .as_ref()
+                    .is_none_or(crate::startup_policy::Target::current)))
         && p.autoconnect_target
             .as_ref()
             .is_none_or(crate::startup_policy::Target::valid)
-        && p.subscription_interval_seconds >= default_interval()
-        && p.proxy_fetch_dns.is_none_or(valid_proxy_fetch_dns)
-        && valid_system_fake_dns(&p.system_fake_dns)
-        && p.system_fake_dns_policy_resolver.is_none_or(|address| {
-            yonik_linux::forward::PolicyProxyResolver::validate_upstream(address).is_ok()
-        })
-        && matches!(p.engine.as_str(), "xray" | "sing-box")
         && matches!(p.language.as_str(), "ru" | "en")
-        && p.probe_url.len() <= 2048
-        && !p.probe_url.contains(['@', '?', '#'])
-        && yonik_linux::ProbeTarget::new(&p.probe_url, std::time::Duration::from_secs(5))
-            .and_then(|t| t.with_expected_status(p.probe_status))
-            .is_ok()
-}
-
-pub(crate) fn valid_system_fake_dns(suffixes: &[String]) -> bool {
-    suffixes.len() <= 32
-        && suffixes.iter().map(String::len).sum::<usize>() + suffixes.len().saturating_sub(1) * 2
-            <= 1024
-        && suffixes
-            .iter()
-            .all(|suffix| suffix.parse::<yonik_domain::DomainName>().is_ok())
-}
-
-/// Проверка тем же API, которое выполняет Proxy fetch; сетевых обращений нет.
-pub(crate) fn valid_proxy_fetch_dns(address: std::net::SocketAddr) -> bool {
-    yonik_linux::FetchHost::new(std::time::Duration::from_secs(30))
-        .and_then(|host| host.with_socks_endpoint(std::net::SocketAddr::from(([127, 0, 0, 1], 1))))
-        .and_then(|host| host.with_proxy_dns(address))
-        .is_ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::{SaveOutcome, Store, fs};
-    #[test]
-    fn интервал_legacy_границы_и_proxy_dns() {
-        let preferences = super::Preferences::default();
-        let mut value = serde_json::to_value(&preferences).unwrap();
-        value
-            .as_object_mut()
-            .unwrap()
-            .remove("subscription_interval_seconds");
-        value
-            .as_object_mut()
-            .unwrap()
-            .remove("subscription_background");
-        let legacy: super::Preferences = serde_json::from_value(value).unwrap();
-        assert_eq!(legacy.subscription_interval_seconds, 86400);
-        assert!(!legacy.subscription_background);
-        let mut p = legacy;
-        p.subscription_interval_seconds = 86399;
-        assert!(!super::valid(&p));
-        p.subscription_interval_seconds = u32::MAX;
-        assert!(super::valid(&p));
-        p.proxy_fetch_dns = Some("127.0.0.1:5300".parse().unwrap());
-        let reopened: super::Preferences =
-            serde_json::from_slice(&serde_json::to_vec(&p).unwrap()).unwrap();
-        assert_eq!(reopened.proxy_fetch_dns, p.proxy_fetch_dns);
-    }
-
-    #[test]
-    fn legacy_preferences_default_to_no_proxy_dns() {
-        let mut json = serde_json::to_value(super::Preferences::default()).expect("JSON");
-        json.as_object_mut()
-            .expect("объект")
-            .remove("proxy_fetch_dns");
-        let legacy: super::Preferences = serde_json::from_value(json).expect("версия 1");
-        assert!(legacy.proxy_fetch_dns.is_none());
-        assert!(super::valid(&legacy));
-    }
-
     #[test]
     fn directory_sync_failure_reports_publication_and_reopens_new_settings() {
         let dir =
@@ -460,12 +429,10 @@ mod tests {
         let (mut store, mut p, warning) = Store::open(&dir);
         assert!(!warning);
         p.language = "en".into();
-        p.engine = "sing-box".into();
         store.save(&p).expect("сохранение");
         let original = fs::read(&store.path).expect("исходник");
-        assert_eq!(Store::open(&dir).1.engine, "sing-box");
-        assert_eq!(fs::read(&store.path).expect("после чтения"), original);
         assert_eq!(Store::open(&dir).1.language, "en");
+        assert_eq!(fs::read(&store.path).expect("после чтения"), original);
         let mut unknown = serde_json::to_value(&p).expect("JSON");
         unknown["version"] = 99.into();
         let unknown = serde_json::to_vec(&unknown).expect("JSON");
@@ -574,7 +541,7 @@ mod startup_tests {
         let root = std::env::temp_dir().join(format!("yonik-startup-prefs-{}", std::process::id()));
         fs::create_dir(&root).expect("fixture");
         let (mut store, mut p, _) = Store::open(&root);
-        assert_eq!(p.version, 3);
+        assert_eq!(p.version, super::VERSION);
         assert!(!p.autostart_into_tray && !p.autoconnect);
         for (a, c) in [(false, false), (true, false), (false, true), (true, true)] {
             p = store.save_startup(p.revision, a, c, None).expect("CAS").0;
@@ -597,7 +564,7 @@ mod startup_tests {
         fs::write(root.join("preferences.json"), &raw).expect("write");
         let (_, migrated, warning) = Store::open(&root);
         assert!(!warning);
-        assert_eq!(migrated.version, 3);
+        assert_eq!(migrated.version, super::VERSION);
         assert_eq!(migrated.revision, 0);
         assert!(!migrated.autostart_into_tray && !migrated.autoconnect);
         assert_eq!(fs::read(root.join("preferences.json")).expect("read"), raw);
@@ -670,7 +637,7 @@ mod startup_v3_tests {
         let raw = fs::read(root.join("preferences.json")).expect("fixture");
         let (_, migrated, warning) = Store::open(&root);
         assert!(!warning);
-        assert_eq!(migrated.version, 3);
+        assert_eq!(migrated.version, VERSION);
         assert_eq!(
             fs::read(root.join("preferences.json")).expect("fixture"),
             raw
@@ -697,7 +664,7 @@ mod old_reader_tests {
         revision: u64,
         autostart_into_tray: bool,
         autoconnect: bool,
-        autoconnect_target: Option<crate::startup_policy::Target>,
+        autoconnect_target: Option<serde_json::Value>,
         engine: String,
         port: Option<std::num::NonZeroU16>,
         probe_url: String,
@@ -707,20 +674,227 @@ mod old_reader_tests {
         subscription_interval_seconds: u32,
         subscription_background: bool,
     }
+    /// Строгая serde-форма v3: обязательные ядро, порт и HTTPS-проверка.
+    #[allow(dead_code)]
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct OldV3 {
+        version: u8,
+        #[serde(default)]
+        revision: u64,
+        #[serde(default)]
+        autostart_into_tray: bool,
+        #[serde(default)]
+        autoconnect: bool,
+        #[serde(default)]
+        autoconnect_target: Option<serde_json::Value>,
+        #[serde(default)]
+        repository_identity: Option<serde_json::Value>,
+        engine: String,
+        port: Option<std::num::NonZeroU16>,
+        probe_url: String,
+        probe_status: u16,
+        language: String,
+        #[serde(default)]
+        proxy_fetch_dns: Option<std::net::SocketAddr>,
+        #[serde(default)]
+        system_fake_dns: Vec<String>,
+        #[serde(default)]
+        system_fake_dns_policy_resolver: Option<std::net::SocketAddr>,
+        #[serde(default)]
+        subscription_interval_seconds: Option<u32>,
+        #[serde(default)]
+        subscription_background: bool,
+    }
     #[test]
-    fn closed_v2_reader_refuses_v3_without_downgrade() {
-        let current = serde_json::to_vec(&Preferences::default()).expect("v3");
+    fn старые_readers_отвергают_v4_без_даунгрейда() {
+        let current = serde_json::to_vec(&Preferences::default()).expect("v4");
         assert!(serde_json::from_slice::<OldV2>(&current).is_err());
-        let mut legacy: serde_json::Value = serde_json::from_slice(&current).expect("JSON");
-        legacy
-            .as_object_mut()
+        assert!(serde_json::from_slice::<OldV3>(&current).is_err());
+        // Та же форма для старого reader — это настоящий файл v3.
+        let v3 = serde_json::to_vec(&super::migration_tests::v3_fixture()).expect("v3");
+        assert_eq!(serde_json::from_slice::<OldV3>(&v3).expect("v3").version, 3);
+    }
+}
+
+#[cfg(test)]
+mod migration_tests {
+    use super::*;
+    use crate::startup_policy::{ProfileKind, Target};
+
+    /// Файл v3 прежней сборки со всеми снятыми настройками и целью TUN.
+    pub(super) fn v3_fixture() -> serde_json::Value {
+        serde_json::json!({
+            "version": 3, "revision": 7, "autostart_into_tray": true, "autoconnect": true,
+            "autoconnect_target": {
+                "source_id": 4, "profile_id": 9, "source_generation": 2,
+                "snapshot_generation": 3, "snapshot_revision": 5, "routing_revision": 6,
+                "engine": "sing_box", "mode": "system"
+            },
+            "repository_identity": null,
+            "engine": "sing-box", "port": 18889,
+            "probe_url": "https://example.org/generate_204", "probe_status": 204,
+            "language": "en", "proxy_fetch_dns": "192.0.2.53:53",
+            "system_fake_dns": ["example.test"],
+            "system_fake_dns_policy_resolver": "192.0.2.53:53",
+            "subscription_interval_seconds": 172800, "subscription_background": false
+        })
+    }
+    fn root(tag: &str) -> PathBuf {
+        let root =
+            std::env::temp_dir().join(format!("yonik-prefs-v4-{tag}-{}", std::process::id()));
+        fs::create_dir(&root).expect("fixture");
+        root
+    }
+    fn write(root: &Path, raw: &[u8]) {
+        use std::os::unix::fs::PermissionsExt;
+        let path = root.join("preferences.json");
+        fs::write(&path, raw).expect("fixture");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("fixture");
+    }
+    fn written(root: &Path) -> serde_json::Value {
+        serde_json::from_slice(&fs::read(root.join("preferences.json")).expect("read"))
+            .expect("JSON")
+    }
+    const LEGACY: [&str; 9] = [
+        "engine",
+        "port",
+        "probe_url",
+        "probe_status",
+        "proxy_fetch_dns",
+        "system_fake_dns",
+        "system_fake_dns_policy_resolver",
+        "subscription_interval_seconds",
+        "subscription_background",
+    ];
+
+    #[test]
+    fn v1_v2_v3_читаются_и_записываются_как_v4_без_снятых_полей() {
+        let v3 = v3_fixture();
+        let mut v2 = v3.clone();
+        v2["version"] = 2.into();
+        v2.as_object_mut()
             .expect("object")
-            .remove("repository_identity");
-        legacy["version"] = 2.into();
-        assert_eq!(
-            serde_json::from_value::<OldV2>(legacy).expect("v2").version,
-            2
-        );
+            .retain(|key, _| !key.starts_with("system_fake_dns") && key != "repository_identity");
+        let mut v1 = v2.clone();
+        v1["version"] = 1.into();
+        for key in [
+            "revision",
+            "autostart_into_tray",
+            "autoconnect",
+            "autoconnect_target",
+        ] {
+            v1.as_object_mut().expect("object").remove(key);
+        }
+        for (tag, fixture, startup) in [("v3", v3, true), ("v2", v2, true), ("v1", v1, false)] {
+            let root = root(tag);
+            let raw = serde_json::to_vec(&fixture).expect("JSON");
+            write(&root, &raw);
+            let (mut store, settings, warning) = Store::open(&root);
+            assert!(!warning, "{tag}");
+            assert_eq!(settings.version, VERSION);
+            assert_eq!(settings.language, "en");
+            assert_eq!(
+                (settings.autostart_into_tray, settings.autoconnect),
+                (startup, startup)
+            );
+            // Цель TUN переносится по идентичности; ядро прежней версии не мешает.
+            assert_eq!(
+                settings.autoconnect_target,
+                startup.then(|| Target::new(4, 9, ProfileKind::Server))
+            );
+            // Чтение не переписывает исходник.
+            assert_eq!(fs::read(root.join("preferences.json")).expect("read"), raw);
+            store.save(&settings).expect("первая запись v4");
+            let written = written(&root);
+            assert_eq!(written["version"], VERSION);
+            for key in LEGACY {
+                assert!(written.get(key).is_none(), "{tag}: {key}");
+            }
+            if startup {
+                assert_eq!(
+                    written["autoconnect_target"],
+                    serde_json::json!({"source_id": 4, "profile_id": 9, "kind": "server"})
+                );
+            }
+            let (_, reopened, warning) = Store::open(&root);
+            assert!(!warning);
+            assert_eq!(reopened.autoconnect_target, settings.autoconnect_target);
+            fs::remove_dir_all(root).expect("cleanup");
+        }
+    }
+
+    #[test]
+    fn цель_локального_прокси_сбрасывается_при_чтении() {
+        let root = root("local");
+        let mut fixture = v3_fixture();
+        fixture["autoconnect_target"]["mode"] = "local".into();
+        let raw = serde_json::to_vec(&fixture).expect("JSON");
+        write(&root, &raw);
+        let (mut store, settings, warning) = Store::open(&root);
+        assert!(!warning);
+        assert!(settings.autoconnect && settings.autoconnect_target.is_none());
+        assert_eq!(fs::read(root.join("preferences.json")).expect("read"), raw);
+        store.save(&settings).expect("запись v4");
+        assert!(written(&root)["autoconnect_target"].is_null());
+        fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn v4_со_снятыми_полями_или_старой_целью_отвергается() {
+        let current = serde_json::to_value(Preferences::default()).expect("v4");
+        let mut cases = Vec::new();
+        for key in LEGACY {
+            let mut value = current.clone();
+            value[key] = v3_fixture()[key].clone();
+            cases.push(value);
+        }
+        let mut old_target = current.clone();
+        old_target["autoconnect_target"] = v3_fixture()["autoconnect_target"].clone();
+        cases.push(old_target);
+        let mut unknown = current.clone();
+        unknown["probe_custom"] = true.into();
+        cases.push(unknown);
+        for (index, case) in cases.into_iter().enumerate() {
+            let root = root(&format!("reject-{index}"));
+            let raw = serde_json::to_vec(&case).expect("JSON");
+            write(&root, &raw);
+            let (mut store, settings, warning) = Store::open(&root);
+            assert!(warning, "{case}");
+            assert!(store.save(&settings).is_err());
+            assert_eq!(fs::read(root.join("preferences.json")).expect("read"), raw);
+            fs::remove_dir_all(root).expect("cleanup");
+        }
+        // Версия выше текущей тоже не читается.
+        let mut future = current;
+        future["version"] = (VERSION + 1).into();
+        let parsed: Preferences = serde_json::from_value(future).expect("форма");
+        assert!(!valid(&parsed));
+    }
+
+    #[test]
+    fn лимит_4096_байт_для_файла_прежней_версии() {
+        let compact = serde_json::to_vec(&v3_fixture()).expect("JSON");
+        for (size, accepted) in [(MAX_BYTES, true), (MAX_BYTES + 1, false)] {
+            let root = root(&format!("limit-{size}"));
+            // Пробелы после JSON допустимы и не меняют значение.
+            let mut raw = compact.clone();
+            raw.resize(size, b' ');
+            write(&root, &raw);
+            let (_, settings, warning) = Store::open(&root);
+            assert_eq!(!warning, accepted, "{size}");
+            if accepted {
+                assert_eq!(settings.version, VERSION);
+            }
+            fs::remove_dir_all(root).expect("cleanup");
+        }
+        // Запись v4 с самой длинной целью остаётся в лимите с большим запасом.
+        let longest = Preferences {
+            revision: u64::MAX,
+            autoconnect_target: Some(Target::new(i64::MAX, i64::MAX, ProfileKind::FullProfile)),
+            ..Preferences::default()
+        };
+        assert!(serde_json::to_vec(&longest).expect("JSON").len() < MAX_BYTES / 2);
     }
 }
 

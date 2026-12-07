@@ -60,15 +60,18 @@ fn startup_independent_cas_ephemeral_capture_and_no_immediate_connect() {
     host.dispatch(r#"{"command":"startup_preferences_set","request_id":"5","expected_revision":"0","autostart_into_tray":true,"autoconnect":false}"#).expect("dispatch");
     let stale = until(&rx, |s| s["startup"]["request_id"] == "5");
     assert_eq!(stale["startup"]["error"], "startup_conflict");
-    host.dispatch(
-        r#"{"command":"autoconnect_target_set","request_id":"6","expected_revision":"4"}"#,
-    )
-    .expect("dispatch");
-    let capture = until(&rx, |s| s["startup"]["request_id"] == "6");
-    assert_eq!(capture["startup"]["error"], "startup_binding");
+    // Ручного подтверждения цели нет: её записывает успешное подключение,
+    // а в ephemeral-режиме цель не записывается вовсе.
+    assert!(
+        host.dispatch(
+            r#"{"command":"autoconnect_target_set","request_id":"6","expected_revision":"4"}"#,
+        )
+        .is_err()
+    );
     for bad in [json!(1), json!("01"), json!("18446744073709551616")] {
-        assert!(host.dispatch(&json!({"command":"autoconnect_target_set","request_id":bad,"expected_revision":"4"}).to_string()).is_err());
+        assert!(host.dispatch(&json!({"command":"startup_preferences_set","request_id":bad,"expected_revision":"4","autostart_into_tray":true,"autoconnect":true}).to_string()).is_err());
     }
+    assert_eq!(stale["startup"]["has_target"], false);
     host.shutdown();
     assert!(host.wait_closed(Duration::from_secs(10)));
     let (tx, rx) = mpsc::channel();

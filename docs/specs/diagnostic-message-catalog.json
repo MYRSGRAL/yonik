@@ -773,8 +773,24 @@
     {
       "code": "STARTUP_BINDING",
       "message_key": "startup_binding",
-      "ru": "Цель или владелец недоступны. При замене БД или владельца перезапустите приложение; выберите сохранённый профиль и подтвердите цель заново.",
-      "en": "Target or owner unavailable. If the database or owner changed, restart the application; select a saved profile and confirm the target again.",
+      "ru": "Сервер автоподключения или хранилище недоступны. Если вы заменяли базу или хранилище ключей, перезапустите приложение и подключитесь к серверу вручную.",
+      "en": "The autoconnect server or storage is unavailable. If you replaced the database or the key storage, restart the application and connect to a server manually.",
+      "stage": "operation",
+      "retryable": false
+    },
+    {
+      "code": "STARTUP_TARGET_MISSING",
+      "message_key": "startup_target_missing",
+      "ru": "Автоподключению пока не к чему подключаться. Подключитесь к серверу один раз — приложение запомнит его.",
+      "en": "Autoconnect has no server yet. Connect to a server once and the app will remember it.",
+      "stage": "operation",
+      "retryable": false
+    },
+    {
+      "code": "STARTUP_PROFILE_MISSING",
+      "message_key": "startup_profile_missing",
+      "ru": "Сервера, к которому вы подключались последним, больше нет в подписке. Выберите сервер и подключитесь — он станет новым для автоподключения.",
+      "en": "The server you last connected to is no longer in the subscription. Choose a server and connect; it becomes the new autoconnect server.",
       "stage": "operation",
       "retryable": false
     },

@@ -61,6 +61,7 @@ pub struct HostConfig {
     engine_dir: PathBuf,
     ephemeral_key: Option<Zeroizing<[u8; 32]>>,
     system_subscription_policy: bool,
+    background_updates: bool,
     startup_observer: StartupObserver,
     startup_xdg_root: Option<PathBuf>,
     start_hidden: bool,
@@ -89,6 +90,7 @@ impl HostConfig {
             engine_dir,
             ephemeral_key: None,
             system_subscription_policy: true,
+            background_updates: true,
             schedule_observer: None,
             startup_observer: StartupObserver::default(),
             startup_xdg_root: crate::startup_xdg::config_root(),
@@ -212,6 +214,13 @@ impl HostConfig {
         self.system_subscription_policy = enabled;
         self
     }
+    /// Доверенная настройка стенда: фоновые обновления подписок включены
+    /// всегда (ADR-016), выключение нужно только приёмке барьера политики.
+    /// GUI JSON не имеет доступа к этой настройке.
+    pub fn with_background_updates(mut self, enabled: bool) -> Self {
+        self.background_updates = enabled;
+        self
+    }
     /// Read-only наблюдение effective policy после загрузки schedule, вне GUI JSON.
     pub fn with_schedule_observer(
         mut self,
@@ -240,9 +249,9 @@ type Result<T> = std::result::Result<T, DesktopError>;
 type Callback = Arc<dyn Fn(String) + Send + Sync>;
 /// Предел одной загрузки подписки или списка пресета.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
-/// Значение legacy-поля preferences `probe_url`: HTTPS-проверка снята вместе с
-/// локальным прокси (ADR-011), поле записывается как было (ADR-017).
-pub(crate) const DEFAULT_PROBE_URL: &str = "https://www.gstatic.com/generate_204";
+/// Плановое обновление подписок: фиксированный интервал, фоновые обновления
+/// всегда включены; настроек интервала и фона нет (ADR-016, FR-06).
+const SUBSCRIPTION_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
@@ -445,14 +454,6 @@ enum Command {
         autostart_into_tray: bool,
         autoconnect: bool,
     },
-    AutoconnectTargetSet {
-        request_id: String,
-        expected_revision: String,
-    },
-    SetSubscriptionSchedule {
-        interval_seconds: u32,
-        background: bool,
-    },
     SetLanguage {
         language: String,
     },
@@ -473,11 +474,7 @@ impl Command {
     fn requires_server_selection(&self) -> bool {
         matches!(
             self,
-            Self::Connect
-                | Self::RoutingApply { .. }
-                | Self::CheckTcp
-                | Self::AutoconnectTargetSet { .. }
-                | Self::StartupPreferencesSet { .. }
+            Self::Connect | Self::RoutingApply { .. } | Self::CheckTcp
         )
     }
     fn preset_request_id(&self) -> Option<u64> {
@@ -622,9 +619,12 @@ mod engine_availability_tests {
             "probe_persistent",
             "probe_expected_status",
             "probe_result",
+            "subscription_interval_seconds",
+            "subscription_background",
         ] {
             assert!(value.get(removed).is_none(), "{removed}");
         }
+        assert!(value["startup"].get("target").is_none());
     }
 
     #[test]
@@ -641,6 +641,9 @@ mod engine_availability_tests {
             serde_json::json!({"command":"set_connection_mode","mode":"local"}),
             serde_json::json!({"command":"set_listen_port","port":18889}),
             serde_json::json!({"command":"reset_listen_port"}),
+            // Цель автоподключения и расписание подписок больше не настраиваются (ADR-016).
+            serde_json::json!({"command":"autoconnect_target_set","request_id":"1","expected_revision":"0"}),
+            serde_json::json!({"command":"set_subscription_schedule","interval_seconds":86400,"background":true}),
         ] {
             assert!(
                 serde_json::from_value::<Command>(removed.clone()).is_err(),
@@ -1086,10 +1089,6 @@ fn validate(command: &Command) -> Result<()> {
             request_id,
             expected_revision,
             ..
-        }
-        | Command::AutoconnectTargetSet {
-            request_id,
-            expected_revision,
         } => {
             startup_application::number(request_id).is_some_and(|id| id > 0)
                 && startup_application::number(expected_revision).is_some()
@@ -1418,8 +1417,6 @@ struct Snapshot {
     #[serde(skip)]
     routing_preset: Option<ResolvedPreset>,
     language: String,
-    subscription_interval_seconds: u32,
-    subscription_background: bool,
     preferences_warning: bool,
     preferences_durability_warning: bool,
     build_id: &'static str,
@@ -1550,8 +1547,6 @@ impl Snapshot {
             source_change_ack: None,
             routing_catalog: serde_json::json!({"items":[],"total":0,"offset":0,"incomplete":false}),
             language: "ru".into(),
-            subscription_interval_seconds: 86400,
-            subscription_background: false,
             preferences_warning: false,
             preferences_durability_warning: false,
             build_id: env!("YONIK_BUILD_ID"),
@@ -2302,9 +2297,6 @@ impl Actor {
                 // Read refresh не переключает текущие входы подключения,
                 // не перепривязывает target/owner и не повторяет запись/Connect.
                 self.state.language = self.preferences.language.clone();
-                self.state.subscription_interval_seconds =
-                    self.preferences.subscription_interval_seconds;
-                self.state.subscription_background = self.preferences.subscription_background;
                 self.startup_view();
                 return Err(DesktopError("preferences_conflict"));
             }
@@ -2373,13 +2365,9 @@ impl Actor {
             .reserve_manual_schedule(identity, wall)
             .await
             .map_err(SourceFailure::subscription)?;
-        extend_schedule_interval(
-            &service,
-            identity,
-            Duration::from_secs(self.preferences.subscription_interval_seconds as u64),
-        )
-        .await
-        .map_err(|failure| SourceFailure::schedule(failure, scheduler_generation))?;
+        extend_schedule_interval(&service, identity, SUBSCRIPTION_INTERVAL)
+            .await
+            .map_err(|failure| SourceFailure::schedule(failure, scheduler_generation))?;
         let task = tokio::spawn(async move {
             service
                 .refresh_with_host(
@@ -2829,6 +2817,85 @@ impl Actor {
         }
         Ok(())
     }
+    /// Выбор профиля каталога: тот же путь у ручного выбора и автоподключения.
+    async fn select_catalog(&mut self, kind: CatalogKind, id: i64, page: u64) -> SourceResult<()> {
+        let selection = self.catalog_selection(kind, id, page)?;
+        self.clear_selection();
+        let profile = self
+            .service()
+            .select_catalog_profile(selection.clone())
+            .await
+            .map_err(SourceFailure::subscription)?;
+        if Some(profile.source_id) != self.state.source_id
+            || self.catalog_coordinates
+                != Some((
+                    profile.source_id,
+                    profile.source_generation,
+                    profile.snapshot_generation,
+                    profile.snapshot_revision,
+                ))
+            || self
+                .service()
+                .schedule_generation(profile.source_id)
+                .await
+                .map_err(SourceFailure::subscription)?
+                != Some(profile.source_generation)
+        {
+            return Err(DesktopError("profile_unavailable").into());
+        }
+        self.state.selected_catalog_page = Some(page);
+        match &profile.entry {
+            yonik_import::ProfileEntry::Xray(_) => {
+                if kind != CatalogKind::Xray {
+                    return Err(DesktopError("profile_unavailable").into());
+                }
+                self.state.selected_name = self
+                    .state
+                    .profiles
+                    .iter()
+                    .find(|row| row.id == id && row.kind == "xray")
+                    .map(|row| row.name.clone());
+                self.state.selected_kind = Some("xray");
+                self.state.selected_profile = Some(id);
+                // Профиль вне узкого плана подключается сервером-кандидатом.
+                if !native_subset_plannable(&profile.entry) {
+                    let name = self.state.selected_name.clone().unwrap_or_default();
+                    // Только кандидаты, которые принимает системный helper;
+                    // перед подключением выбор повторяется по скорости.
+                    self.selected = crate::full_profile_servers::first(&profile, id, &name, true);
+                    if self.selected.is_some() {
+                        self.state.selected_kind = Some(crate::full_profile_servers::KIND);
+                    }
+                }
+                self.selected_native = Some(profile);
+                self.selected_native_token = Some(selection);
+            }
+            yonik_import::ProfileEntry::Server(_) => {
+                if kind != CatalogKind::Server {
+                    return Err(DesktopError("profile_unavailable").into());
+                }
+                let legacy = self
+                    .service()
+                    .select_profile(id, profile.snapshot_revision)
+                    .await
+                    .map_err(SourceFailure::selection)?;
+                if self
+                    .service()
+                    .schedule_generation(profile.source_id)
+                    .await
+                    .map_err(SourceFailure::subscription)?
+                    != Some(profile.source_generation)
+                {
+                    return Err(DesktopError("profile_unavailable").into());
+                }
+                self.state.selected_name = Some(legacy.profile.name.clone());
+                self.state.selected_kind = Some("server");
+                self.state.selected_profile = Some(id);
+                self.selected = Some(legacy);
+            }
+        }
+        Ok(())
+    }
     async fn source_command(&mut self, command: Command) -> SourceResult<()> {
         if self.native_blocks(&command) {
             return Err(DesktopError("profile_unavailable").into());
@@ -3003,85 +3070,7 @@ impl Actor {
                 self.state.offset = offset;
                 self.page().await
             }
-            Command::SelectCatalog { kind, id, page } => {
-                let selection = self.catalog_selection(kind, id, page)?;
-                self.clear_selection();
-                let profile = self
-                    .service()
-                    .select_catalog_profile(selection.clone())
-                    .await
-                    .map_err(SourceFailure::subscription)?;
-                if Some(profile.source_id) != self.state.source_id
-                    || self.catalog_coordinates
-                        != Some((
-                            profile.source_id,
-                            profile.source_generation,
-                            profile.snapshot_generation,
-                            profile.snapshot_revision,
-                        ))
-                    || self
-                        .service()
-                        .schedule_generation(profile.source_id)
-                        .await
-                        .map_err(SourceFailure::subscription)?
-                        != Some(profile.source_generation)
-                {
-                    return Err(DesktopError("profile_unavailable").into());
-                }
-                self.state.selected_catalog_page = Some(page);
-                match &profile.entry {
-                    yonik_import::ProfileEntry::Xray(_) => {
-                        if kind != CatalogKind::Xray {
-                            return Err(DesktopError("profile_unavailable").into());
-                        }
-                        self.state.selected_name = self
-                            .state
-                            .profiles
-                            .iter()
-                            .find(|row| row.id == id && row.kind == "xray")
-                            .map(|row| row.name.clone());
-                        self.state.selected_kind = Some("xray");
-                        self.state.selected_profile = Some(id);
-                        // Профиль вне узкого плана подключается сервером-кандидатом.
-                        if !native_subset_plannable(&profile.entry) {
-                            let name = self.state.selected_name.clone().unwrap_or_default();
-                            // Только кандидаты, которые принимает системный helper;
-                            // перед подключением выбор повторяется по скорости.
-                            self.selected =
-                                crate::full_profile_servers::first(&profile, id, &name, true);
-                            if self.selected.is_some() {
-                                self.state.selected_kind = Some(crate::full_profile_servers::KIND);
-                            }
-                        }
-                        self.selected_native = Some(profile);
-                        self.selected_native_token = Some(selection);
-                    }
-                    yonik_import::ProfileEntry::Server(_) => {
-                        if kind != CatalogKind::Server {
-                            return Err(DesktopError("profile_unavailable").into());
-                        }
-                        let legacy = self
-                            .service()
-                            .select_profile(id, profile.snapshot_revision)
-                            .await
-                            .map_err(SourceFailure::selection)?;
-                        if self
-                            .service()
-                            .schedule_generation(profile.source_id)
-                            .await
-                            .map_err(SourceFailure::subscription)?
-                            != Some(profile.source_generation)
-                        {
-                            return Err(DesktopError("profile_unavailable").into());
-                        }
-                        self.state.selected_name = Some(legacy.profile.name.clone());
-                        self.state.selected_kind = Some("server");
-                        self.state.selected_profile = Some(id);
-                        self.selected = Some(legacy);
-                    }
-                }
-                Ok(())
-            }
+            Command::SelectCatalog { kind, id, page } => self.select_catalog(kind, id, page).await,
             Command::CatalogFavorite {
                 kind,
                 id,
@@ -3497,21 +3486,6 @@ impl Actor {
                 )
                 .await
             }
-            Command::SetSubscriptionSchedule {
-                interval_seconds,
-                background,
-            } => {
-                if interval_seconds < 86400 {
-                    return Err(DesktopError("invalid_input"));
-                }
-                let mut preferences = self.preferences.clone();
-                preferences.subscription_interval_seconds = interval_seconds;
-                preferences.subscription_background = background;
-                self.save_preferences(preferences)?;
-                self.state.subscription_interval_seconds = interval_seconds;
-                self.state.subscription_background = background;
-                Ok(())
-            }
             Command::SetLanguage { language } => {
                 if !matches!(language.as_str(), "ru" | "en") {
                     return Err(DesktopError("invalid_input"));
@@ -3763,7 +3737,7 @@ mod settings_tests {
             .expect("mixed external prefs");
         let published = fs::read(directory.0.join("preferences.json")).expect("published");
         let conflict = actor
-            .startup_save("1".into(), "0".into(), Some((false, true)), &control, 0)
+            .startup_save("1".into(), "0".into(), (false, true), &control, 0)
             .await
             .expect_err("stale writer");
         assert_eq!(conflict.key(), "startup_conflict");
@@ -3781,7 +3755,7 @@ mod settings_tests {
             published
         );
         actor
-            .startup_save("2".into(), "1".into(), Some((false, true)), &control, 0)
+            .startup_save("2".into(), "1".into(), (false, true), &control, 0)
             .await
             .expect("explicit retry");
         assert_eq!(actor.state.startup.revision, "2");
@@ -3804,7 +3778,7 @@ mod settings_tests {
         actor.state.startup.xdg_root = Some(directory.0.clone());
 
         actor
-            .startup_save("3".into(), "2".into(), Some((true, true)), &control, 0)
+            .startup_save("3".into(), "2".into(), (true, true), &control, 0)
             .await
             .expect("published");
         assert_eq!(actor.state.startup.save, "durability_unknown");
@@ -4279,9 +4253,7 @@ fn reject_unavailable_command(
     cause: Cause,
     generation: u64,
 ) {
-    if let Command::StartupPreferencesSet { request_id, .. }
-    | Command::AutoconnectTargetSet { request_id, .. } = command
-    {
+    if let Command::StartupPreferencesSet { request_id, .. } = command {
         state.startup.request_id = Some(request_id.clone());
         state.startup.save = "error";
         state.startup.error = Some(error);
@@ -4424,8 +4396,6 @@ async fn run(
     config.startup_observer.emit(StartupPhase::Preferences);
     let (preferences_store, preferences, warning) = Store::open(&config.data_dir);
     state.language = preferences.language.clone();
-    state.subscription_interval_seconds = preferences.subscription_interval_seconds;
-    state.subscription_background = preferences.subscription_background;
     state.preferences_warning = warning;
     state.maintenance_available = true;
     state.ready = true;
@@ -4650,10 +4620,13 @@ async fn run(
             origin.elapsed(),
             "state",
         );
-        let interval = Duration::from_secs(actor.preferences.subscription_interval_seconds as u64);
-        scheduled.background_enabled = actor.preferences.subscription_background;
+        // Обслуживание заменяет планировщик новым экземпляром: фон включается
+        // на каждом проходе, а не однажды при создании.
+        scheduled.background_enabled = config.background_updates;
+        #[cfg(not(feature = "test-support"))]
+        let interval = SUBSCRIPTION_INTERVAL;
         #[cfg(feature = "test-support")]
-        let interval = config.scheduler_interval.unwrap_or(interval);
+        let interval = config.scheduler_interval.unwrap_or(SUBSCRIPTION_INTERVAL);
         if let Err(error) = scheduled.set_interval(interval) {
             actor
                 .state
@@ -4844,6 +4817,7 @@ async fn run(
                                         record_system(&mut actor.state, state);
                                         if flight.connecting && matches!(state, SystemState::TunnelStarting | SystemState::VerifiedRules) {
                                             actor.state.network_lock_reason = None;
+                                            if let Some(target) = flight.autoconnect_target.clone() { actor.remember_autoconnect_target(target); }
                                         }
                                         if disconnect_unlock {
                                             // Блокировку снимает следующий Unlock: это ещё отключение.
@@ -5110,14 +5084,13 @@ async fn run(
                 if from_startup {
                     let validation = tokio::time::timeout(Duration::from_secs(5), actor.startup_revalidate(&control, envelope.generation)).await;
                     if !matches!(validation, Ok(Ok(()))) {
-                        actor.state.startup.attempt = "blocked";
-                        actor.state.startup.error = Some(match validation { Ok(Err(error)) => error.key(), _ => "startup_timeout" });
+                        actor.state.startup.block(match validation { Ok(Err(error)) => error.key(), _ => "startup_timeout" });
                         actor.emit(); continue;
                     }
                     actor.state.startup.attempt = "attempted";
                 }
                 if envelope.generation != control.generation.load(Ordering::SeqCst) {
-                    if let Command::StartupPreferencesSet { request_id, .. } | Command::AutoconnectTargetSet { request_id, .. } = &envelope.command {
+                    if let Command::StartupPreferencesSet { request_id, .. } = &envelope.command {
                         actor.state.startup.request_id = Some(request_id.clone()); actor.state.startup.save = "error"; actor.state.startup.error = Some("cancelled"); actor.emit();
                     }
                     if let Some(request_id) = envelope.command.preset_request_id() {
@@ -5256,7 +5229,7 @@ async fn run(
                 }
                 // Запрет до scheduler.cancel/reserve и любого сетевого эффекта.
                 let local_forbidden = match &envelope.command {
-                    Command::Refresh | Command::SetSourceHwid { .. } | Command::SetSubscriptionSchedule { .. } => actor.state.source_id,
+                    Command::Refresh | Command::SetSourceHwid { .. } => actor.state.source_id,
                     Command::SourceChange { id, .. } => Some(*id),
                     _ => None,
                 };
@@ -5388,7 +5361,7 @@ async fn run(
                                             Err(error) => Err(error.into()),
                                             Ok(request) => {
                                                 system_flight = Some(Flight::start(system_session.take(), Operation::FullProfile(Box::new(request)), system_revision(&actor), envelope.generation, actor.event_log.clone()));
-                                                if let Some(flight) = &mut system_flight { flight.source_generation = actor.state.source_generation; }
+                                                if let Some(flight) = &mut system_flight { flight.source_generation = actor.state.source_generation; flight.autoconnect_target = actor.selected_target(); }
                                                 actor.state.can_stop = true; system_active = true;
                                                 actor.state.active_name = actor.state.selected_name.clone(); actor.state.active_engine = Some(EngineChoice::Xray);
                                                 actor.state.system_state = "Unknown"; actor.state.status = "Preparing"; Ok(())
@@ -5400,8 +5373,7 @@ async fn run(
                         }
                     }
                     ref command if actor.native_blocks(command) => Err(DesktopError("profile_unavailable").into()),
-                    Command::StartupPreferencesSet { request_id, expected_revision, autostart_into_tray, autoconnect } => actor.startup_save(request_id, expected_revision, Some((autostart_into_tray, autoconnect)), &control, envelope.generation).await.map_err(Into::into),
-                    Command::AutoconnectTargetSet { request_id, expected_revision } => actor.startup_save(request_id, expected_revision, None, &control, envelope.generation).await.map_err(Into::into),
+                    Command::StartupPreferencesSet { request_id, expected_revision, autostart_into_tray, autoconnect } => actor.startup_save(request_id, expected_revision, (autostart_into_tray, autoconnect), &control, envelope.generation).await.map_err(Into::into),
                     Command::ImportText { name, text } | Command::ImportFile { name, path: text } => {
                         if refreshing.is_some() || scheduled.fetching || scheduled.deferred.is_some() || scheduled.review.is_some() || actor.pending.is_some() || actor.state.can_stop { Err(DesktopError("busy").into()) }
                         else {
@@ -5579,7 +5551,7 @@ async fn run(
                             match yonik_import::ServerIntent::from_server(&profile.server).map_err(|_| DesktopError("engine_config")).and_then(|server| actor.current_inline_policy().map(|(policy, revision)| (server, policy, revision))) {
                                 Ok((server, policy, routing_revision)) => {
                                     system_flight = Some(Flight::start(system_session.take(), Operation::PolicyConnect(Box::new(server), actor.state.connection_engine().engine(), Box::new(policy), routing_exclusions(&actor.state.routing), routing_revision), system_revision(&actor), envelope.generation, actor.event_log.clone()));
-                                    if let Some(flight) = &mut system_flight { flight.request_id = request_id; flight.source_generation = actor.state.source_generation; }
+                                    if let Some(flight) = &mut system_flight { flight.request_id = request_id; flight.source_generation = actor.state.source_generation; flight.autoconnect_target = actor.selected_target(); }
                                     actor.state.system_tun_available = false;
                                     actor.state.routing_ack = None;
                                     actor.state.can_stop = true; system_active = true;
@@ -6151,7 +6123,6 @@ mod routing_regressions {
             serde_json::json!({"command":"connect"}),
             serde_json::json!({"command":"check_tcp"}),
             serde_json::json!({"command":"routing_apply","expected_revision":1,"request_id":1,"source_generation":1,"snapshot_revision":1,"selected_profile_id":id}),
-            serde_json::json!({"command":"autoconnect_target_set","request_id":"1","expected_revision":"0"}),
         ] {
             let failure = actor
                 .source_command(serde_json::from_value(value).expect("команда"))
@@ -6323,28 +6294,267 @@ mod routing_regressions {
         drop(lock);
         std::fs::remove_dir_all(path).expect("своя fixture");
     }
+    /// Серверы подписки: идентичность профиля — сам сервер, а не имя.
+    fn servers(items: &[(u8, &str)]) -> Vec<u8> {
+        items
+            .iter()
+            .map(|(uuid, name)| {
+                format!("vless://00000000-0000-0000-0000-0000000000{uuid:02}@example.org:443?security=tls#{name}")
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            .into_bytes()
+    }
+    /// Actor с привязкой к собственной БД, как у обычного (не ephemeral) запуска.
+    async fn bound(actor: &mut Actor, path: &Path) {
+        actor.state.ephemeral = false;
+        let database = actor
+            .routing_repository()
+            .database_identity()
+            .await
+            .expect("идентичность БД");
+        actor.state.startup.owner =
+            Some(crate::startup_identity::Identity::capture(path, database).expect("owner"));
+    }
+    fn stored_target(path: &Path) -> serde_json::Value {
+        let stored: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(path.join("preferences.json")).expect("настройки"),
+        )
+        .expect("JSON");
+        stored["autoconnect_target"].clone()
+    }
+    #[tokio::test]
+    async fn цель_автоподключения_переживает_обновление_и_снимается_с_сервером() {
+        use crate::startup_policy::{ProfileKind, Target};
+        let (mut actor, lock, path) = fixture().await;
+        bound(&mut actor, &path).await;
+        actor.source_command(serde_json::from_value(serde_json::json!({"command":"add_source","name":"URI","url":"https://example.org/uri","local_exception":false,"route":"direct","hwid_enabled":false})).expect("источник")).await.expect("источник без fetch");
+        let source = actor.state.source_id.expect("источник");
+        let snapshot = |body| yonik_linux::SnapshotInput {
+            body,
+            metadata: b"{}".to_vec(),
+            validators: None,
+        };
+        actor
+            .routing_repository()
+            .commit_snapshot(source, 1, 0, snapshot(servers(&[(1, "A"), (2, "B")])))
+            .await
+            .expect("первый снимок");
+        actor.page().await.expect("страница");
+        let id = actor
+            .state
+            .profiles
+            .iter()
+            .find(|row| row.name == "B")
+            .expect("сервер B")
+            .id;
+        actor
+            .select_catalog(CatalogKind::Server, id, actor.state.catalog_page)
+            .await
+            .expect("выбор B");
+        let target = actor.selected_target().expect("цель");
+        assert_eq!(target, Target::new(source, id, ProfileKind::Server));
+
+        // Без привязки к БД (ephemeral) цель не записывается.
+        actor.state.ephemeral = true;
+        actor.remember_autoconnect_target(target.clone());
+        assert!(actor.preferences.autoconnect_target.is_none());
+        assert!(!path.join("preferences.json").exists());
+        actor.state.ephemeral = false;
+
+        // Успешное подключение записывает цель и снимает причину несостоявшегося
+        // автоподключения с главного экрана; повтор с той же целью файл не трогает.
+        actor.state.startup.block("startup_target_missing");
+        actor.remember_autoconnect_target(target.clone());
+        assert!(actor.state.startup.blocked_reason.is_none());
+        assert_eq!(actor.state.startup.attempt, "blocked");
+        assert_eq!(actor.preferences.autoconnect_target, Some(target.clone()));
+        assert_eq!(actor.preferences.revision, 1);
+        assert!(actor.state.startup.has_target);
+        assert_eq!(actor.state.startup.revision, "1");
+        assert_eq!(
+            stored_target(&path),
+            serde_json::json!({"source_id": source, "profile_id": id, "kind": "server"})
+        );
+        actor.remember_autoconnect_target(target.clone());
+        assert_eq!(actor.preferences.revision, 1);
+        let (_, reopened, warning) = Store::open(&path);
+        assert!(!warning);
+        assert_eq!(reopened.autoconnect_target, Some(target.clone()));
+        assert_eq!(reopened.repository_identity, actor.state.startup.owner);
+
+        // Обновление подписки с тем же сервером цель не ломает: id сохраняется.
+        actor
+            .routing_repository()
+            .commit_snapshot(
+                source,
+                1,
+                1,
+                snapshot(servers(&[(3, "C"), (2, "B переименован")])),
+            )
+            .await
+            .expect("обновление");
+        actor.clear_selection();
+        let located = actor.startup_locate(&target).await.expect("та же цель");
+        assert_eq!(located.target(), target);
+        actor.startup_apply(located).await.expect("выбор цели");
+        assert_eq!(actor.selected_target(), Some(target.clone()));
+        assert_eq!(actor.state.selected_name.as_deref(), Some("B переименован"));
+
+        // Сервер исчез из подписки: цель не находится и снимается.
+        actor
+            .routing_repository()
+            .commit_snapshot(source, 1, 2, snapshot(servers(&[(3, "C")])))
+            .await
+            .expect("сервер удалён");
+        assert_eq!(
+            actor.startup_locate(&target).await.err(),
+            Some(startup_application::PROFILE_MISSING)
+        );
+        actor.forget_autoconnect_target(&target);
+        assert!(actor.preferences.autoconnect_target.is_none());
+        assert_eq!(actor.preferences.revision, 2);
+        assert!(!actor.state.startup.has_target);
+        assert!(stored_target(&path).is_null());
+        // Удалённый источник — тоже исчезнувший профиль, а не сбой привязки.
+        assert_eq!(
+            actor
+                .startup_locate(&Target::new(source + 100, id, ProfileKind::Server))
+                .await
+                .err(),
+            Some(startup_application::PROFILE_MISSING)
+        );
+        drop(actor);
+        drop(lock);
+        std::fs::remove_dir_all(path).expect("своя fixture");
+    }
+    #[tokio::test]
+    async fn цель_полного_профиля_находится_по_идентичности() {
+        use crate::startup_policy::{ProfileKind, Target};
+        let (mut actor, lock, path) = fixture().await;
+        bound(&mut actor, &path).await;
+        let original = include_bytes!("../../../tests/fixtures/xray-full-profile-seven.json");
+        actor.source_command(serde_json::from_value(serde_json::json!({"command":"add_source","name":"Полные профили","url":"https://example.org/native","local_exception":false,"route":"direct","hwid_enabled":false})).expect("источник")).await.expect("источник без fetch");
+        let source = actor.state.source_id.expect("источник");
+        actor
+            .routing_repository()
+            .commit_snapshot(
+                source,
+                1,
+                0,
+                yonik_linux::SnapshotInput {
+                    body: original.to_vec(),
+                    metadata: b"{}".to_vec(),
+                    validators: None,
+                },
+            )
+            .await
+            .expect("DATA snapshot");
+        actor.reload().await.expect("каталог");
+        let id = actor.state.profiles[3].id;
+        actor
+            .select_catalog(CatalogKind::Xray, id, actor.state.catalog_page)
+            .await
+            .expect("выбор полного профиля");
+        let target = actor.selected_target().expect("цель");
+        assert_eq!(target, Target::new(source, id, ProfileKind::FullProfile));
+        actor.remember_autoconnect_target(target.clone());
+        assert_eq!(stored_target(&path)["kind"], "full_profile");
+
+        actor.clear_selection();
+        let located = actor.startup_locate(&target).await.expect("профиль");
+        assert_eq!(located.target(), target);
+        actor.startup_apply(located).await.expect("выбор цели");
+        assert_eq!(actor.selected_target(), Some(target.clone()));
+        assert!(actor.selected_native.is_some());
+        // Тот же id в пространстве серверов — другой профиль.
+        assert_eq!(
+            actor
+                .startup_locate(&Target::new(source, id, ProfileKind::Server))
+                .await
+                .err(),
+            Some(startup_application::PROFILE_MISSING)
+        );
+        assert_eq!(
+            actor
+                .startup_locate(&Target::new(source, id + 1000, ProfileKind::FullProfile))
+                .await
+                .err(),
+            Some(startup_application::PROFILE_MISSING)
+        );
+        drop(actor);
+        drop(lock);
+        std::fs::remove_dir_all(path).expect("своя fixture");
+    }
+    #[test]
+    fn цель_записывается_только_после_успешного_запуска_туннеля() {
+        // Запись цели — в ветке результата Connect без устаревания и только при
+        // состояниях запуска туннеля; цель берётся из профиля самого Connect.
+        let source = include_str!("backend.rs");
+        let success = source
+            .split("if flight.connecting && matches!(state, SystemState::TunnelStarting | SystemState::VerifiedRules) {")
+            .nth(1)
+            .and_then(|rest| rest.split('}').next())
+            .expect("ветка успешного Connect");
+        assert!(success.contains("actor.remember_autoconnect_target(target)"));
+        // Оба пути Connect: полный профиль и политика (включая «Переподключиться»).
+        let production = source
+            .split("mod routing_regressions {")
+            .next()
+            .expect("код до тестов");
+        assert_eq!(
+            production
+                .matches("flight.autoconnect_target = actor.selected_target();")
+                .count(),
+            2
+        );
+    }
     async fn send(actor: &mut Actor, value: serde_json::Value) -> Result<()> {
         actor
             .command(serde_json::from_value(value).expect("контракт команды редактора"))
             .await
     }
     #[tokio::test]
-    async fn сохранённое_ядро_не_читается_и_сохраняется_как_было() {
+    async fn сохранённое_ядро_v3_не_читается_и_не_записывается() {
         let (mut actor, lock, path) = fixture().await;
-        actor.preferences.engine = "sing-box".into();
+        {
+            use std::io::Write as _;
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path.join("preferences.json"))
+                .expect("настройки v3");
+            file.write_all(br#"{"version":3,"engine":"sing-box","port":null,"probe_url":"https://www.gstatic.com/generate_204","probe_status":204,"language":"ru","subscription_interval_seconds":86400,"subscription_background":false}"#)
+                .expect("запись fixture");
+        }
+        let (store, preferences, warning) = Store::open(&path);
+        assert!(!warning);
+        actor.preferences_store = store;
+        actor.preferences = preferences;
         send(
             &mut actor,
             serde_json::json!({"command":"set_language","language":"en"}),
         )
         .await
         .expect("другая настройка");
-        // Legacy-поле записывается как было (ADR-017), но на подключение не влияет.
-        assert_eq!(actor.preferences.engine, "sing-box");
+        // Первая запись переводит файл в v4 без снятых полей (ADR-016).
         let stored: serde_json::Value = serde_json::from_slice(
             &std::fs::read(path.join("preferences.json")).expect("настройки"),
         )
         .expect("JSON");
-        assert_eq!(stored["engine"], "sing-box");
+        assert_eq!(stored["version"], crate::preferences::VERSION);
+        assert_eq!(stored["language"], "en");
+        for removed in [
+            "engine",
+            "port",
+            "probe_url",
+            "probe_status",
+            "subscription_interval_seconds",
+            "subscription_background",
+        ] {
+            assert!(stored.get(removed).is_none(), "{removed}");
+        }
         actor.state.ready = true;
         actor.emit();
         assert_eq!(actor.state.connection_engine().engine(), Engine::Xray);
@@ -6851,10 +7061,9 @@ mod routing_regressions {
         };
         check(&mut actor, Some(ConnectBlocker::RoutingPresetUnavailable));
 
-        // Сохранённый в прежних версиях выбор sing-box не блокирует Connect:
-        // подключение всегда идёт через Xray.
+        // Подключение всегда идёт через Xray; выбор ядра прежних версий
+        // при чтении настроек отбрасывается.
         actor.state.routing = crate::editor::Draft::default();
-        actor.preferences.engine = "sing-box".into();
         check(&mut actor, None);
         assert_eq!(actor.state.connection_engine().engine(), Engine::Xray);
 
@@ -7806,6 +8015,9 @@ pub(crate) struct Flight {
     /// Unlock — продолжение явного «Отключить» или выхода (ADR-018).
     disconnecting: bool,
     pub mutating: bool,
+    /// Профиль подключения; после успешного запуска туннеля становится целью
+    /// автоподключения (ADR-016).
+    pub autoconnect_target: Option<crate::startup_policy::Target>,
 }
 impl Flight {
     pub fn start(
@@ -7897,6 +8109,7 @@ impl Flight {
             unlocking,
             disconnecting: false,
             mutating,
+            autoconnect_target: None,
         }
     }
 }
