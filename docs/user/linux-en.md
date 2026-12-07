@@ -220,7 +220,9 @@ binary there. Normal launches stay visible; hidden launch requires a registered
 tray, otherwise the window appears.
 
 Closing the window with a working tray can hide it and leave the session running.
-Choose **Quit and Disconnect** in the tray for full exit and wait for shutdown. Relaunching with
+Choose **Quit and Disconnect** in the tray or at the end of **Settings** for full
+exit and wait for shutdown. Without a tray (for example, GNOME without the
+AppIndicator extension), closing the window performs **Quit and Disconnect**. Relaunching with
 the same data-dir restores the existing instance. If the outcome of Stop is
 unknown, repeat Stop if offered and retain a sanitized error description.
 
@@ -232,8 +234,10 @@ traffic does not bypass the VPN. The main screen then shows "Network blocked"
 with the reason: press **Connect** or **Unblock network** (the same action is in
 **Settings → Connection** and in the tray **Disconnect** item). Switching the
 server or routing while connecting cancels the connection the same way as
-**Disconnect**. If the block cannot be removed on quit, the application stays
-open and shows its window; quitting again leaves the network blocked: on the
+**Disconnect**. If the block cannot be removed on quit, or the helper does not
+confirm the stop, the application stays open and shows its window with the
+reason; quitting again closes it without disconnecting and leaves the network
+blocked: on the
 next launch the application shows "Network blocked" right away, remove the
 block there. Do not flush network state manually.
 

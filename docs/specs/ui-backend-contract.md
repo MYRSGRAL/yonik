@@ -19,6 +19,7 @@ helper ([ADR-011](decisions.md#adr-011-только-системный-tun)); в
 | Условие snapshot | Кнопка и карточка |
 | --- | --- |
 | `closed=true` | Команды больше не отправляются; действуют правила завершения host |
+| `quit_failed` | Выход не состоялся: helper не подтвердил Stop. `mainQuitFailedLabel` объясняет, что повторный выход закроет приложение без отключения и сеть останется заблокированной |
 | `ready=false` | Подключение недоступно, показывается инициализация или ошибка старта |
 | `ready && can_stop` | Основное действие отправляет `stop`; карточка показывает `active_name`, а не новый выбор |
 | `ready && network_lock` | Статус «Сеть заблокирована», текст причины `network_lock`, кнопка `mainUnlockButton` («Разблокировать сеть», `system_unlock`); основная кнопка остаётся «Подключить» по `can_connect` |
@@ -236,7 +237,14 @@ SIGINT/SIGTERM) — явное отключение: backend отправляе�
 и пункт трея недоступны при `Stopping` и `system_busy`). Пока идёт Unlock,
 `status` — `Stopping`, `system_busy == true`, `can_stop == false`, а
 `network_lock == null`. Успех — `NoManagedPolicy`. Неудачный Stop Unlock не вызывает:
-`can_stop` остаётся, `shutdown` даёт `cleanup_failed`. Неудачный Unlock
+`can_stop` остаётся, `shutdown` даёт `cleanup_failed` и `quit_failed == true`
+(host не закрыт). Пока `quit_failed`, следующий `shutdown` (или SIGINT/SIGTERM)
+закрывает host без нового Stop и без Unlock: сессия брошена, как при потере
+controller, helper останавливает TUN и сохраняет блокировку kill switch.
+`quit_failed` сбрасывает любой `stop` (выход снова обычный, со Stop и Unlock)
+и окончание сессии (`can_stop == false`). Главный экран при `quit_failed`
+показывает `mainQuitFailedLabel`: повторный выход закроет приложение без
+отключения, сеть останется заблокированной. Неудачный Unlock
 оставляет `can_unlock`, `connection_error` с ошибкой helper и
 `network_lock == "network_unlock_failed"`; `shutdown` в этом случае не
 закрывает host (`closed == false`), повторный `shutdown` (или следующий
