@@ -147,8 +147,10 @@ and verified its rules; internet access is not checked separately. TCP in
 Language, login startup and the autoconnect target persist in preferences.
 Preserve the original preferences file on read/write errors and resolve
 permissions/access instead of deleting it. This version switches preferences to
-format 4 on the first settings change; the previous version cannot read such a
-file and starts with default settings without changing it.
+format 4 on the first file write: a settings change or the first successful
+connection (it remembers the autoconnect target even when autoconnect is off).
+The previous version cannot read such a file and starts with default settings
+without changing it.
 
 **Routing.** The “Routing: …” line on the main screen shows the mode and opens the
 section. **Rule-based** sends Russian sites and services direct (built-in list),
