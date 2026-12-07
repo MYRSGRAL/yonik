@@ -94,7 +94,7 @@ def main() -> None:
             "cleanup_failed",
             "storage",
             "invalid_json",
-            "check_timeout",
+            "source_requires_vpn",
             "dns_failed",
             "system_timeout",
             "negative clipboard unchanged",

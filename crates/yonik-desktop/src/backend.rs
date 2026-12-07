@@ -58,6 +58,9 @@ use zeroize::Zeroizing;
 #[derive(Clone)]
 pub struct HostConfig {
     data_dir: PathBuf,
+    /// Legacy: каталог ядер снятого локального прокси. Desktop его не читает —
+    /// ядро выбирает helper из системного реестра (ADR-011); параметр остаётся
+    /// ради совместимости API тестов, примеров и флага `--engine-dir`.
     engine_dir: PathBuf,
     ephemeral_key: Option<Zeroizing<[u8; 32]>>,
     system_subscription_policy: bool,
@@ -200,6 +203,7 @@ impl HostConfig {
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
     }
+    /// Legacy-значение без потребителей в desktop; см. поле `engine_dir`.
     pub fn engine_dir(&self) -> &Path {
         &self.engine_dir
     }
@@ -468,6 +472,10 @@ enum Command {
     SystemUnlock,
     Connect,
     Stop,
+    /// Stop для «Переподключиться»: та же внутренняя остановка, что при смене
+    /// выбора во время подключения, — без Unlock (ADR-018). Блокировка kill
+    /// switch держится до нового подключения, окна без защиты нет.
+    StopKeepLock,
     Shutdown,
 }
 impl Command {
@@ -937,6 +945,7 @@ impl DesktopHost {
                 | Command::SystemUnlock
                 | Command::Connect
                 | Command::Stop
+                | Command::StopKeepLock
                 | Command::Shutdown
                 | Command::CheckTcp
                 | Command::CheckBatch
@@ -2063,6 +2072,70 @@ impl Actor {
         Ok(())
     }
 
+    /// Черновик маршрутизации при запуске (ADR-014, ADR-017).
+    ///
+    /// Без строки черновика новая установка получает значения ADR-014 и сразу
+    /// их сохраняет: иначе следующий запуск, когда появятся подписки, принял
+    /// бы её за обновление. Установка прежней версии (есть файл настроек или
+    /// источники) держит в памяти прежний черновик по умолчанию и ничего не
+    /// пишет: обновление не включает RU Direct и исключения сетей VPN без
+    /// согласия и не мешает откату.
+    async fn restore_routing(&mut self, preferences_found: bool) {
+        const STORAGE_TIMEOUT: Duration = Duration::from_secs(5);
+        let stored =
+            tokio::time::timeout(STORAGE_TIMEOUT, self.routing_repository().routing_draft())
+                .await
+                .unwrap_or(Err(yonik_linux::RepositoryError::Storage));
+        let draft = match stored {
+            Ok(None) => {
+                // Ошибка чтения источников — тоже признак прежней установки:
+                // молча менять маршрутизацию хуже, чем не включить умолчания.
+                let existing = preferences_found
+                    || !matches!(
+                        tokio::time::timeout(STORAGE_TIMEOUT, self.routing_repository().list_ids()).await,
+                        Ok(Ok(ids)) if ids.is_empty()
+                    );
+                if existing {
+                    crate::editor::Draft::default()
+                } else {
+                    let draft = crate::editor::Draft::new_install(presets::BUILTIN_SNAPSHOT);
+                    // Сбой записи оставляет черновик в памяти: его сохранит
+                    // первое изменение маршрутизации.
+                    if let Ok(Ok(revision)) = tokio::time::timeout(
+                        STORAGE_TIMEOUT,
+                        self.routing_repository()
+                            .save_routing_draft(0, draft.json().into_bytes()),
+                    )
+                    .await
+                    {
+                        self.routing_revision = Some(revision);
+                    }
+                    draft
+                }
+            }
+            Ok(Some((revision, raw))) => match std::str::from_utf8(&raw)
+                .ok()
+                .and_then(|s| crate::editor::Draft::parse(s).ok())
+            {
+                Some(draft) => {
+                    self.routing_revision = Some(revision);
+                    draft
+                }
+                None => return self.routing_storage_failed(),
+            },
+            Err(_) => return self.routing_storage_failed(),
+        };
+        self.state.routing = draft;
+        self.state.routing_preset = None;
+        self.refresh_routing_preset();
+    }
+    fn routing_storage_failed(&mut self) {
+        self.routing_revision = None;
+        self.state
+            .error_contexts
+            .clear(crate::diagnostics::context::Slot::Error);
+        self.state.error = Some("routing_storage");
+    }
     /// Разрешает политику с пресетом один раз на черновик, а не на каждый
     /// emit. Замена `routing` сбрасывает кеш. Неудача повторяется не чаще
     /// `PRESET_RETRY`: временно недоступный пресет не блокирует System до
@@ -2526,21 +2599,24 @@ impl Actor {
         }
         // Полный профиль не применяет пресеты и правила маршрутизации: его
         // маршрутизацию задаёт сам профиль, поэтому они не блокируют Connect.
+        // `profile_unavailable` остаётся только за расхождением выбора и
+        // ревизии в `native_connect_intent`: повторный выбор не чинит ни план
+        // профиля, ни отсутствующий компонент Xray.
         let intent = self.native_connect_intent(control, generation).await?;
         let mode = yonik_linux::FullProfileMode::System;
         yonik_linux::full_profile_plan_preflight(mode, &intent)
-            .map_err(|_| DesktopError("profile_unavailable"))?;
+            .map_err(|_| DesktopError("full_profile_unsupported"))?;
         let binary = tokio::task::spawn_blocking(|| {
             yonik_linux::helper::TrustedRegistry::system()
                 .and_then(|registry| registry.full_profile_snapshot())
         })
         .await
-        .map_err(|_| DesktopError("profile_unavailable"))?
-        .map_err(|_| DesktopError("profile_unavailable"))?;
+        .map_err(|_| DesktopError("engine_failed"))?
+        .map_err(|_| DesktopError("full_profile_runtime_missing"))?;
         // Новая await boundary: source/revision/selection и generation заново.
         let intent = self.native_connect_intent(control, generation).await?;
         yonik_linux::full_profile_image_preflight(mode, &intent, &binary)
-            .map_err(|_| DesktopError("profile_unavailable"))?;
+            .map_err(|_| DesktopError("full_profile_runtime_missing"))?;
         if generation != control.generation.load(Ordering::SeqCst) {
             return Err(DesktopError("cancelled").into());
         }
@@ -4501,6 +4577,7 @@ async fn run(
     };
     config.startup_observer.emit(StartupPhase::Preferences);
     let (preferences_store, preferences, warning) = Store::open(&config.data_dir);
+    let preferences_found = preferences_store.found_on_open();
     state.language = preferences.language.clone();
     state.preferences_warning = warning;
     state.maintenance_available = true;
@@ -4551,48 +4628,7 @@ async fn run(
     if let Some(controller) = &actor.presets {
         actor.state.presets = controller.status();
     }
-    match tokio::time::timeout(
-        Duration::from_secs(5),
-        actor.routing_repository().routing_draft(),
-    )
-    .await
-    .unwrap_or(Err(yonik_linux::RepositoryError::Storage))
-    {
-        // Черновика ещё нет: значения новой установки (ADR-014). Он
-        // записывается первым изменением маршрутизации.
-        Ok(None) => {
-            actor.state.routing = crate::editor::Draft::new_install(presets::BUILTIN_SNAPSHOT);
-            actor.state.routing_preset = None;
-            actor.refresh_routing_preset();
-        }
-        Ok(Some((revision, raw))) => match std::str::from_utf8(&raw)
-            .ok()
-            .and_then(|s| crate::editor::Draft::parse(s).ok())
-        {
-            Some(draft) => {
-                actor.state.routing = draft;
-                actor.state.routing_preset = None;
-                actor.routing_revision = Some(revision);
-                actor.refresh_routing_preset();
-            }
-            None => {
-                actor.routing_revision = None;
-                actor
-                    .state
-                    .error_contexts
-                    .clear(crate::diagnostics::context::Slot::Error);
-                actor.state.error = Some("routing_storage");
-            }
-        },
-        Err(_) => {
-            actor.routing_revision = None;
-            actor
-                .state
-                .error_contexts
-                .clear(crate::diagnostics::context::Slot::Error);
-            actor.state.error = Some("routing_storage");
-        }
-    }
+    actor.restore_routing(preferences_found).await;
     actor.state.startup.custody = config.startup_custody.take();
     actor.state.startup.xdg_root = config.startup_xdg_root.clone();
     actor.state.startup.owner = tokio::time::timeout(
@@ -4629,6 +4665,9 @@ async fn run(
     // сохраняют.
     let mut disconnect_requested = false;
     let mut disconnect_unlock = false;
+    // Stop без Unlock для «Переподключиться» (`stop_keep_lock`): оставшаяся
+    // блокировка — следствие действия пользователя, а не обрыва.
+    let mut reconnect_stop = false;
     let mut system_poll = tokio::time::interval(Duration::from_secs(2));
     let mut refreshing: Option<RefreshTask> = None;
     type LocalTask = (
@@ -4823,7 +4862,7 @@ async fn run(
                     actor.state.system_busy = true;
                     actor.state.system_state = "Unknown";
                     actor.state.status = "Unknown";
-                    if let Some(flight) = &system_flight { flight.cancel.send_replace(true); }
+                    if let Some(flight) = &mut system_flight { flight.background = false; flight.cancel.send_replace(true); }
                 }
                 if let Some(job) = &preset_job { actor.state.presets.stopping = true; job.stop(); }
                 tunnel.send_replace(false);
@@ -4897,7 +4936,9 @@ async fn run(
                                 let unlocked = matches!(result, Ok(SystemState::NoManagedPolicy));
                                 if flight.connecting || (flight.mutating && !flight.unlocking && result.is_err()) { system_active = flight_may_be_active(flight.connecting, reached_helper, &result); }
                                 let mut retained_after_stop = false;
+                                let mut reconnect_lock = false;
                                 if flight.stopping {
+                                    reconnect_lock = std::mem::take(&mut reconnect_stop);
                                     system_active = !matches!(result, Ok(SystemState::NoManagedPolicy | SystemState::VerifiedRules | SystemState::RecoveryRequired));
                                     system_stop = false;
                                     retained_after_stop = stop_retained_block(&result);
@@ -4932,8 +4973,9 @@ async fn run(
                                             actor.state.disconnecting = true;
                                         } else if retained_after_stop {
                                             // Внутренняя остановка (подключение отменено сменой
-                                            // выбора или сети) сохраняет блокировку kill switch.
-                                            actor.state.network_lock_reason = Some(NETWORK_LOCK_CONNECTION_LOST);
+                                            // выбора или сети, «Переподключиться») сохраняет
+                                            // блокировку kill switch.
+                                            actor.state.network_lock_reason = Some(if reconnect_lock { NETWORK_LOCKED } else { NETWORK_LOCK_CONNECTION_LOST });
                                         }
                                     },
                                     Err(error) => {
@@ -4964,13 +5006,18 @@ async fn run(
                     actor.emit();
                 }
             }
-            _ = system_poll.tick(), if system_flight.is_none() && system_session.is_some() && !quitting => {
+            // Опрос нужен, только пока сессия может быть активна: после Stop или
+            // NoManagedPolicy состояние helper меняют лишь действия пользователя
+            // (ADR-008). Фоновый State не занимает helper для UI: при активной
+            // сессии Connect и так закрыт, а `system_busy` мигал бы каждые 2 с.
+            _ = system_poll.tick(), if system_active && system_flight.is_none() && system_session.is_some() && !quitting => {
                 if system_session.as_ref().is_some_and(|session| session.snapshot() == SystemState::Unknown) {
                     record_system(&mut actor.state, SystemState::Unknown); actor.emit();
                 }
                 let generation = control.generation.load(Ordering::SeqCst);
-                system_flight = Some(Flight::start(system_session.take(), Operation::State, system_revision(&actor), generation, actor.event_log.clone()));
-                actor.state.system_busy = true; actor.emit();
+                let mut flight = Flight::start(system_session.take(), Operation::State, system_revision(&actor), generation, actor.event_log.clone());
+                flight.background = true;
+                system_flight = Some(flight);
             }
             _ = &mut provider => {},
             changed = system_policy.changed(), if provider_enabled => {
@@ -5054,7 +5101,9 @@ async fn run(
             }
             _ = network_changed(&mut network) => {
                 actor.state.system_tun_available = false;
-                if let Some(flight) = system_flight.as_ref().filter(|f| f.connecting) {
+                // После отправки Apply сеть меняет сам helper; итог подключения
+                // он сверяет сам, а активную сессию дальше проверяет опрос State.
+                if let Some(flight) = system_flight.as_ref().filter(|f| f.cancels_on_network_change()) {
                     flight.cancel.send_replace(true);
                     system_stop = true;
                 }
@@ -5470,7 +5519,7 @@ async fn run(
                             match actor.native_connect_preflight(&Command::Connect, &control, envelope.generation, false).await {
                                 Err(error) => Err(error),
                                 Ok(intent) => {
-                                    if yonik_linux::full_profile_preflight(yonik_linux::FullProfileMode::System).is_err() { Err(DesktopError("profile_unavailable").into()) }
+                                    if yonik_linux::full_profile_preflight(yonik_linux::FullProfileMode::System).is_err() { Err(DesktopError("full_profile_unsupported").into()) }
                                     else if envelope.generation != control.generation.load(Ordering::SeqCst) { Err(DesktopError("cancelled").into()) }
                                     else {
                                         let mut selection = [0; 32];
@@ -5653,6 +5702,11 @@ async fn run(
                             Err(error) => Err(error),
                         } }
                     }
+                    // Ручная проверка состояния присоединяется к уже идущему фоновому State.
+                    Command::SystemState if system_flight.as_ref().is_some_and(|flight| flight.background) => {
+                        if let Some(flight) = system_flight.as_mut() { flight.background = false; }
+                        actor.state.status = "Unknown"; Ok(())
+                    }
                     Command::SystemState | Command::SystemUnlock => {
                         if system_flight.is_some() || (system_active && matches!(envelope.command, Command::SystemUnlock)) { Err(DesktopError("busy").into()) }
                         else {
@@ -5661,12 +5715,29 @@ async fn run(
                             actor.state.status = "Unknown"; Ok(())
                         }
                     }
+                    // Остановка или Unlock уже идут: второй Stop не нужен.
+                    Command::StopKeepLock if system_flight.as_ref().is_some_and(|flight| flight.stopping || flight.unlocking) || system_stop => Err(DesktopError("busy").into()),
+                    Command::StopKeepLock => {
+                        // Подключение в полёте отменяется так же, как сменой выбора;
+                        // State (фоновый или ручной) дожидается своего итога.
+                        if let Some(flight) = system_flight.as_ref().filter(|flight| flight.connecting) { flight.cancel.send_replace(true); }
+                        if system_active || system_flight.as_ref().is_some_and(|flight| flight.mutating) {
+                            system_stop = true;
+                            reconnect_stop = true;
+                            actor.state.system_busy = true;
+                            actor.state.system_state = "Unknown";
+                            actor.state.status = "Unknown";
+                        }
+                        Ok(())
+                    }
                     Command::Connect if actor.routing_revision.is_none() => Err(DesktopError("routing_storage").into()),
                     command @ (Command::Connect | Command::RoutingApply { .. }) => {
                         let request_id = if let Command::RoutingApply { request_id, .. } = &command { Some(*request_id) } else { None };
                         if let Err(error) = actor.check_routing_apply(&command).await { Err(error.into()) }
                         else if let Some(blocker) = actor.connect_blocker() { Err(DesktopError(blocker.key()).into()) }
-                        else if actor.state.can_stop || (request_id.is_some() && actor.state.system_recovery_pending) || system_flight.is_some() || refreshing.is_some() || system_stop { Err(DesktopError("busy").into()) }
+                        // Блокировка сети после `stop_keep_lock` не превращается в «занято», как и
+                        // для Connect: допустимость решает helper (ADR-018).
+                        else if actor.state.can_stop || system_flight.is_some() || refreshing.is_some() || system_stop { Err(DesktopError("busy").into()) }
                         else if actor.pending.is_some() || scheduled.review.is_some() { Err(DesktopError("review_required").into()) }
                         else if let Err(error) = actor.refresh_full_profile_server(&control, envelope.generation).await { Err(error) }
                         else if let Some(profile) = actor.selected.as_ref() {
@@ -5736,7 +5807,7 @@ async fn run(
                     }
                 }
 
-                actor.state.system_busy = system_flight.is_some();
+                actor.state.system_busy = system_flight.as_ref().is_some_and(|flight| !flight.background);
                 actor.emit();
             }
         }
@@ -5801,6 +5872,7 @@ async fn run(
             // Остановки не будет (например, подключение отменено до клиента
             // шины): намерение не переносится на следующий внутренний Stop.
             disconnect_requested = false;
+            reconnect_stop = false;
         }
         if system_stop && system_flight.is_none() {
             let generation = control.generation.load(Ordering::SeqCst);
@@ -6125,7 +6197,8 @@ mod routing_regressions {
                     .map(|_| ())
                     .expect_err("закрытый gate до effects")
                     .key(),
-                "profile_unavailable"
+                // План профиля не проходит System: повторный выбор не поможет.
+                "full_profile_unsupported"
             );
             assert_eq!(
                 actor
@@ -6187,10 +6260,46 @@ mod routing_regressions {
                 .map(|_| ())
                 .expect_err("закрытый gate профиля")
                 .key(),
-            "profile_unavailable"
+            "full_profile_unsupported"
         );
         actor.state.system_recovery_pending = false;
         actor.state.can_unlock = false;
+        // План FranceSS проходит System; без доверенного системного реестра
+        // Xray причина — отсутствующий компонент, а не «выберите заново».
+        if yonik_linux::helper::TrustedRegistry::system().is_err() {
+            let france = actor
+                .state
+                .profiles
+                .iter()
+                .find(|row| row.name == "FranceSS")
+                .expect("FranceSS")
+                .id;
+            actor
+                .source_command(Command::SelectCatalog {
+                    kind: CatalogKind::Xray,
+                    id: france,
+                    page,
+                })
+                .await
+                .expect("выбор FranceSS");
+            assert_eq!(
+                actor
+                    .native_connect_preflight(&Command::Connect, &control, 0, false)
+                    .await
+                    .map(|_| ())
+                    .expect_err("нет системного реестра")
+                    .key(),
+                "full_profile_runtime_missing"
+            );
+            actor
+                .source_command(Command::SelectCatalog {
+                    kind: CatalogKind::Xray,
+                    id,
+                    page,
+                })
+                .await
+                .expect("прежний выбор");
+        }
         let intent = actor
             .native_connect_intent(&control, 0)
             .await
@@ -6930,6 +7039,91 @@ mod routing_regressions {
         crate::editor::Draft::parse(std::str::from_utf8(&raw).expect("UTF-8")).expect("черновик")
     }
     #[tokio::test]
+    async fn обновление_без_черновика_сохраняет_прежнюю_маршрутизацию() {
+        use crate::editor::RoutingMode;
+        let (mut actor, lock, path) = fixture().await;
+        let previous = |actor: &Actor| {
+            let routing = &actor.state.routing;
+            assert_eq!(routing.effective_mode(), RoutingMode::All);
+            assert!(!routing.ru_direct_enabled() && !routing.local_vpn_direct);
+            assert_eq!(
+                routing_exclusions(routing),
+                yonik_linux::system_client::LocalExclusions {
+                    lan: true,
+                    local_vpn: false
+                }
+            );
+            // Черновик не записывается: откат читает БД как прежде.
+            assert_eq!(actor.routing_revision, Some(0));
+        };
+        // Настройки v3 прежней версии без строки routing_draft.
+        actor.restore_routing(true).await;
+        previous(&actor);
+        assert!(
+            actor
+                .routing_repository()
+                .routing_draft()
+                .await
+                .expect("хранилище")
+                .is_none()
+        );
+        // Подписка без файла настроек — тоже установка прежней версии.
+        actor
+            .routing_repository()
+            .create_source(b"fixture".to_vec())
+            .await
+            .expect("источник");
+        actor.state.routing = crate::editor::Draft::new_install(presets::BUILTIN_SNAPSHOT);
+        actor.restore_routing(false).await;
+        previous(&actor);
+        assert!(
+            actor
+                .routing_repository()
+                .routing_draft()
+                .await
+                .expect("хранилище")
+                .is_none()
+        );
+        drop(actor);
+        drop(lock);
+        std::fs::remove_dir_all(path).expect("fixture");
+    }
+    #[tokio::test]
+    async fn новая_установка_сохраняет_умолчания_при_первом_запуске() {
+        use crate::editor::RoutingMode;
+        let (mut actor, lock, path) = fixture().await;
+        let defaults = |actor: &Actor| {
+            let routing = &actor.state.routing;
+            assert_eq!(routing.effective_mode(), RoutingMode::Rules);
+            assert!(routing.effective_lan() && routing.local_vpn_direct);
+            assert_eq!(
+                routing.active_preset().map(|r| r.snapshot.as_str()),
+                Some(presets::BUILTIN_SNAPSHOT)
+            );
+        };
+        actor.restore_routing(false).await;
+        defaults(&actor);
+        assert_eq!(actor.routing_revision, Some(1));
+        let stored = stored_draft(&actor).await;
+        assert_eq!(stored.json(), actor.state.routing.json());
+        assert!(stored.mode.is_none() && stored.lan_direct.is_none());
+        // Следующий запуск после добавления подписки не принимает установку
+        // за обновление: умолчания уже сохранены.
+        actor
+            .routing_repository()
+            .create_source(b"fixture".to_vec())
+            .await
+            .expect("источник");
+        actor.state.routing = crate::editor::Draft::default();
+        actor.routing_revision = Some(0);
+        actor.restore_routing(true).await;
+        defaults(&actor);
+        assert_eq!(actor.routing_revision, Some(1));
+        drop(actor);
+        drop(lock);
+        std::fs::remove_dir_all(path).expect("fixture");
+    }
+    #[tokio::test]
     async fn routing_simple_сохраняет_выбор_одной_ревизией_и_проверяет_cas() {
         use crate::editor::RoutingMode;
         let (mut actor, lock, path) = fixture().await;
@@ -7290,7 +7484,12 @@ mod routing_regressions {
         assert_eq!(actor.state.routing.rules.len(), 1);
         // Правило по программе поддерживается (атрибуцию проверяет helper), но
         // helper не совмещает атрибуцию с исключениями LAN и других VPN.
+        // Черновик прежней версии без выбора LAN подключается как раньше:
+        // LAN по умолчанию для него выключена.
         actor.state.routing = rule(1, serde_json::json!({"executables": ["/fixture/app"]}));
+        assert_eq!(actor.state.routing.lan_direct, None);
+        check(&mut actor, None);
+        actor.state.routing.lan_direct = Some(true);
         check(&mut actor, Some(ConnectBlocker::RoutingExclusionsAppRules));
         assert_eq!(
             serde_json::to_value(actor.state.connect_blocker).expect("dto"),
@@ -8159,7 +8358,8 @@ fn helper_cause(error: ClientError) -> Cause {
         ClientError::InvalidRequest => Cause::HelperInvalidRequest,
         ClientError::InvalidHandle => Cause::HelperInvalidHandle,
         ClientError::Stale => Cause::HelperStale,
-        ClientError::Protocol => Cause::HelperProtocol,
+        // Старый helper отверг поле нового клиента — тот же рассинхрон версий.
+        ClientError::Protocol | ClientError::Outdated => Cause::HelperProtocol,
         ClientError::Unavailable => Cause::HelperUnavailable,
     }
 }
@@ -8191,7 +8391,7 @@ fn system_error(error: ClientError) -> &'static str {
         ClientError::Busy => "busy",
         ClientError::OwnerLost => "system_owner_lost",
         ClientError::Deadline | ClientError::Timeout => "system_timeout",
-        ClientError::Protocol => "system_version_mismatch",
+        ClientError::Protocol | ClientError::Outdated => "system_version_mismatch",
         _ => "system_unavailable",
     }
 }
@@ -8249,6 +8449,35 @@ mod helper_refusal_tests {
         assert_eq!(context.code, "SYSTEM_VERSION_MISMATCH");
         assert_eq!(system_error(ClientError::Unavailable), "system_unavailable");
     }
+
+    /// Helper до исключений отвергает `exclusions` кодом `invalid_request`:
+    /// пользователь получает совет перезапустить помощник, а не проверку
+    /// службы, которая работает (ADR-017, O-16).
+    #[test]
+    fn старый_helper_отвергший_исключения_даёт_рассинхрон_версий() {
+        let context = crate::diagnostics::context::ErrorContext::new(
+            Slot::Error,
+            helper_cause(ClientError::Outdated),
+            None,
+        );
+        assert_eq!(
+            system_error(ClientError::Outdated),
+            "system_version_mismatch"
+        );
+        assert_eq!(context.message_key, system_error(ClientError::Outdated));
+        assert_eq!(context.code, "SYSTEM_VERSION_MISMATCH");
+        // Отказ Prepare ничего не установил: сессия не остаётся.
+        assert!(!flight_may_be_active(
+            true,
+            true,
+            &Err(ClientError::Outdated)
+        ));
+        // Прочие отказы запроса остаются прежними.
+        assert_eq!(
+            system_error(ClientError::InvalidRequest),
+            "system_unavailable"
+        );
+    }
 }
 
 /// Может ли после ошибки мутирующей операции остаться сессия helper. Отказы
@@ -8267,6 +8496,7 @@ fn flight_may_be_active(
         Err(ClientError::Unsupported(_)
             | ClientError::Denied
             | ClientError::InvalidRequest
+            | ClientError::Outdated
             | ClientError::Busy)
     )
 }
@@ -8284,6 +8514,60 @@ pub(crate) enum Operation {
     Stop,
     Unlock,
     State,
+}
+/// Окно, в котором смена сети отменяет подключение: только до отправки Apply.
+/// В Apply helper сам создаёт TUN, маршруты, RPDB-правила и DNS линка, а
+/// NetworkMonitor GUI не отличает эти изменения от внешних. Исходную сеть
+/// helper сверяет сам и на внешнюю смену отвечает ошибкой Apply. Окно
+/// закрывается до отправки Apply, поэтому собственные изменения helper,
+/// наблюдаемые только после неё, уже видят его закрытым.
+#[derive(Clone)]
+struct NetworkCancelWindow(Arc<AtomicBool>);
+impl NetworkCancelWindow {
+    fn new(open: bool) -> Self {
+        Self(Arc::new(AtomicBool::new(open)))
+    }
+    fn close(&self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+    fn is_open(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// Граница Apply; тест подменяет IPC фейковой сессией.
+trait ApplyStep {
+    async fn apply_step(
+        &mut self,
+        revision: ProfileRevision,
+        deadline: tokio::time::Instant,
+        cancel: Cancellation,
+    ) -> std::result::Result<SystemState, ClientError>;
+}
+impl ApplyStep for SystemSession {
+    async fn apply_step(
+        &mut self,
+        revision: ProfileRevision,
+        deadline: tokio::time::Instant,
+        cancel: Cancellation,
+    ) -> std::result::Result<SystemState, ClientError> {
+        self.apply(revision, deadline, cancel).await
+    }
+}
+
+/// Apply после успешного Prepare. Окно отмены по сети закрывается до
+/// отправки Apply; после ошибки Prepare Apply не отправляется.
+async fn apply_after_prepare(
+    session: &mut impl ApplyStep,
+    prepared: std::result::Result<(), ClientError>,
+    window: &NetworkCancelWindow,
+    revision: ProfileRevision,
+    deadline: tokio::time::Instant,
+    cancel: Cancellation,
+) -> std::result::Result<SystemState, ClientError> {
+    prepared?;
+    window.close();
+    session.apply_step(revision, deadline, cancel).await
 }
 pub(crate) struct Flight {
     pub cancel: tokio::sync::watch::Sender<bool>,
@@ -8306,8 +8590,15 @@ pub(crate) struct Flight {
     /// Профиль подключения; после успешного запуска туннеля становится целью
     /// автоподключения (ADR-016).
     pub autoconnect_target: Option<crate::startup_policy::Target>,
+    network_cancel: NetworkCancelWindow,
+    /// Фоновый опрос State: не показывается как занятый helper (`system_busy`).
+    pub background: bool,
 }
 impl Flight {
+    /// Отменять ли этот Flight по событию NetworkMonitor.
+    pub fn cancels_on_network_change(&self) -> bool {
+        self.connecting && self.network_cancel.is_open()
+    }
     pub fn start(
         session: Option<SystemSession>,
         operation: Operation,
@@ -8326,6 +8617,8 @@ impl Flight {
         let stopping = matches!(operation, Operation::Stop);
         let unlocking = matches!(operation, Operation::Unlock);
         let mutating = !matches!(operation, Operation::State);
+        let network_cancel = NetworkCancelWindow::new(connecting);
+        let apply_window = network_cancel.clone();
         let (cancel, cancellation) = Cancellation::new();
         let task = tokio::spawn(async move {
             if matches!(&operation, Operation::FullProfile(request) if yonik_linux::full_profile_request_preflight(yonik_linux::FullProfileMode::System, request).is_err())
@@ -8351,18 +8644,23 @@ impl Flight {
             session.revise(revision);
             let result = match operation {
                 Operation::FullProfile(request) => {
-                    match session
+                    let prepared = session
                         .prepare_full_profile(revision, &request, deadline, cancellation.clone())
-                        .await
-                    {
-                        Ok(()) => session.apply(revision, deadline, cancellation).await,
-                        Err(error) => Err(error),
-                    }
+                        .await;
+                    apply_after_prepare(
+                        &mut session,
+                        prepared,
+                        &apply_window,
+                        revision,
+                        deadline,
+                        cancellation,
+                    )
+                    .await
                 }
                 // Флаг `system_tun` из Capabilities здесь не проверяется:
                 // допустимость политики без атрибуции решает helper.
                 Operation::PolicyConnect(server, engine, policy, exclusions, _) => {
-                    match session
+                    let prepared = session
                         .prepare_policy(
                             revision,
                             &server,
@@ -8372,11 +8670,16 @@ impl Flight {
                             deadline,
                             cancellation.clone(),
                         )
-                        .await
-                    {
-                        Ok(()) => session.apply(revision, deadline, cancellation).await,
-                        Err(error) => Err(error),
-                    }
+                        .await;
+                    apply_after_prepare(
+                        &mut session,
+                        prepared,
+                        &apply_window,
+                        revision,
+                        deadline,
+                        cancellation,
+                    )
+                    .await
                 }
                 Operation::Stop => session.stop(deadline, cancellation).await,
                 Operation::Unlock => session.unlock(deadline, cancellation).await,
@@ -8398,7 +8701,106 @@ impl Flight {
             disconnecting: false,
             mutating,
             autoconnect_target: None,
+            network_cancel,
+            background: false,
         }
+    }
+}
+
+#[cfg(test)]
+mod network_cancel_tests {
+    use super::*;
+
+    /// Сессия без IPC: запоминает, было ли окно открыто в момент Apply.
+    struct RecordingApply<'a> {
+        window: &'a NetworkCancelWindow,
+        open_at_apply: Option<bool>,
+    }
+    impl ApplyStep for RecordingApply<'_> {
+        async fn apply_step(
+            &mut self,
+            _revision: ProfileRevision,
+            _deadline: tokio::time::Instant,
+            _cancel: Cancellation,
+        ) -> std::result::Result<SystemState, ClientError> {
+            self.open_at_apply = Some(self.window.is_open());
+            Ok(SystemState::TunnelStarting)
+        }
+    }
+
+    fn flight(connecting: bool, window: NetworkCancelWindow) -> Flight {
+        Flight {
+            cancel: watch::channel(false).0,
+            task: tokio::spawn(async { (None, Ok(SystemState::Unknown)) }),
+            generation: 0,
+            revision: ProfileRevision {
+                source: 0,
+                profile: 0,
+                generation: 0,
+            },
+            routing_revision: None,
+            request_id: None,
+            source_generation: None,
+            connecting,
+            stopping: false,
+            mutating: connecting,
+            unlocking: false,
+            disconnecting: false,
+            autoconnect_target: None,
+            network_cancel: window,
+            background: !connecting,
+        }
+    }
+
+    /// Собственные TUN, маршруты, RPDB и DNS линка helper создаёт в Apply:
+    /// событие NetworkMonitor после отправки Apply не отменяет подключение.
+    #[tokio::test]
+    async fn смена_сети_отменяет_подключение_только_до_apply() {
+        let revision = ProfileRevision {
+            source: 1,
+            profile: 1,
+            generation: 1,
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let window = NetworkCancelWindow::new(true);
+        let connect = flight(true, window.clone());
+        assert!(connect.cancels_on_network_change(), "Prepare ещё идёт");
+        let mut session = RecordingApply {
+            window: &window,
+            open_at_apply: None,
+        };
+        let (_keep, cancel) = Cancellation::new();
+        let state = apply_after_prepare(&mut session, Ok(()), &window, revision, deadline, cancel)
+            .await
+            .expect("Apply");
+        assert_eq!(state, SystemState::TunnelStarting);
+        assert_eq!(session.open_at_apply, Some(false), "окно закрыто до Apply");
+        assert!(!connect.cancels_on_network_change());
+
+        // Ошибка Prepare: Apply не отправляется, отмена по сети остаётся.
+        let window = NetworkCancelWindow::new(true);
+        let mut session = RecordingApply {
+            window: &window,
+            open_at_apply: None,
+        };
+        let (_keep, cancel) = Cancellation::new();
+        assert_eq!(
+            apply_after_prepare(
+                &mut session,
+                Err(ClientError::Busy),
+                &window,
+                revision,
+                deadline,
+                cancel
+            )
+            .await,
+            Err(ClientError::Busy)
+        );
+        assert_eq!(session.open_at_apply, None);
+        assert!(window.is_open());
+
+        // Фоновый State по сети не отменяется.
+        assert!(!flight(false, NetworkCancelWindow::new(false)).cancels_on_network_change());
     }
 }
 
@@ -8423,6 +8825,7 @@ mod system_recovery_tests {
             ClientError::Unsupported(None),
             ClientError::Denied,
             ClientError::InvalidRequest,
+            ClientError::Outdated,
             ClientError::Busy,
         ] {
             assert!(!flight_may_be_active(true, true, &Err(refusal)));

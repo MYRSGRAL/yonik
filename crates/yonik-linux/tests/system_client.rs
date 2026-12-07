@@ -876,6 +876,95 @@ async fn inline_policy_prepare_apply_одноразовый_и_инвалиди�
     );
 }
 
+/// Helper до исключений: закрытый DTO `system_profile_policy` без поля
+/// `exclusions` (`deny_unknown_fields`), отказ — `invalid_request`.
+struct LegacyPolicyHelper;
+#[zbus::interface(name = "cloud.highpriority.yonik.Network1")]
+impl LegacyPolicyHelper {
+    async fn prepare(&self, request: &str) -> Result<String, WireError> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code)]
+        struct Request {
+            version: u32,
+            mode: String,
+            engine: String,
+            kill_switch: bool,
+            server: serde_json::Value,
+            policy: serde_json::Value,
+        }
+        serde_json::from_str::<Request>(request)
+            .map_err(|_| WireError::Error(r#"{"version":1,"error":"invalid_request"}"#.into()))?;
+        Ok(serde_json::json!({"version":1,"handle":vec![42;32]}).to_string())
+    }
+}
+
+#[tokio::test]
+async fn старый_helper_отвергший_исключения_даёт_outdated() {
+    use yonik_linux::system_client::LocalExclusions;
+    let bus = Bus::new();
+    let server = bus.connect().await;
+    server
+        .object_server()
+        .at(SERVICE_PATH, LegacyPolicyHelper)
+        .await
+        .unwrap();
+    server.request_name(SERVICE_NAME).await.unwrap();
+    let (_keep, cancel) = Cancellation::new();
+    let mut client = SystemClient::on_connection(bus.connect().await, deadline(), cancel.clone())
+        .await
+        .unwrap();
+    let report = yonik_import::import_bytes(
+        b"vless://11111111-1111-1111-1111-111111111111@example.org:443?security=tls".to_vec(),
+    )
+    .unwrap();
+    let intent = yonik_import::ServerIntent::from_server(&report.servers[0]).unwrap();
+    let policy = yonik_engine::policy_wire::SystemPolicy::parse(r#"{"version":1,"default_action":"proxy","user_rules":[],"preset_rules":[],"lan":[],"private_networks":[],"private_domains":[]}"#).unwrap();
+    async fn prepare(
+        client: &mut SystemClient,
+        intent: &yonik_import::ServerIntent,
+        policy: &yonik_engine::policy_wire::SystemPolicy,
+        exclusions: LocalExclusions,
+        cancel: yonik_linux::Cancellation,
+    ) -> Result<(), ClientError> {
+        client
+            .prepare_profile_policy_with_exclusions(
+                intent,
+                yonik_engine::Engine::Xray,
+                true,
+                policy,
+                exclusions,
+                deadline(),
+                cancel,
+            )
+            .await
+            .map(|_| ())
+    }
+    // Запрос без исключений прежний helper принимает.
+    let plain = LocalExclusions::default();
+    assert_eq!(
+        prepare(&mut client, &intent, &policy, plain, cancel.clone()).await,
+        Ok(())
+    );
+    // LAN по умолчанию включена: отказ старого helper — рассинхрон версий,
+    // а не неверный запрос клиента.
+    for exclusions in [
+        LocalExclusions {
+            lan: true,
+            local_vpn: false,
+        },
+        LocalExclusions {
+            lan: false,
+            local_vpn: true,
+        },
+    ] {
+        assert_eq!(
+            prepare(&mut client, &intent, &policy, exclusions, cancel.clone()).await,
+            Err(ClientError::Outdated)
+        );
+    }
+}
+
 #[tokio::test]
 async fn bundle_fd_transport_echo_closed_reply_and_no_mutation_retry() {
     use yonik_engine::{

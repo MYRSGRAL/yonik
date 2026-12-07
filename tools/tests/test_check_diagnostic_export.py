@@ -32,7 +32,7 @@ class ExportTests(unittest.TestCase):
         for key in (
             "storage",
             "engine_failed",
-            "check_timeout",
+            "source_requires_vpn",
             "system_timeout",
             "invalid_json",
             "dns_failed",

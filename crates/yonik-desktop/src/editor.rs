@@ -106,7 +106,9 @@ fn action(value: &str) -> Result<Action, &'static str> {
 }
 impl Draft {
     /// Черновик новой установки (ADR-014): «По правилам», встроенный список
-    /// RU Direct, локальная сеть и сети других VPN напрямую.
+    /// RU Direct, локальная сеть и сети других VPN напрямую. Режим и LAN
+    /// выводятся (`effective_mode`, `effective_lan`), а не записываются:
+    /// сохранённый при первом запуске черновик читают и прежние сборки.
     pub fn new_install(builtin_snapshot: &str) -> Self {
         Self {
             ru_direct: Some(PresetReference {
@@ -114,8 +116,6 @@ impl Draft {
                 enabled: true,
             }),
             local_vpn_direct: true,
-            mode: Some(RoutingMode::Rules),
-            lan_direct: Some(true),
             ..Self::default()
         }
     }
@@ -136,9 +136,18 @@ impl Draft {
         })
     }
     /// Без явного выбора локальная сеть идёт напрямую: в системном
-    /// подключении она раньше не работала вовсе (ADR-014).
+    /// подключении она раньше не работала вовсе (ADR-014). Исключение —
+    /// черновик с включённым правилом по программе: helper не совмещает
+    /// атрибуцию с исключениями, и LAN по умолчанию закрыла бы подключение,
+    /// которое до обновления работало.
     pub fn effective_lan(&self) -> bool {
-        self.lan_direct.unwrap_or(true)
+        self.lan_direct.unwrap_or_else(|| !self.has_app_rules())
+    }
+    /// Есть ли включённое правило по программе (нужна атрибуция helper).
+    pub fn has_app_rules(&self) -> bool {
+        self.rules
+            .iter()
+            .any(|rule| rule.enabled && !rule.executables.is_empty())
     }
     /// Включён ли RU Direct (встроенный или свой список) в черновике.
     pub fn ru_direct_enabled(&self) -> bool {

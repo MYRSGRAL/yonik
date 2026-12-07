@@ -51,6 +51,16 @@ class InstallDesktopTests(unittest.TestCase):
         icon.unlink()
         return legacy_entry, legacy_icon
 
+    def test_without_legacy_engine_dir_exec_runs_only_binary(self) -> None:
+        missing = self.root / "missing-engines"
+        with self.assertRaisesRegex(ValueError, "Каталог движков"):
+            installer.install_desktop(self.binary, missing, self.icon, self.data)
+        entry = installer.install_desktop(self.binary, None, self.icon, self.data)
+        self.assertIn(
+            f"\nExec={installer.exec_argument(self.binary)}\n", entry.read_text()
+        )
+        self.assertNotIn("--engine-dir", entry.read_text())
+
     def test_managed_legacy_migrates_and_repeat_has_one_menu_entry(self) -> None:
         legacy_entry, legacy_icon = self.legacy_launcher()
         entry = self.install()

@@ -599,9 +599,6 @@ fn render_match(
     }
     let selector = selector(left)?;
     require(op == "==" || matches!(selector, "ip daddr" | "ip6 daddr"))?;
-    if matches!(selector, "rt ip nexthop" | "rt ip6 nexthop") {
-        require(right.is_string())?;
-    }
     script.push_str(selector);
     script.push_str(if op == "!=" { " != " } else { " " });
     match selector {
