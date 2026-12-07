@@ -1,6 +1,4 @@
 //! События только test-support; пустой контекст без feature не хранит состояние.
-#[allow(dead_code)]
-// Status зарезервирован закрытым IO-классификатором; сейчас не читается.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReadClass {
     Dir,
@@ -8,7 +6,6 @@ pub enum ReadClass {
     Exe,
     Desktop,
     Header,
-    Status,
 }
 #[cfg(feature = "test-support")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
