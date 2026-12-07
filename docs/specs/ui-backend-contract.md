@@ -126,7 +126,7 @@ plain text, без HTML/разметки, исполнения ссылок и �
 | `NoManagedPolicy` | Управляемых правил helper нет: сеть в обычном состоянии |
 | `RecoveryRequired` | Осталась блокировка сети; снимается `system_unlock`. Без сессии сопровождается `network_lock` |
 | `Unknown` | Состояние сети не подтверждено: State запуска ещё идёт, операция helper завершилась ошибкой или её исход неизвестен; при доступном `can_stop` повторяется `stop` |
-| `Stopping` | Идёт остановка, включая Unlock явного отключения (`system_busy`); наличие действия определяется `can_stop` |
+| `Stopping` | Идёт остановка: Stop и Unlock явного отключения (`system_busy`, «Отключение…») или задачи пресетов; наличие действия определяется `can_stop` |
 | Неизвестная строка | Нейтральное неизвестное состояние, без зелёного успеха и выдуманной capability |
 
 Строки `Starting`, `Checking`, `Connected`, `Limited`, `Error` и `CleanupError`
@@ -138,9 +138,14 @@ plain text, без HTML/разметки, исполнения ссылок и �
 команды `cancel` нет. `{"command":"stop"}` и `shutdown` (выход, а также
 SIGINT/SIGTERM) — явное отключение: backend отправляет helper Stop, а если Stop подтвердил
 остановку и оставил публичную блокировку kill switch (`VerifiedRules` или
-`RecoveryRequired`), сразу отправляет Unlock. Пока идёт Unlock, `status` —
-`Stopping`, `system_busy == true`, `can_stop == false`, а `network_lock ==
-null`. Успех — `NoManagedPolicy`. Неудачный Stop Unlock не вызывает:
+`RecoveryRequired`), сразу отправляет Unlock. Пока идёт Stop явного
+отключения (в том числе выхода и отмены подключения действием пользователя),
+`status` — `Stopping`, `system_busy == true`, `system_state == "Unknown"`, а
+`can_stop` остаётся `true`: до ответа helper сессия может быть активна. UI
+показывает «Отключение…» и не предлагает повторное «Отключить» (главная кнопка
+и пункт трея недоступны при `Stopping` и `system_busy`). Пока идёт Unlock,
+`status` — `Stopping`, `system_busy == true`, `can_stop == false`, а
+`network_lock == null`. Успех — `NoManagedPolicy`. Неудачный Stop Unlock не вызывает:
 `can_stop` остаётся, `shutdown` даёт `cleanup_failed`. Неудачный Unlock
 оставляет `can_unlock`, `connection_error` с ошибкой helper и
 `network_lock == "network_unlock_failed"`; `shutdown` в этом случае не
@@ -160,7 +165,8 @@ Stop, затем Unlock, без карточки блокировки. Авто�
 `{"command":"stop","reconnect":true}` — остановка ради нового подключения
 («Переподключиться»), как reconnect у Mullvad: Stop без Unlock, блокировка kill
 switch держится, пока не уйдёт новый `connect` или `routing_apply`, и сеть
-между сессиями не открывается. В этом окне `network_lock == "network_locked"`,
+между сессиями не открывается. Пока идёт такой Stop, `status` — `Unknown`, а не
+`Stopping`: это не отключение. В этом окне `network_lock == "network_locked"`,
 а `routing_apply` допускается, хотя `system_recovery_pending == true` (без
 `reconnect` блокировка прошлой сессии `routing_apply` запрещает). Если новое
 подключение не последует, блокировку снимает «Разблокировать сеть» или

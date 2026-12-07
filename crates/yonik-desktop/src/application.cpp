@@ -454,8 +454,13 @@ int run_application(const QString& dataDir, bool smokeTest, const QString& scree
             const auto snapshot = QJsonDocument::fromJson(bridge->getSnapshot_json().toUtf8()).object();
             connectAction->setEnabled(snapshot.value(QStringLiteral("can_connect")).toBool());
             const bool networkLocked = !snapshot.value(QStringLiteral("network_lock")).toString().isEmpty();
-            stopAction->setEnabled(snapshot.value(QStringLiteral("can_stop")).toBool()
-                || (networkLocked && !snapshot.value(QStringLiteral("system_busy")).toBool()));
+            const bool systemBusy = snapshot.value(QStringLiteral("system_busy")).toBool();
+            // Stop явного отключения уже идёт: трей, как и главная кнопка,
+            // показывает «Отключение…» без повторного «Отключить» (user-flow-11).
+            const bool disconnecting = systemBusy
+                && snapshot.value(QStringLiteral("status")).toString() == QStringLiteral("Stopping");
+            stopAction->setEnabled(!disconnecting
+                && (snapshot.value(QStringLiteral("can_stop")).toBool() || (networkLocked && !systemBusy)));
             updateTrayLabels();
             // После неудачного выхода диагностика должна быть доступна даже из трея.
             if (snapshot.value(QStringLiteral("error")).toString() == QStringLiteral("cleanup_failed")

@@ -4706,7 +4706,7 @@ async fn run(
                     reconnect_requested = action.keep_lock && system_stop;
                     actor.state.system_busy = true;
                     actor.state.system_state = "Unknown";
-                    actor.state.status = "Unknown";
+                    actor.state.status = stop_status(disconnect_requested && system_stop);
                     if let Some(flight) = &mut system_flight { flight.background = false; flight.cancel.send_replace(true); }
                 }
                 if let Some(job) = &preset_job { actor.state.presets.stopping = true; job.stop(); }
@@ -4776,7 +4776,7 @@ async fn run(
                             } else if stale {
                                 system_stop |= flight.mutating || system_active;
                                 actor.state.system_state = "Unknown";
-                                actor.state.status = "Unknown";
+                                actor.state.status = stop_status(disconnect_requested && system_stop);
                             } else {
                                 let was_active = system_active;
                                 let unlocked = matches!(result, Ok(SystemState::NoManagedPolicy));
@@ -5713,6 +5713,9 @@ async fn run(
                 actor.event_log.clone(),
             ));
             actor.state.system_busy = true;
+            if disconnect_requested {
+                actor.state.status = stop_status(true);
+            }
             actor.emit();
         } else if disconnect_unlock && system_flight.is_none() {
             disconnect_unlock = false;
@@ -7419,6 +7422,14 @@ fn stop_retained_block(result: &std::result::Result<SystemState, ClientError>) -
         result,
         Ok(SystemState::VerifiedRules | SystemState::RecoveryRequired)
     )
+}
+/// `status` на время Stop: явное отключение (окно, трей, выход, отмена
+/// подключения действием пользователя) показывается «Отключение…»
+/// (`Stopping`), а не неизвестным состоянием с кнопкой «Отключить»
+/// (user-flow-11). Остановка без явного отключения (`stop` с `reconnect`,
+/// автоматическая отмена) — `Unknown`: её итог может оставить блокировку.
+fn stop_status(disconnect: bool) -> &'static str {
+    if disconnect { "Stopping" } else { "Unknown" }
 }
 /// Занят ли канал helper операцией, которую нельзя прервать ради новой: State
 /// запуска не в счёт.

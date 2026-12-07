@@ -41,7 +41,11 @@ ApplicationWindow {
     readonly property color selectedSurface: "#2b203b"
     readonly property color line: "#36303f"
     readonly property bool editable: state.ready && !state.busy && !state.system_busy && !state.can_stop && !state.closed
-    readonly property string actionText: state.can_stop
+    // Stop явного отключения уже идёт (backend: `Stopping` при `system_busy`):
+    // повторное «Отключить» не предлагается (user-flow-11).
+    readonly property bool disconnecting: state.can_stop && state.system_busy && state.status === "Stopping"
+    readonly property string actionText: disconnecting ? tr("Отключение…", "Stopping…")
+        : state.can_stop
         ? (state.status === "Preparing" ? tr("Отменить подключение", "Cancel connection") : tr("Отключить", "Disconnect"))
         : tr("Подключить", "Connect")
     property string language: "ru"
@@ -853,7 +857,7 @@ ApplicationWindow {
                         implicitWidth: Math.min(window.width - 100, window.height < 720 ? 164 : 224); implicitHeight: implicitWidth
                         scale: down ? 0.96 : hovered && enabled ? 1.025 : 1
                         Behavior on scale { ScaleAnimator { duration: window.reducedMotion ? 0 : 160; easing.type: Easing.OutCubic } }
-                        enabled: window.state.ready && !window.state.closed && (window.state.can_stop || (window.state.can_connect && window.selectionConfirmed))
+                        enabled: window.state.ready && !window.state.closed && !window.disconnecting && (window.state.can_stop || (window.state.can_connect && window.selectionConfirmed))
                         Accessible.name: window.actionText
                         text: window.actionText
                         onClicked: window.send({command: window.state.can_stop ? "stop" : "connect"})
@@ -922,7 +926,7 @@ ApplicationWindow {
                         Layout.fillWidth: true; Layout.topMargin: window.height < 720 ? 8 : 10
                         horizontalAlignment: Text.AlignHCenter
                         text: window.parseError || (window.connectionError ? window.errorText(window.connectionError)
-                            : window.state.can_stop ? window.actionText
+                            : window.state.can_stop ? (window.disconnecting ? "" : window.actionText)
                             : window.state.selected_name ? (!window.selectionConfirmed ? window.tr("Применяем выбор сервера…", "Applying server selection…")
                                 : window.state.connect_blocker ? window.blockerText(window.state.connect_blocker)
                                 : window.tr("Нажмите, чтобы подключиться", "Press to connect"))

@@ -96,7 +96,8 @@ fn явное_отключение_снимает_блокировку() {
 }
 
 /// Пункт трея «Отключить» в application.cpp: доступен при `can_stop` или при
-/// `network_lock` без `system_busy`; при сессии отправляет `stop`, иначе
+/// `network_lock` без `system_busy`, но не во время Stop явного отключения
+/// (`Stopping` при `system_busy`); при сессии отправляет `stop`, иначе
 /// `system_unlock`. Поведение проверяет сценарий с fake helper через
 /// [`tray_disconnect`], а этот тест сверяет, что Qt-обработчик следует тому же
 /// правилу.
@@ -117,11 +118,17 @@ fn трей_отключает_и_разблокирует_по_правилу_b
     // Явное «Отключить» трея — обычный `stop`, без `reconnect`.
     assert!(!stop.contains("reconnect"), "{stop}");
     let enabled = source
-        .split("stopAction->setEnabled(snapshot")
+        .split("const bool networkLocked")
         .nth(1)
-        .and_then(|rest| rest.split(';').next())
+        .and_then(|rest| rest.split("updateTrayLabels();").next())
         .expect("доступность «Отключить» в трее");
-    for key in ["can_stop", "networkLocked", "system_busy"] {
+    for key in [
+        "can_stop",
+        "networkLocked",
+        "system_busy",
+        "\"Stopping\"",
+        "stopAction->setEnabled(!disconnecting",
+    ] {
         assert!(enabled.contains(key), "{enabled}");
     }
     let tray = source
@@ -138,6 +145,37 @@ fn трей_отключает_и_разблокирует_по_правилу_b
         "блокировка проверяется раньше «Отключено»"
     );
     assert!(tray.contains("Сеть заблокирована"));
+}
+
+/// Главный экран во время Stop явного отключения (`Stopping` при
+/// `system_busy`, сценарий 12): кнопка «Отключение…» недоступна, а не
+/// «Отключить» рядом с «Состояние сети неизвестно» (user-flow-11).
+#[test]
+fn главная_кнопка_показывает_отключение_без_повтора() {
+    let source = include_str!("../qml/Main.qml");
+    assert!(
+        source.contains(
+            r#"readonly property bool disconnecting: state.can_stop && state.system_busy && state.status === "Stopping""#
+        ),
+        "признак отключения в Main.qml"
+    );
+    let action = source
+        .split("readonly property string actionText:")
+        .nth(1)
+        .and_then(|rest| rest.split("property string language").next())
+        .expect("actionText");
+    assert!(
+        action
+            .trim_start()
+            .starts_with(r#"disconnecting ? tr("Отключение…", "Stopping…")"#),
+        "{action}"
+    );
+    let button = source
+        .split(r#"objectName: "mainConnectButton""#)
+        .nth(1)
+        .and_then(|rest| rest.split("onClicked").next())
+        .expect("главная кнопка");
+    assert!(button.contains("!window.disconnecting"), "{button}");
 }
 
 /// Снимки одного host: ожидание с полным журналом для проверки переходов.
@@ -265,8 +303,9 @@ fn tray_disconnect(probe: &Probe) {
     let snapshot = probe.last();
     let session = snapshot["can_stop"] == true;
     let locked = !snapshot["network_lock"].is_null() && snapshot["system_busy"] == false;
+    let disconnecting = snapshot["system_busy"] == true && snapshot["status"] == "Stopping";
     assert!(
-        session || locked,
+        !disconnecting && (session || locked),
         "«Отключить» в трее недоступно: {snapshot}"
     );
     probe.send(if session {
@@ -671,6 +710,73 @@ fn явное_отключение_снимает_блокировку_в_доч
         v["status"] == "NoManagedPolicy" && v["system_busy"] == false
     });
     assert!(effects(&helper, calls).is_empty());
+    probe.host.shutdown();
+    assert!(probe.host.wait_closed(DEADLINE));
+    drop(probe);
+
+    // 12. Пока идёт Stop явного «Отключить», статус — «Отключение…»
+    // (`Stopping`), а не неизвестное состояние с кнопкой «Отключить»; трей
+    // повтор не предлагает. `stop` с `reconnect` — не отключение: `Unknown`.
+    let probe = Probe::start(&directory);
+    probe.wait(
+        "State запуска перед отключением",
+        &|v| v["status"] == "NoManagedPolicy",
+    );
+    probe.select_saved_profile();
+    probe.connect();
+    helper.delay_next_stop(Duration::from_millis(1500));
+    let calls = helper.calls().len();
+    let snapshots = probe.mark();
+    tray_disconnect(&probe);
+    let stopping = probe.wait(
+        "Stop явного отключения в полёте",
+        &|v| v["status"] == "Stopping" && v["system_busy"] == true,
+    );
+    assert_eq!(stopping["can_stop"], true, "{stopping}");
+    assert_eq!(stopping["system_state"], "Unknown", "{stopping}");
+    assert!(stopping["network_lock"].is_null(), "{stopping}");
+    assert!(stopping["connection_error"].is_null(), "{stopping}");
+    wait_call(&helper, calls, "Stop");
+    assert_eq!(
+        probe.last()["status"],
+        "Stopping",
+        "Stop ещё идёт: {}",
+        probe.last()
+    );
+    probe.wait("отключено после «Отключение…»", &disconnected);
+    assert_eq!(effects(&helper, calls), ["Stop", "Unlock"]);
+    for snapshot in probe.since(snapshots) {
+        if disconnected(&snapshot) {
+            break;
+        }
+        assert_eq!(
+            snapshot["status"], "Stopping",
+            "до «Отключено» — только «Отключение…»: {snapshot}"
+        );
+        assert!(snapshot["network_lock"].is_null(), "{snapshot}");
+    }
+    probe.connect();
+    helper.delay_next_stop(Duration::from_millis(500));
+    let calls = helper.calls().len();
+    let snapshots = probe.mark();
+    probe.send(json!({"command":"stop", "reconnect":true}));
+    probe.wait(
+        "переподключение держит блокировку",
+        &|v| v["status"] == "RecoveryRequired" && v["system_busy"] == false,
+    );
+    assert_eq!(effects(&helper, calls), ["Stop"], "без Unlock");
+    assert!(
+        probe
+            .since(snapshots)
+            .iter()
+            .all(|snapshot| snapshot["status"] != "Stopping"),
+        "переподключение не показывает «Отключение…»"
+    );
+    // Новое подключение не последовало: блокировку снимает «Отключить» трея.
+    let calls = helper.calls().len();
+    tray_disconnect(&probe);
+    probe.wait("разблокировано после переподключения", &disconnected);
+    assert_eq!(effects(&helper, calls), ["Unlock"]);
     probe.host.shutdown();
     assert!(probe.host.wait_closed(DEADLINE));
     drop(probe);
