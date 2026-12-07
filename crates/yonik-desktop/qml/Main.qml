@@ -167,6 +167,28 @@ ApplicationWindow {
         settingsSection = ""
         page = 2
     }
+    // Переход с главного экрана к разделу, где устраняется причина недоступности
+    // Connect. Раздел приходит из backend (connect_blocker.target).
+    property int routingTabRequest: -1
+    property double routingRuleRequest: 0
+    onSettingsSectionChanged: if (settingsSection !== "routing") routingRuleRequest = 0
+    function openBlockerTarget(blocker) {
+        if (!blocker || !blocker.target) return
+        if (blocker.target === "servers") { page = 1; return }
+        settingsOrigin = page
+        page = 2
+        routingRuleRequest = blocker.rule_id || 0
+        routingTabRequest = blocker.target === "routing_presets" ? 2 : blocker.target === "routing_rules" ? 0 : -1
+        settingsSection = blocker.target === "connection" ? "connection" : "routing"
+    }
+    function blockerText(blocker) {
+        return errorText(blocker.code) + (blocker.rule_id ? tr(" Правило #%1.", " Rule #%1.").arg(blocker.rule_id) : "")
+    }
+    function blockerActionText(target) {
+        return target === "servers" ? tr("Открыть серверы", "Open servers")
+            : target === "connection" ? tr("Открыть настройки подключения", "Open connection settings")
+            : tr("Открыть маршрутизацию", "Open routing")
+    }
     function back() {
         if (page === 2 && settingsSection !== "") settingsSection = ""
         else if (page === 2) page = settingsOrigin
@@ -201,8 +223,8 @@ ApplicationWindow {
         catalogRequestSequence += 1
         return catalogRequestSequence
     }
-    // RU Direct применяется и в System; обход через локальный VPN только Local.
-    readonly property bool routingLocalOnly: !!state.routing && state.routing.local_vpn_direct === true
+    // Обход через локальный VPN пока работает только в Local.
+    readonly property bool routingLocalVpnSystem: state.connection_mode === "system" && !!state.routing && state.routing.local_vpn_direct === true
     property bool routingPending: false
     property double routingRequestId: 0
     property double routingExpectedSavedId: 0
@@ -472,7 +494,12 @@ ApplicationWindow {
             system_dns_conflict: ["DNS системы занят другим VPN: в systemd-resolved у него маршрут всех имён (~.). Отключите этот VPN или его DNS и повторите подключение.", "The system DNS is taken by another VPN: it holds the all-names route (~.) in systemd-resolved. Disconnect that VPN or its DNS and connect again."],
             system_vpn_conflict: ["Маршрут к прокси или к DNS идёт через другой VPN. Отключите его или укажите IP-адрес сервера.", "The route to the proxy or DNS goes through another VPN. Disconnect it or use the server IP address."],
             system_route_unsupported: ["Маршрут к серверу прокси не поддерживается. Проверьте другие VPN и маршруты к серверу.", "The route to the proxy server is not supported. Check other VPNs and routes to the server."],
-            routing_rule_unsupported: ["Правило маршрутизации содержит условие, которое системное подключение не поддерживает. Отключите или измените его.", "A routing rule has a condition the system connection does not support. Disable or change it."],
+            routing_local_vpn_system: ["«IP-подсети локальных VPN напрямую» пока не работает с системным подключением. Выключите пункт в «Маршрутизация → Пресеты».", "“Route local VPN IP subnets directly” does not work with the system connection yet. Turn it off in Routing → Presets."],
+            routing_preset_unavailable: ["Список «Российские сервисы напрямую» недоступен. Проверьте его в «Маршрутизация → Пресеты» или выключите.", "The “Russian services direct” list is unavailable. Check it in Routing → Presets or turn it off."],
+            routing_invalid: ["Правила маршрутизации повреждены или превышают лимит. Проверьте их в разделе «Маршрутизация».", "Routing rules are damaged or exceed the limit. Review them in Routing."],
+            full_profile_unsupported: ["Этот полный профиль Xray нельзя подключить. Выберите другой сервер.", "This full Xray profile cannot be connected. Choose another server."],
+            helper_busy: ["Системный помощник выполняет операцию. Подождите.", "The system helper is busy. Please wait."],
+            routing_rule_unsupported: ["Правило маршрутизации нельзя применить: условие не поддерживается. Выключите или измените правило в «Маршрутизация → Правила».", "A routing rule cannot be applied: its condition is unsupported. Disable or edit the rule in Routing → Rules."],
             fake_dns_policy: ["Для Fake DNS выберите «Прокси» по умолчанию. Доменные правила должны входить в указанные суффиксы.", "Select Proxy as the default for Fake DNS. Domain rules must be covered by the configured suffixes."],
             system_denied: ["Нет разрешения на системное подключение.", "System connection authorization denied."],
             system_owner_lost: ["Helper перезапущен. Проверьте состояние сети.", "Helper restarted. Check network state."],
@@ -512,7 +539,6 @@ ApplicationWindow {
             routing_storage: ["Черновик не сохранён: повреждение или конфликт БД. Исходник сохранён; перезапустите приложение.", "Draft not saved: damaged database or conflict. Original preserved; restart the application."],
             domain: ["Некорректный домен", "Invalid domain"], cidr: ["Некорректный IP/CIDR: проверьте биты сети", "Invalid IP/CIDR: check network bits"],
             executable: ["Введите абсолютный путь без . и .. или точное имя с префиксом name:", "Enter an absolute path without . and .. or an exact name with the name: prefix"],
-            routing_local_only: ["Этот пресет применяется в режиме Local", "This preset applies in Local mode"],
             routing_vpn_topology: ["Не удалось прочитать маршруты локальных VPN", "Could not read local VPN routes"],
             broad: ["Подтвердите правило для любого трафика", "Confirm matching all traffic"],
             ports: ["Порты назначения: 1–65535, до 16 непустых диапазонов.", "Destination ports: 1–65535, up to 16 nonempty ranges."],
@@ -910,7 +936,20 @@ ApplicationWindow {
                             : window.state.status === "Limited" ? window.tr("Доступ к интернету не подтверждён", "Internet access is unconfirmed")
                             : window.state.status === "CleanupError" ? window.tr("Повторите остановку перед выходом", "Retry stopping before quitting")
                             : window.state.can_stop ? window.actionText
-                            : window.state.selected_name ? (window.state.can_connect ? window.tr("Нажмите, чтобы подключиться", "Press to connect") : window.tr("Подключение для этого профиля недоступно", "Connection is unavailable for this profile")) : window.tr("Добавьте подписку и выберите сервер", "Add a subscription and choose a server"))
+                            : window.state.selected_name ? (!window.selectionConfirmed ? window.tr("Применяем выбор сервера…", "Applying server selection…")
+                                : window.state.connect_blocker ? window.blockerText(window.state.connect_blocker)
+                                : window.tr("Нажмите, чтобы подключиться", "Press to connect"))
+                            : window.tr("Добавьте подписку и выберите сервер", "Add a subscription and choose a server"))
+                    }
+                    ActionButton {
+                        objectName: "mainConnectBlockerAction"
+                        readonly property var blocker: window.state.connect_blocker || null
+                        Layout.alignment: Qt.AlignHCenter
+                        Layout.maximumWidth: homeScroll.availableWidth
+                        Layout.topMargin: visible ? 10 : 0
+                        visible: window.state.ready && !window.state.can_stop && !!window.state.selected_name && window.selectionConfirmed && !!blocker && !!blocker.target
+                        text: window.blockerActionText(blocker ? blocker.target : "")
+                        onClicked: window.openBlockerTarget(blocker)
                     }
                     SmallLabel {
                         objectName: "selectedNextServerLabel"
@@ -1178,6 +1217,7 @@ ApplicationWindow {
         id: routingPanel
         ColumnLayout {
             spacing: 10
+            Component.onCompleted: if (window.routingTabRequest >= 0) { routingTabs.currentIndex = window.routingTabRequest; window.routingTabRequest = -1 }
             SectionTitle { Layout.fillWidth: true; text: window.tr("Маршрутизация", "Routing") }
             SettingsTabs {
                 id: routingTabs
@@ -1301,7 +1341,7 @@ ApplicationWindow {
                                 id: ruleRow
                                 required property var modelData
                                 Layout.fillWidth: true
-                                PlainLabel { Layout.fillWidth: true; text: "#" + ruleRow.modelData.id + " · " + ruleRow.modelData.action + (ruleRow.modelData.enabled ? "" : window.tr(" · выключено", " · disabled")) }
+                                PlainLabel { objectName: "routingRuleTitle" + ruleRow.modelData.id; Layout.fillWidth: true; color: window.routingRuleRequest === ruleRow.modelData.id ? window.warning : window.ink; text: "#" + ruleRow.modelData.id + " · " + ruleRow.modelData.action + (ruleRow.modelData.enabled ? "" : window.tr(" · выключено", " · disabled")) }
                                 SmallLabel { Layout.fillWidth: true; text: (ruleRow.modelData.transport ? window.tr("Транспортное условие (активация недоступна) · ", "Transport condition (activation unavailable) · ") : "") + (ruleRow.modelData.platform_sources && ruleRow.modelData.platform_sources.length ? window.tr("Платформенный селектор неприменим на Linux", "Platform selector is unsupported on Linux") : (ruleRow.modelData.executables.concat(ruleRow.modelData.domains, ruleRow.modelData.destinations).join(" ∧/∨ ") || window.tr("Любой трафик: перекрывает последующие правила", "Any traffic: shadows following rules"))) }
                                 RowLayout {
                                     ActionButton { objectName: "routingEdit" + ruleRow.modelData.id; text: window.tr("Изменить", "Edit"); onClicked: { editor.load(ruleRow.modelData); routingTabs.currentIndex = 1 } }
@@ -1316,13 +1356,14 @@ ApplicationWindow {
                         ActionButton {
                             objectName: "routingApplyButton"
                             text: window.tr("Применить к сети", "Apply to network")
-                            enabled: window.state.selected_kind !== "xray" && window.state.ready && !window.state.busy && !window.routingPending && window.state.connection_mode === "system" && !window.routingLocalOnly && (window.systemFakeDnsEnabled || (!(window.state.system_fake_dns || []).length && window.state.engine === "xray")) && !window.state.system_busy && !window.state.can_stop && !window.state.system_recovery_pending && !!window.state.selected_profile && window.state.source_generation !== null
+                            enabled: window.state.selected_kind !== "xray" && !window.routingPending && window.state.connection_mode === "system" && !window.state.connect_blocker && !window.state.system_recovery_pending && !!window.state.selected_profile && window.state.source_generation !== null
                             onClicked: window.sendRouting({command: "routing_apply", source_generation: window.state.source_generation, snapshot_revision: window.state.revision, selected_profile_id: window.state.selected_profile})
                         }
                         SmallLabel {
                             Layout.fillWidth: true
-                            visible: window.state.connection_mode === "system" && window.routingLocalOnly
-                            text: window.tr("Обход через локальный VPN работает только в режиме Local.", "Local VPN bypass works only in Local mode.")
+                            visible: window.routingLocalVpnSystem
+                            color: window.warning
+                            text: window.errorText("routing_local_vpn_system")
                         }
                         SmallLabel { Layout.fillWidth: true; text: window.tr("Для применения правил системный помощник должен подтвердить доступ. Проверка правил сама по себе не проверяет подключение и привязку приложений.", "The system helper must confirm access before applying rules. Rule validation alone does not verify connectivity or application attribution.") }
                     }
@@ -1424,6 +1465,13 @@ ApplicationWindow {
                         SmallLabel {
                             Layout.fillWidth: true
                             text: window.tr("В режиме Local при подключении берутся IP-подсети активных TUN и WireGuard из основной таблицы Linux. Правила Linux и отключение VPN могут изменить фактический маршрут.", "In Local mode, active TUN and WireGuard IP subnets are read from the main Linux routing table on connect. Linux routing rules and VPN disconnections can change the outgoing route.")
+                        }
+                        SmallLabel {
+                            objectName: "routingLocalVpnSystemWarning"
+                            Layout.fillWidth: true
+                            visible: window.routingLocalVpnSystem
+                            color: window.warning
+                            text: window.errorText("routing_local_vpn_system")
                         }
                         PlainLabel { Layout.fillWidth: true; visible: !!(window.routingFeedback && window.routingFeedback.error); text: window.errorText(window.routingFeedback ? window.routingFeedback.error : "") }
                         PresetPanel {

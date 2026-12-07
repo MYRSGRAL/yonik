@@ -259,10 +259,50 @@
       "retryable": false
     },
     {
+      "code": "ROUTING_LOCAL_VPN_SYSTEM",
+      "message_key": "routing_local_vpn_system",
+      "ru": "«IP-подсети локальных VPN напрямую» пока не работает с системным подключением. Выключите пункт в «Маршрутизация → Пресеты».",
+      "en": "“Route local VPN IP subnets directly” does not work with the system connection yet. Turn it off in Routing → Presets.",
+      "stage": "operation",
+      "retryable": false
+    },
+    {
+      "code": "ROUTING_PRESET_UNAVAILABLE",
+      "message_key": "routing_preset_unavailable",
+      "ru": "Список «Российские сервисы напрямую» недоступен. Проверьте его в «Маршрутизация → Пресеты» или выключите.",
+      "en": "The “Russian services direct” list is unavailable. Check it in Routing → Presets or turn it off.",
+      "stage": "operation",
+      "retryable": false
+    },
+    {
+      "code": "ROUTING_INVALID",
+      "message_key": "routing_invalid",
+      "ru": "Правила маршрутизации повреждены или превышают лимит. Проверьте их в разделе «Маршрутизация».",
+      "en": "Routing rules are damaged or exceed the limit. Review them in Routing.",
+      "stage": "operation",
+      "retryable": false
+    },
+    {
+      "code": "FULL_PROFILE_UNSUPPORTED",
+      "message_key": "full_profile_unsupported",
+      "ru": "Этот полный профиль Xray нельзя подключить. Выберите другой сервер.",
+      "en": "This full Xray profile cannot be connected. Choose another server.",
+      "stage": "operation",
+      "retryable": false
+    },
+    {
+      "code": "HELPER_BUSY",
+      "message_key": "helper_busy",
+      "ru": "Системный помощник выполняет операцию. Подождите.",
+      "en": "The system helper is busy. Please wait.",
+      "stage": "operation",
+      "retryable": false
+    },
+    {
       "code": "ROUTING_RULE_UNSUPPORTED",
       "message_key": "routing_rule_unsupported",
-      "ru": "Правило маршрутизации содержит условие, которое системное подключение не поддерживает. Отключите или измените его.",
-      "en": "A routing rule has a condition the system connection does not support. Disable or change it.",
+      "ru": "Правило маршрутизации нельзя применить: условие не поддерживается. Выключите или измените правило в «Маршрутизация → Правила».",
+      "en": "A routing rule cannot be applied: its condition is unsupported. Disable or edit the rule in Routing → Rules.",
       "stage": "operation",
       "retryable": false
     },
@@ -447,14 +487,6 @@
       "message_key": "executable",
       "ru": "Введите абсолютный путь без . и .. или точное имя с префиксом name:",
       "en": "Enter an absolute path without . and .. or an exact name with the name: prefix",
-      "stage": "operation",
-      "retryable": false
-    },
-    {
-      "code": "ROUTING_LOCAL_ONLY",
-      "message_key": "routing_local_only",
-      "ru": "Этот пресет применяется в режиме Local",
-      "en": "This preset applies in Local mode",
       "stage": "operation",
       "retryable": false
     },
