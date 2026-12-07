@@ -189,8 +189,64 @@
     {
       "code": "SYSTEM_UNSUPPORTED",
       "message_key": "system_unsupported",
-      "ru": "Системный режим недоступен: helper сообщает system_tun=false.",
-      "en": "System mode unavailable: helper reports system_tun=false.",
+      "ru": "Системное подключение не поддерживается в текущей конфигурации сети. Подробности — в журнале службы yonik-helper.",
+      "en": "The system connection is not supported in the current network configuration. See the yonik-helper service log for details.",
+      "stage": "operation",
+      "retryable": false
+    },
+    {
+      "code": "SYSTEM_POLICY_UNSUPPORTED",
+      "message_key": "system_policy_unsupported",
+      "ru": "Текущие правила маршрутизации нельзя применить в системном подключении. Измените или отключите их.",
+      "en": "The current routing rules cannot be applied to the system connection. Change or disable them.",
+      "stage": "operation",
+      "retryable": false
+    },
+    {
+      "code": "SYSTEM_ATTRIBUTION_UNAVAILABLE",
+      "message_key": "system_attribution_unavailable",
+      "ru": "Правила для приложений недоступны на этой системе. Отключите правила по приложениям.",
+      "en": "Per-application rules are unavailable on this system. Disable per-application rules.",
+      "stage": "operation",
+      "retryable": false
+    },
+    {
+      "code": "SYSTEM_SERVER_UNSUPPORTED",
+      "message_key": "system_server_unsupported",
+      "ru": "Адрес или транспорт сервера не поддерживается системным подключением. Выберите другой сервер.",
+      "en": "The server address or transport is not supported by the system connection. Choose another server.",
+      "stage": "operation",
+      "retryable": false
+    },
+    {
+      "code": "SYSTEM_DNS_UNSUPPORTED",
+      "message_key": "system_dns_unsupported",
+      "ru": "Настройка DNS этой системы не поддерживается системным подключением. Подробности — в журнале службы yonik-helper.",
+      "en": "This system's DNS setup is not supported by the system connection. See the yonik-helper service log for details.",
+      "stage": "operation",
+      "retryable": false
+    },
+    {
+      "code": "SYSTEM_VPN_CONFLICT",
+      "message_key": "system_vpn_conflict",
+      "ru": "Маршрут к прокси или к DNS идёт через другой VPN. Отключите его или укажите IP-адрес сервера.",
+      "en": "The route to the proxy or DNS goes through another VPN. Disconnect it or use the server IP address.",
+      "stage": "operation",
+      "retryable": false
+    },
+    {
+      "code": "SYSTEM_ROUTE_UNSUPPORTED",
+      "message_key": "system_route_unsupported",
+      "ru": "Маршрут к серверу прокси не поддерживается. Проверьте другие VPN и маршруты к серверу.",
+      "en": "The route to the proxy server is not supported. Check other VPNs and routes to the server.",
+      "stage": "operation",
+      "retryable": false
+    },
+    {
+      "code": "ROUTING_RULE_UNSUPPORTED",
+      "message_key": "routing_rule_unsupported",
+      "ru": "Правило маршрутизации содержит условие, которое системное подключение не поддерживает. Отключите или измените его.",
+      "en": "A routing rule has a condition the system connection does not support. Disable or change it.",
       "stage": "operation",
       "retryable": false
     },

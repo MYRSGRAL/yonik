@@ -169,6 +169,106 @@
     ],
     "generation_required": true
   },
+  "helper_policy_unsupported": {
+    "code": "SYSTEM_POLICY_UNSUPPORTED",
+    "message_key": "system_policy_unsupported",
+    "stage": "helper_prepare",
+    "slots": [
+      "error",
+      "connection"
+    ],
+    "generation_required": true
+  },
+  "helper_attribution_unavailable": {
+    "code": "SYSTEM_ATTRIBUTION_UNAVAILABLE",
+    "message_key": "system_attribution_unavailable",
+    "stage": "helper_prepare",
+    "slots": [
+      "error",
+      "connection"
+    ],
+    "generation_required": true
+  },
+  "helper_server_unsupported": {
+    "code": "SYSTEM_SERVER_UNSUPPORTED",
+    "message_key": "system_server_unsupported",
+    "stage": "helper_prepare",
+    "slots": [
+      "error",
+      "connection"
+    ],
+    "generation_required": true
+  },
+  "helper_resolver_layout": {
+    "code": "SYSTEM_DNS_UNSUPPORTED",
+    "message_key": "system_dns_unsupported",
+    "stage": "helper_prepare",
+    "slots": [
+      "error",
+      "connection"
+    ],
+    "generation_required": true
+  },
+  "helper_resolver_tls": {
+    "code": "SYSTEM_DNS_UNSUPPORTED",
+    "message_key": "system_dns_unsupported",
+    "stage": "helper_prepare",
+    "slots": [
+      "error",
+      "connection"
+    ],
+    "generation_required": true
+  },
+  "helper_dns_route": {
+    "code": "SYSTEM_DNS_UNSUPPORTED",
+    "message_key": "system_dns_unsupported",
+    "stage": "helper_prepare",
+    "slots": [
+      "error",
+      "connection"
+    ],
+    "generation_required": true
+  },
+  "helper_dns_publication": {
+    "code": "SYSTEM_DNS_UNSUPPORTED",
+    "message_key": "system_dns_unsupported",
+    "stage": "helper_apply",
+    "slots": [
+      "error",
+      "connection"
+    ],
+    "generation_required": true
+  },
+  "helper_vpn_conflict": {
+    "code": "SYSTEM_VPN_CONFLICT",
+    "message_key": "system_vpn_conflict",
+    "stage": "helper_prepare",
+    "slots": [
+      "error",
+      "connection"
+    ],
+    "generation_required": true
+  },
+  "helper_proxy_route": {
+    "code": "SYSTEM_ROUTE_UNSUPPORTED",
+    "message_key": "system_route_unsupported",
+    "stage": "helper_prepare",
+    "slots": [
+      "error",
+      "connection"
+    ],
+    "generation_required": true
+  },
+  "helper_engine_rejected": {
+    "code": "ENGINE_CONFIG",
+    "message_key": "engine_config",
+    "stage": "helper_prepare",
+    "slots": [
+      "error",
+      "connection"
+    ],
+    "generation_required": true
+  },
   "helper_denied": {
     "code": "SYSTEM_DENIED",
     "message_key": "system_denied",

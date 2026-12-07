@@ -329,7 +329,12 @@ pub fn export_snapshot_v2(raw: &str) -> Option<String> {
                     | context::Stage::SchedulerValidation
             ) {
                 "scheduler_generation"
-            } else if expected.stage == context::Stage::HelperRpc {
+            } else if matches!(
+                expected.stage,
+                context::Stage::HelperRpc
+                    | context::Stage::HelperPrepare
+                    | context::Stage::HelperApply
+            ) {
                 "helper_generation"
             } else {
                 "error_generation"

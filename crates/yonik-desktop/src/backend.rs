@@ -2337,7 +2337,7 @@ impl Actor {
         }
         let policy = self.preset_policy(&self.state.routing)?;
         let inline = inline_policy_conversion::inline_policy(&policy)
-            .map_err(|_| DesktopError("system_unsupported"))?;
+            .map_err(|_| DesktopError("routing_rule_unsupported"))?;
         Ok((inline, revision))
     }
 
@@ -8244,8 +8244,21 @@ fn record_system(snapshot: &mut Snapshot, state: SystemState) {
     snapshot.can_unlock = snapshot.system_recovery_pending;
 }
 fn helper_cause(error: ClientError) -> Cause {
+    use yonik_linux::system_client::UnsupportedReason as Reason;
     match error {
-        ClientError::Unsupported(_) => Cause::HelperUnsupported,
+        ClientError::Unsupported(None) => Cause::HelperUnsupported,
+        ClientError::Unsupported(Some(reason)) => match reason {
+            Reason::Policy => Cause::HelperPolicyUnsupported,
+            Reason::AttributionUnavailable => Cause::HelperAttributionUnavailable,
+            Reason::ServerEndpoint => Cause::HelperServerUnsupported,
+            Reason::ResolverLayout => Cause::HelperResolverLayout,
+            Reason::ResolverTls => Cause::HelperResolverTls,
+            Reason::DnsRoute => Cause::HelperDnsRoute,
+            Reason::DnsPublication => Cause::HelperDnsPublication,
+            Reason::VpnConflict => Cause::HelperVpnConflict,
+            Reason::ProxyRoute => Cause::HelperProxyRoute,
+            Reason::EngineConfigRejected => Cause::HelperEngineRejected,
+        },
         ClientError::Denied => Cause::HelperDenied,
         ClientError::Cancelled => Cause::HelperCancelled,
         ClientError::Busy => Cause::HelperBusy,
@@ -8260,15 +8273,61 @@ fn helper_cause(error: ClientError) -> Cause {
     }
 }
 
+/// Ключ каталога для отказа helper; совпадает с message_key у helper_cause.
 fn system_error(error: ClientError) -> &'static str {
+    use yonik_linux::system_client::UnsupportedReason as Reason;
     match error {
-        ClientError::Unsupported(_) => "system_unsupported",
+        ClientError::Unsupported(None) => "system_unsupported",
+        ClientError::Unsupported(Some(reason)) => match reason {
+            Reason::Policy => "system_policy_unsupported",
+            Reason::AttributionUnavailable => "system_attribution_unavailable",
+            Reason::ServerEndpoint => "system_server_unsupported",
+            Reason::ResolverLayout
+            | Reason::ResolverTls
+            | Reason::DnsRoute
+            | Reason::DnsPublication => "system_dns_unsupported",
+            Reason::VpnConflict => "system_vpn_conflict",
+            Reason::ProxyRoute => "system_route_unsupported",
+            Reason::EngineConfigRejected => "engine_config",
+        },
         ClientError::Denied => "system_denied",
         ClientError::Cancelled => "cancelled",
         ClientError::Busy => "busy",
         ClientError::OwnerLost => "system_owner_lost",
         ClientError::Deadline | ClientError::Timeout => "system_timeout",
         _ => "system_unavailable",
+    }
+}
+
+#[cfg(test)]
+mod helper_refusal_tests {
+    use super::*;
+    use yonik_linux::system_client::UnsupportedReason;
+
+    /// Видимый ключ и типизированная причина диагностики не расходятся.
+    #[test]
+    fn every_refusal_reason_has_matching_key_and_cause() {
+        let mut errors = vec![ClientError::Unsupported(None)];
+        errors.extend(
+            UnsupportedReason::ALL
+                .into_iter()
+                .map(|reason| ClientError::Unsupported(Some(reason))),
+        );
+        let mut causes = Vec::new();
+        for error in errors {
+            let cause = helper_cause(error);
+            assert!(!causes.contains(&cause), "{error:?}");
+            causes.push(cause);
+            let context = crate::diagnostics::context::ErrorContext::new(Slot::Error, cause, None);
+            assert_eq!(context.message_key, system_error(error), "{error:?}");
+            assert_ne!(system_error(error), "system_unavailable", "{error:?}");
+        }
+        assert_eq!(
+            system_error(ClientError::Unsupported(Some(
+                UnsupportedReason::VpnConflict
+            ))),
+            "system_vpn_conflict"
+        );
     }
 }
 

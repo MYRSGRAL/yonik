@@ -82,24 +82,17 @@ class ExportTests(unittest.TestCase):
         catalog = (
             Path(__file__).resolve().parents[2] / "crates/yonik-desktop/qml/Main.qml"
         ).read_text()
+        # Тексты system_* сверяются с текущим errorText, а не с историческим
+        # docs/evidence/p11-gui88-error-reference.txt: причины отказа helper
+        # получили собственные ключи и тексты.
         for key, pair in export.MESSAGES.items():
             match = re.search(r'(?<![a-z_])"?' + key + r'"?:\s*(\[[^\n]+?\])', catalog)
-            if key.startswith("system_"):
-                reference = (
-                    Path(__file__).resolve().parents[2]
-                    / "docs/evidence/p11-gui88-error-reference.txt"
-                ).read_text()
-                match = re.search(
-                    r'(?<![a-z_])"?' + key + r'"?:\s*(\[[^\n]+?\])', reference
-                )
             if key == "catalog":
                 continue  # Реальная фабрика; отдельного GUI-перевода пока нет.
             self.assertIsNotNone(match, key)
             candidates = re.findall(
                 r'(?<![a-z_])"?' + key + r'"?:\s*(\[[^\n]+?\])', catalog
             )
-            if key.startswith("system_"):
-                candidates = [match[1]]
             self.assertIn(
                 list(pair), [json.loads(candidate) for candidate in candidates]
             )
