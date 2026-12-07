@@ -5,7 +5,7 @@
 [English](README.md) · [Русский](README.ru.md)
 
 A native, open source proxy client in development. Linux first, Android later.
-The Linux client manages subscriptions, local SOCKS5 and system connections
+The Linux client manages subscriptions and the system TUN connection
 through an installed helper. System TUN with Fake DNS has been tested with
 Xray and sing-box. The matrix covers Debian, Ubuntu, Fedora, Arch Linux and
 Arch Linux ARM, with graphical sessions tested on GNOME Wayland and Xfce X11.

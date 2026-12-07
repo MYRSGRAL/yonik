@@ -126,8 +126,10 @@ reports with rejected records. Limits: 8 MiB input, 32 MiB decoded, 20,000 URIs,
 These paths do not fully satisfy FR-06/07.
 
 Subscriptions and routing lists are downloaded directly (Direct); while
-connected, the application's traffic goes through the tunnel. The DNS setting
-for updates through the proxy is gone.
+connected, the application's traffic goes through the tunnel. A source saved by
+an earlier version with the "through proxy" route updates only while connected;
+otherwise the error says "This source updates only through the VPN. Connect
+first." The DNS setting for updates through the proxy is gone.
 Scheduled refresh requires confirmed power/network/visibility conditions;
 unknown conditions block background work (fail closed). Do not rely on refresh
 while hidden; refresh manually in the open GUI when needed.
