@@ -90,6 +90,15 @@ class ActiveScenarioTests(unittest.TestCase):
         self.assertEqual(close["ui"], {"action": "close"})
         self.assertEqual(close["when"]["status"], "TunnelStarting")
         self.assertEqual(close["when"]["tray_state"], "connected")
+        # «Подключено» только после проверки связности (ADR-021).
+        self.assertEqual(close["when"]["display_status"], "connected")
+
+    def test_offline_session_waits_for_failed_connectivity_check(self) -> None:
+        steps = tray.tray_steps("http://127.0.0.1:9/", online=False)
+        close = steps[tray.HIDDEN_STEP - 1]
+        self.assertEqual(close["ui"], {"action": "close"})
+        self.assertEqual(close["when"]["tray_state"], "attention")
+        self.assertEqual(close["when"]["display_status"], "no_internet")
 
     def test_disconnect_is_stop_and_unlock_without_manual_unlock(self) -> None:
         # ADR-018: после «Отключить» сценарий не ждёт VerifiedRules и не шлёт
@@ -120,7 +129,19 @@ class ActiveScenarioTests(unittest.TestCase):
 
     def test_trace_requires_tray_to_follow_system_status(self) -> None:
         events = [
-            {"status": "TunnelStarting", "tray_state": "connected", "step": 5},
+            {"status": "TunnelStarting", "tray_state": "pending", "step": 4},
+            {
+                "status": "TunnelStarting",
+                "connectivity": "checking",
+                "tray_state": "pending",
+                "step": 4,
+            },
+            {
+                "status": "TunnelStarting",
+                "connectivity": "online",
+                "tray_state": "connected",
+                "step": 5,
+            },
             {"status": "Stopping", "tray_state": "pending", "step": 7},
             {
                 "status": "Unknown",
@@ -129,7 +150,12 @@ class ActiveScenarioTests(unittest.TestCase):
                 "step": 7,
             },
             {"status": "NoManagedPolicy", "tray_state": "disconnected", "step": 8},
-            {"status": "TunnelStarting", "tray_state": "connected", "step": 9},
+            {
+                "status": "TunnelStarting",
+                "connectivity": "online",
+                "tray_state": "connected",
+                "step": 9,
+            },
             {"status": "NoManagedPolicy", "closed": True, "step": 10},
         ]
         tray.check_active_trace(events, 10)
@@ -138,6 +164,19 @@ class ActiveScenarioTests(unittest.TestCase):
             {"status": "Connected", "tray_state": "connected"},
             {"status": "TunnelStarting", "tray_state": "unknown"},
             {"status": "Unknown", "tray_state": "connected"},
+            # Туннель без итога проверки связности — ещё не «Подключено».
+            {"status": "TunnelStarting", "tray_state": "connected"},
+            {
+                "status": "TunnelStarting",
+                "connectivity": "checking",
+                "tray_state": "connected",
+            },
+            # Неудачная проверка не рисуется подтверждённым доступом.
+            {
+                "status": "TunnelStarting",
+                "connectivity": "offline",
+                "tray_state": "connected",
+            },
             # «Отключить» оставил блокировку kill switch без карточки.
             {"status": "VerifiedRules", "tray_state": "attention"},
         ):
@@ -145,10 +184,10 @@ class ActiveScenarioTests(unittest.TestCase):
                 tray.check_active_trace([broken, *events], 10)
         # Без «Отключено» после карточки блокировка не снята.
         with self.assertRaises(RuntimeError):
-            tray.check_active_trace([*events[:3], *events[4:]], 10)
+            tray.check_active_trace([*events[:5], *events[6:]], 10)
         # Без сбоя Unlock сценарий не проверил «Отключить» трея без сессии.
         with self.assertRaises(RuntimeError):
-            tray.check_active_trace([events[0], *events[3:]], 10)
+            tray.check_active_trace([*events[:3], *events[5:]], 10)
         # Без «Подключено» сценарий не проверил сессию.
         with self.assertRaises(RuntimeError):
             tray.check_active_trace(
@@ -157,6 +196,31 @@ class ActiveScenarioTests(unittest.TestCase):
             )
         with self.assertRaises(RuntimeError):
             tray.check_active_trace(events, 11)
+
+    def test_offline_trace_shows_attention_without_connected(self) -> None:
+        offline = {
+            "status": "TunnelStarting",
+            "connectivity": "offline",
+            "tray_state": "attention",
+        }
+        events = [
+            {"status": "TunnelStarting", "tray_state": "pending", "step": 4},
+            {**offline, "step": 5},
+            {"status": "Stopping", "tray_state": "pending", "step": 7},
+            {
+                "status": "Unknown",
+                "tray_state": "attention",
+                "network_lock": "network_unlock_failed",
+                "step": 7,
+            },
+            {"status": "NoManagedPolicy", "tray_state": "disconnected", "step": 8},
+            {**offline, "step": 9},
+            {"status": "NoManagedPolicy", "closed": True, "step": 10},
+        ]
+        tray.check_active_trace(events, 10, online=False)
+        # Ожидался успех проверки, а сессия его не получила.
+        with self.assertRaises(RuntimeError):
+            tray.check_active_trace(events, 10)
 
     def test_helper_calls_are_stop_and_unlock_per_disconnect(self) -> None:
         calls = [
