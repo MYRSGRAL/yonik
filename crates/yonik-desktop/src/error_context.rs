@@ -551,8 +551,8 @@ impl Cause {
                 Stage::HelperPrepare,
             ),
             Self::HelperDnsPublication => (
-                "SYSTEM_DNS_UNSUPPORTED",
-                "system_dns_unsupported",
+                "SYSTEM_DNS_CONFLICT",
+                "system_dns_conflict",
                 Stage::HelperApply,
             ),
             Self::HelperVpnConflict => (

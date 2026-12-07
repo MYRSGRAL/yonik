@@ -240,8 +240,8 @@
     "generation_required": true
   },
   "helper_dns_publication": {
-    "code": "SYSTEM_DNS_UNSUPPORTED",
-    "message_key": "system_dns_unsupported",
+    "code": "SYSTEM_DNS_CONFLICT",
+    "message_key": "system_dns_conflict",
     "stage": "helper_apply",
     "slots": [
       "error",

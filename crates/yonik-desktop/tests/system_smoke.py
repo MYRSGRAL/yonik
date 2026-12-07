@@ -66,6 +66,15 @@ def fixture(address: str, scenario: str, log: Path) -> None:
                         name=NAME + ".Error",
                     )
                 )
+            elif scenario == "unsupported":
+                # system_tun=false не останавливает клиента: Prepare доходит
+                # до helper, и отказ без причины даёт общий текст.
+                error(
+                    dbus.exceptions.DBusException(
+                        json.dumps(dict(version=1, error="unsupported")),
+                        name=NAME + ".Error",
+                    )
+                )
             elif scenario == "refused":
                 # Уточнённый отказ helper даёт конкретный текст, а не общий.
                 error(
@@ -568,7 +577,7 @@ def run(binary: Path, output: Path, scenario: str) -> None:
                 ] == ["Prepare", "Apply", "Prepare", "Apply", "Stop"]
             if scenario == "unsupported":
                 assert (
-                    "Prepare" not in calls
+                    "Prepare" in calls
                     and "Apply" not in calls
                     and "Stop" not in calls
                 )

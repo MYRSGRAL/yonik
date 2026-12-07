@@ -2,7 +2,7 @@
 use super::{DEADLINE, checked_route, diagnostic_result, stale, unavailable};
 use crate::host::valid_proxy_ip;
 use crate::{
-    Cancellation, KernelRoute, LinuxTopology, RouteQuery, TransportProtocol,
+    Cancellation, KernelRoute, LinuxLink, LinuxTopology, RouteQuery, TransportProtocol,
     attribution::broker::kernel::{Listener, tcp_server_socket},
     helper::{
         ServiceError, UnsupportedReason, memory::ByteBudget, resolver_stub::CaptureCredits,
@@ -16,7 +16,7 @@ use crate::{
             ForwardResponse, PolicyRrset, boottime_now, dns_question, forward_tcp, forward_udp,
             is_reserved_fake,
         },
-        inspect_host_resolv_conf, read_managed_resolv_conf, read_system_resolv_conf,
+        inspect_host_resolv_conf, read_host_resolv_conf,
         resolve1::{Resolve1TunSnapshot, read_bootstrap_resolve1_snapshot},
     },
 };
@@ -44,7 +44,8 @@ enum ResolverSource {
     Resolved(ResolvConfLayout, Box<Resolve1TunSnapshot>),
 }
 
-const RESOLVED_STUB: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 53), 53);
+const DNS_PORT: u16 = 53;
+const RESOLVED_STUB: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 53), DNS_PORT);
 static STUB_CAPTURE_BUDGET: LazyLock<(ByteBudget, ByteBudget, ByteBudget)> = LazyLock::new(|| {
     (
         ByteBudget::new(16),
@@ -66,14 +67,9 @@ impl BootstrapAddress {
         if !permits_name(name, private) {
             return Err(ServiceError::Refused(UnsupportedReason::ServerEndpoint));
         }
-        // Ответ DNS при WireGuard мог бы прийти через туннель другого VPN.
-        if baseline
-            .links
-            .iter()
-            .any(|link| link.kind.as_deref() == Some(b"wireguard"))
-        {
-            return Err(ServiceError::Refused(UnsupportedReason::VpnConflict));
-        }
+        // Ответ не должен прийти через туннель другого VPN (WireGuard,
+        // AmneziaWG, L3 TUN): маршрут к DNS-серверу проверяет BoundRoute,
+        // маршрут к каждому ответу — Prepare (`answer_route`).
         Self::resolve_with_host_dns(name, baseline, owner, table, cancel).await
     }
 
@@ -97,13 +93,24 @@ impl BootstrapAddress {
                 let (answers, routes) = match &source {
                     ResolverSource::Plain(_, plain) => {
                         let &address = plain.nameservers().first().ok_or(layout)?;
-                        if !valid_proxy_ip(address) || is_reserved_fake(address) {
-                            return Err(layout);
+                        let peer = SocketAddr::new(address, DNS_PORT);
+                        if address.is_loopback() {
+                            // Локальный резолвер (blocky, dnsmasq, unbound) сам
+                            // выбирает upstream: запрос идёт по lo без метки и
+                            // без проверки uplink. Ответы по-прежнему проходят
+                            // valid_proxy_ip и проверку маршрута в Prepare.
+                            require_observable_dns_path(baseline)?;
+                            lookup(name, peer, plain, None, cancel).await?
+                        } else {
+                            if !valid_proxy_ip(address) || is_reserved_fake(address) {
+                                return Err(layout);
+                            }
+                            let scope = RouteScope { baseline, owner, table };
+                            lookup(name, peer, plain, Some(scope), cancel).await?
                         }
-                        let peer = SocketAddr::new(address, 53);
-                        lookup(name, peer, plain, baseline, owner, table, cancel).await?
                     }
                     ResolverSource::Resolved(_, snapshot) => {
+                        require_observable_dns_path(baseline)?;
                         let daemon = snapshot.daemon.as_ref().ok_or(layout)?;
                         (lookup_resolved(name, owner.namespace(), daemon, cancel).await?, Vec::new())
                     }
@@ -156,6 +163,63 @@ fn fresh(valid_until: Instant, boot_valid_until: Duration, now: Instant, boot: D
     now < valid_until && boot < boot_valid_until
 }
 
+/// `link_type` L3-туннеля без канального заголовка (TUN, WireGuard).
+const ARPHRD_NONE: u16 = 0xfffe;
+
+/// Туннель другого VPN: ядерный WireGuard или AmneziaWG либо L3 TUN
+/// (wireguard-go, amneziawg-go, OpenVPN, Tailscale). Собственного TUN Yonik
+/// в снимке Prepare ещё нет. TAP (kind `tun`, Ethernet), модем (wwan) и ppp
+/// туннелем другого VPN не считаются: их решает обычная проверка маршрута.
+fn is_foreign_vpn_tunnel(link: &LinuxLink) -> bool {
+    match link.kind.as_deref() {
+        Some(b"wireguard" | b"amneziawg") => true,
+        Some(b"tun") => link.link_type == ARPHRD_NONE,
+        _ => false,
+    }
+}
+
+fn is_foreign_vpn_link(baseline: &LinuxTopology, index: u32) -> bool {
+    baseline
+        .links
+        .iter()
+        .any(|link| link.index == index && is_foreign_vpn_tunnel(link))
+}
+
+/// Резолвер, который сам выбирает upstream (systemd-resolved, локальный
+/// демон), может переслать запрос через туннель другого VPN, и helper этого
+/// не видит. Поэтому при таком туннеле имя подтверждает только сервер из
+/// `resolv.conf`, маршрут к которому проверен.
+fn require_observable_dns_path(baseline: &LinuxTopology) -> Result<(), ServiceError> {
+    if baseline.links.iter().any(is_foreign_vpn_tunnel) {
+        Err(ServiceError::Refused(UnsupportedReason::VpnConflict))
+    } else {
+        Ok(())
+    }
+}
+
+/// Линк маршрута к DNS-серверу: запрос привязывается к физическому uplink,
+/// маршрут через туннель другого VPN — конфликт с ним.
+fn resolver_link(baseline: &LinuxTopology, index: u32) -> Result<NonZeroU32, ServiceError> {
+    let refused = ServiceError::Refused(UnsupportedReason::DnsRoute);
+    if is_foreign_vpn_link(baseline, index) {
+        return Err(ServiceError::Refused(UnsupportedReason::VpnConflict));
+    }
+    if !super::session_fake_dns::usable_resolver_link(baseline, index) {
+        return Err(refused);
+    }
+    NonZeroU32::new(index).ok_or(refused)
+}
+
+/// Адрес прокси из DNS не уходит в туннель другого VPN: иначе имя,
+/// проверенное через физическую сеть, вело бы в сеть этого VPN.
+pub(super) fn answer_route(baseline: &LinuxTopology, index: u32) -> Result<(), ServiceError> {
+    if is_foreign_vpn_link(baseline, index) {
+        Err(ServiceError::Refused(UnsupportedReason::VpnConflict))
+    } else {
+        Ok(())
+    }
+}
+
 fn permits_name(name: &DomainName, private: &BTreeSet<String>) -> bool {
     let name = name.as_str();
     name.contains('.')
@@ -171,14 +235,15 @@ async fn read_source(cancel: &mut Cancellation) -> Result<ResolverSource, Servic
     let (layout, plain) = tokio::task::spawn_blocking(|| {
         let layout = inspect_host_resolv_conf();
         let plain = match layout {
-            ResolvConfLayout::RegularFile => Some(read_system_resolv_conf()),
-            ResolvConfLayout::NetworkManager | ResolvConfLayout::Resolvconf => {
-                Some(read_managed_resolv_conf(layout))
-            }
+            // Снимок хоста по семантике glibc: fe80::%iface и серверы сверх
+            // трёх у NetworkManager не делают файл непригодным.
+            ResolvConfLayout::RegularFile
+            | ResolvConfLayout::NetworkManager
+            | ResolvConfLayout::Resolvconf => Some(read_host_resolv_conf(layout)),
             _ => None,
         }
         .transpose()
-        .map_err(resolver_error)?;
+        .map_err(host_resolv_conf_error)?;
         Ok::<_, ServiceError>((layout, plain))
     })
     .await
@@ -301,13 +366,9 @@ impl BoundRoute {
         let (kernel, capture) = reread_changed_route(query, cancel, DEADLINE)
             .await
             .map_err(unavailable)?;
-        let refused = ServiceError::Refused(UnsupportedReason::DnsRoute);
         let index = checked_route(&kernel, owner, table)
             .map_err(|error| error.with_reason(UnsupportedReason::DnsRoute))?;
-        if !super::session_fake_dns::usable_resolver_link(baseline, index) {
-            return Err(refused);
-        }
-        let index = NonZeroU32::new(index).ok_or(refused)?;
+        let index = resolver_link(baseline, index)?;
         Ok(Self {
             kernel,
             capture,
@@ -337,13 +398,20 @@ impl BoundRoute {
     }
 }
 
+/// Где искать маршрут к DNS-серверу из `resolv.conf`.
+#[derive(Clone, Copy)]
+struct RouteScope<'a> {
+    baseline: &'a LinuxTopology,
+    owner: Ownership,
+    table: u32,
+}
+
+/// `scope: None` — loopback-резолвер: сокет не привязывается к линку.
 async fn lookup(
     name: &DomainName,
     peer: SocketAddr,
     source: &PlainResolverSnapshot,
-    baseline: &LinuxTopology,
-    owner: Ownership,
-    table: u32,
+    scope: Option<RouteScope<'_>>,
     cancel: &mut Cancellation,
 ) -> Result<(PolicyRrset, Vec<BoundRoute>), ServiceError> {
     let mut routes = Vec::with_capacity(2);
@@ -351,18 +419,31 @@ async fn lookup(
         if source.bootstrap_tcp_only() && protocol == TransportProtocol::Udp {
             continue;
         }
-        let route = BoundRoute::capture(peer, protocol, baseline, owner, table, cancel).await?;
-        let first = query(name, 1, peer, protocol, &route, cancel).await?;
+        let route = match scope {
+            Some(scope) => Some(
+                BoundRoute::capture(
+                    peer,
+                    protocol,
+                    scope.baseline,
+                    scope.owner,
+                    scope.table,
+                    cancel,
+                )
+                .await?,
+            ),
+            None => None,
+        };
+        let first = query(name, 1, peer, protocol, route.as_ref(), cancel).await?;
         if first.truncated() {
-            routes.push(route);
+            routes.extend(route);
             continue;
         }
         let second = if source.bootstrap_ipv6_enabled() {
-            Some(query(name, 28, peer, protocol, &route, cancel).await?)
+            Some(query(name, 28, peer, protocol, route.as_ref(), cancel).await?)
         } else {
             None
         };
-        routes.push(route);
+        routes.extend(route);
         if second.as_ref().is_some_and(ForwardResponse::truncated) {
             continue;
         }
@@ -385,7 +466,7 @@ async fn query(
     kind: u16,
     peer: SocketAddr,
     protocol: TransportProtocol,
-    route: &BoundRoute,
+    route: Option<&BoundRoute>,
     cancel: &mut Cancellation,
 ) -> Result<ForwardResponse, ServiceError> {
     let question = dns_question(name, kind);
@@ -397,11 +478,15 @@ async fn query(
                 "[::]:0"
             };
             let socket = std::net::UdpSocket::bind(local).map_err(unavailable)?;
-            route.bind(&socket)?;
+            if let Some(route) = route {
+                route.bind(&socket)?;
+            }
             socket.set_nonblocking(true).map_err(unavailable)?;
             let socket = UdpSocket::from_std(socket).map_err(unavailable)?;
             socket.connect(peer).await.map_err(unavailable)?;
-            route.verify(cancel).await?;
+            if let Some(route) = route {
+                route.verify(cancel).await?;
+            }
             forward_udp(&socket, peer, &question, DEADLINE, cancel).await
         }
         TransportProtocol::Tcp => {
@@ -411,9 +496,13 @@ async fn query(
                 TcpSocket::new_v6()
             }
             .map_err(unavailable)?;
-            route.bind(&socket)?;
+            if let Some(route) = route {
+                route.bind(&socket)?;
+            }
             let mut stream = socket.connect(peer).await.map_err(unavailable)?;
-            route.verify(cancel).await?;
+            if let Some(route) = route {
+                route.verify(cancel).await?;
+            }
             forward_tcp(&mut stream, peer, &question, DEADLINE, cancel).await
         }
     }
@@ -441,6 +530,18 @@ fn answer_status(rcode: u8) -> Result<(), ServiceError> {
         )),
         // FORMERR, NOTIMP и прочие: резолвер не обслуживает такой вопрос.
         _ => Err(ServiceError::Unsupported),
+    }
+}
+
+/// Файл хоста, который не разобран даже по правилам glibc (строка длиннее
+/// предела, файл больше предела), — свойство схемы резолвера, а не временный
+/// сбой helper. Мусорные строки `nameserver` разбор уже пропускает.
+fn host_resolv_conf_error(error: ResolverError) -> ServiceError {
+    match error {
+        ResolverError::Malformed | ResolverError::Limit => {
+            ServiceError::Refused(UnsupportedReason::ResolverLayout)
+        }
+        error => resolver_error(error),
     }
 }
 
@@ -484,6 +585,131 @@ mod tests {
         for name in ["proxy.example", "a.notcorp.example"] {
             assert!(permits_name(&name.parse().unwrap(), &private));
         }
+    }
+
+    const UPLINK: u32 = 2;
+    const WIREGUARD: u32 = 4;
+    const MODEM: u32 = 5;
+
+    fn host_links(with_wireguard: bool) -> LinuxTopology {
+        host_links_with(with_wireguard.then_some((ARPHRD_NONE, &b"wireguard"[..])))
+    }
+
+    /// Uplink, модем и необязательный туннель с индексом `WIREGUARD`.
+    fn host_links_with(tunnel: Option<(u16, &[u8])>) -> LinuxTopology {
+        use super::super::{ARPHRD_ETHER, IFF_UP};
+        let link = |index: u32, name: &str, link_type: u16, kind: Option<&[u8]>| crate::LinuxLink {
+            index,
+            link_type,
+            flags: IFF_UP,
+            name: name.as_bytes().to_vec(),
+            alias: None,
+            mtu: Some(1500),
+            master: None,
+            parent: None,
+            kind: kind.map(Vec::from),
+            operational_state: Some(6),
+            unknown: vec![],
+        };
+        let mut links = vec![
+            link(UPLINK, "wlan0", ARPHRD_ETHER, None),
+            link(MODEM, "wwan0", ARPHRD_NONE, None),
+        ];
+        if let Some((link_type, kind)) = tunnel {
+            links.push(link(WIREGUARD, "vpn0", link_type, Some(kind)));
+        }
+        LinuxTopology {
+            namespace: crate::NetworkNamespace {
+                device: 1,
+                inode: 2,
+            },
+            links,
+            addresses: vec![],
+            routes: vec![],
+            rules: vec![],
+            nexthops: vec![],
+        }
+    }
+
+    #[test]
+    fn wireguard_without_route_through_it_keeps_bootstrap_available() {
+        let topology = host_links(true);
+        // DNS-сервер и ответ за физическим uplink: WireGuard не мешает.
+        assert_eq!(
+            resolver_link(&topology, UPLINK).map(NonZeroU32::get),
+            Ok(UPLINK)
+        );
+        assert_eq!(answer_route(&topology, UPLINK), Ok(()));
+        // Ответ через модем — не другой VPN, решает обычная проверка маршрута.
+        assert_eq!(answer_route(&topology, MODEM), Ok(()));
+        // Без WireGuard прежние источники DNS не ограничены.
+        assert_eq!(require_observable_dns_path(&host_links(false)), Ok(()));
+    }
+
+    #[test]
+    fn route_through_wireguard_is_a_vpn_conflict() {
+        let topology = host_links(true);
+        let conflict = ServiceError::Refused(UnsupportedReason::VpnConflict);
+        assert_eq!(resolver_link(&topology, WIREGUARD), Err(conflict));
+        assert_eq!(answer_route(&topology, WIREGUARD), Err(conflict));
+        // resolved и loopback-демон сами выбирают upstream: путь не виден.
+        assert_eq!(require_observable_dns_path(&topology), Err(conflict));
+        // Не-Ethernet линк без WireGuard по-прежнему неверный маршрут DNS.
+        assert_eq!(
+            resolver_link(&topology, MODEM).map(NonZeroU32::get),
+            Err(ServiceError::Refused(UnsupportedReason::DnsRoute))
+        );
+    }
+
+    #[test]
+    fn amneziawg_and_userspace_tunnels_are_other_vpns() {
+        use super::super::ARPHRD_ETHER;
+        let conflict = ServiceError::Refused(UnsupportedReason::VpnConflict);
+        // Ядро AmneziaWG и wireguard-go/amneziawg-go/OpenVPN (L3 TUN).
+        for tunnel in [(ARPHRD_NONE, &b"amneziawg"[..]), (ARPHRD_NONE, b"tun")] {
+            let topology = host_links_with(Some(tunnel));
+            assert_eq!(
+                resolver_link(&topology, WIREGUARD).map(NonZeroU32::get),
+                Err(conflict),
+                "{tunnel:?}"
+            );
+            assert_eq!(
+                answer_route(&topology, WIREGUARD),
+                Err(conflict),
+                "{tunnel:?}"
+            );
+            assert_eq!(require_observable_dns_path(&topology), Err(conflict));
+            // Маршрут через физический uplink по-прежнему допустим.
+            assert_eq!(answer_route(&topology, UPLINK), Ok(()));
+            assert_eq!(answer_route(&topology, MODEM), Ok(()));
+        }
+        // TAP (kind tun, Ethernet) — не туннель другого VPN.
+        let tap = host_links_with(Some((ARPHRD_ETHER, b"tun")));
+        assert_eq!(answer_route(&tap, WIREGUARD), Ok(()));
+        assert_eq!(require_observable_dns_path(&tap), Ok(()));
+    }
+
+    #[test]
+    fn unparsable_host_resolv_conf_is_a_resolver_layout_refusal() {
+        let layout = ServiceError::Refused(UnsupportedReason::ResolverLayout);
+        for error in [ResolverError::Malformed, ResolverError::Limit] {
+            assert_eq!(host_resolv_conf_error(error), layout, "{error:?}");
+        }
+        // Нет серверов: Unsupported уточняется до resolver_layout у вызывающего.
+        assert_eq!(
+            host_resolv_conf_error(ResolverError::Unsupported)
+                .or_reason(UnsupportedReason::ResolverLayout),
+            ServiceError::Refused(UnsupportedReason::ResolverLayout)
+        );
+        // Гонка с заменой файла и сбой чтения остаются прежними.
+        assert_eq!(
+            host_resolv_conf_error(ResolverError::NetworkChanged),
+            stale()
+        );
+        assert_eq!(
+            host_resolv_conf_error(ResolverError::PermissionDenied),
+            ServiceError::Unavailable
+        );
     }
 
     #[test]
