@@ -159,7 +159,7 @@ fn run() -> Result<()> {
             }
             protocol::Action::Await if phase == 1 => {
                 let snapshot = host.as_mut().ok_or("NO_HOST")?.connect()?;
-                if snapshot["status"] != "Connected" || snapshot["connection_mode"] != "system" {
+                if snapshot["status"] != "TunnelStarting" {
                     return Err("NOT_SYSTEM_TUN_CONNECTED");
                 }
                 connected_since = capture::now();

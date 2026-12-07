@@ -55,16 +55,6 @@ path = "tests/p10_gate.rs"
 harness = false
 
 [[example]]
-name = "tray_cleanup_negative"
-path = "tests/support/tray_cleanup_negative.rs"
-required-features = ["gui", "test-support"]
-
-[[example]]
-name = "logs_negative"
-path = "tests/support/logs_negative.rs"
-required-features = ["gui", "test-support"]
-
-[[example]]
 name = "p11schedulerE2E"
 path = "examples/p11schedulerE2E.rs"
 required-features = ["gui", "test-support"]
@@ -93,10 +83,6 @@ required-features = ["gui", "test-support"]
 name = "startup_host"
 path = "examples/startup_host.rs"
 required-features = ["startup-diagnostics"]
-
-[[example]]
-name = "p09_cancellation"
-required-features = ["test-support"]
 
 [[example]]
 name = "n5_guest_driver"

@@ -30,7 +30,6 @@ fn project(value: &Value) -> Value {
         "ready",
         "closed",
         "busy",
-        "port",
         "source_id",
         "refresh_source_id",
         "total",
@@ -62,23 +61,20 @@ fn project(value: &Value) -> Value {
                     "engine" => ["xray", "sing-box"].contains(&s),
                     "language" => ["ru", "en"].contains(&s),
                     "status" => [
-                        "Idle",
-                        "Starting",
-                        "Connected",
-                        "Stopping",
-                        "Stopped",
-                        "Failed",
-                        "Limited",
                         "Disconnected",
-                        "Connecting",
-                        "Disconnecting",
+                        "Preparing",
+                        "TunnelStarting",
+                        "VerifiedRules",
+                        "NoManagedPolicy",
+                        "RecoveryRequired",
+                        "Unknown",
+                        "Stopping",
                     ]
                     .contains(&s),
                     _ => [
                         "storage",
                         "busy",
                         "startup",
-                        "listen_port_busy",
                         "preferences_write",
                         "preferences_invalid",
                         "cleanup_failed",
@@ -152,9 +148,6 @@ impl Trace {
                 "stop",
                 "connect",
                 "select_profile",
-                "set_connection_mode",
-                "set_listen_port",
-                "reset_listen_port",
                 "set_language",
                 "reload",
                 "routing_default",
@@ -194,11 +187,11 @@ impl Trace {
 #[test]
 fn diagnostic_excludes_private_snapshot_and_command_fields() {
     let trace = Trace::new();
-    trace.snapshot(&json!({"ready":false,"error":"storage","port":12345,"source_name":"CANARY_PRIVATE","profiles":[{"password":"CANARY_PRIVATE"}],"refresh_token":"CANARY_PRIVATE","url":"CANARY_PRIVATE", "connection_error":"CANARY_PRIVATE", "status":"CANARY_PRIVATE"}));
+    trace.snapshot(&json!({"ready":false,"error":"storage","revision":12345,"source_name":"CANARY_PRIVATE","profiles":[{"password":"CANARY_PRIVATE"}],"refresh_token":"CANARY_PRIVATE","url":"CANARY_PRIVATE", "connection_error":"CANARY_PRIVATE", "status":"CANARY_PRIVATE"}));
     trace.command(&json!({"command":"add_source","url":"CANARY_PRIVATE","name":"CANARY_PRIVATE"}));
     let state = trace.state.lock().unwrap();
     assert_eq!(state.snapshot["error"], "storage");
-    assert_eq!(state.snapshot["port"], 12345);
+    assert_eq!(state.snapshot["revision"], 12345);
     assert!(!format!("{}{}", state.snapshot, state.command).contains("CANARY_PRIVATE"));
 }
 

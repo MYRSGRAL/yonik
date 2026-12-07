@@ -1,4 +1,4 @@
-//! Отдельный владелец БД и локальной SOCKS-сессии; UI получает только DTO.
+//! Отдельный владелец БД и системной сессии helper; UI получает только DTO.
 use crate::diagnostics::context::{Cause, Contexts, Slot};
 
 #[path = "backend_startup.rs"]
@@ -32,7 +32,6 @@ use source_failure::{FailureContext, SourceFailure, SourceResult};
 use std::{
     fmt,
     fs::{self, DirBuilder, File, OpenOptions},
-    net::{Ipv4Addr, TcpListener, UdpSocket},
     num::NonZeroU16,
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
@@ -47,12 +46,11 @@ use yonik_engine::Engine;
 use yonik_import::{Field, IssueCode, ReviewFlag};
 use yonik_linux::system_client::{ClientError, State as SystemState, SystemClient};
 use yonik_linux::{
-    BinarySnapshot, Cancellation, CheckedConfig, CredentialError, EncryptedSubscriptionRepository,
-    FetchError, FetchRoute, HostError, LocalSession, NetworkMonitor, NetworkSnapshot, NetworkStamp,
-    NetworkWatch, PendingRefresh, ProbeResult, ProbeTarget, ProfileQuery, RefreshResult,
-    ResolvedProfile, SubscriptionError, SubscriptionIdentity, SubscriptionService,
-    SubscriptionSource, TCP_SERIES_SAMPLES, TcpProbeSeriesResult, TcpProbeStatus, TcpProbeTarget,
-    check_tcp_series,
+    Cancellation, CredentialError, EncryptedSubscriptionRepository, FetchError, FetchRoute,
+    HostError, NetworkMonitor, NetworkSnapshot, NetworkStamp, NetworkWatch, PendingRefresh,
+    ProfileQuery, RefreshResult, ResolvedProfile, SubscriptionError, SubscriptionIdentity,
+    SubscriptionService, SubscriptionSource, TCP_SERIES_SAMPLES, TcpProbeSeriesResult,
+    TcpProbeStatus, TcpProbeTarget, check_tcp_series,
 };
 use zeroize::Zeroizing;
 
@@ -62,17 +60,12 @@ pub struct HostConfig {
     data_dir: PathBuf,
     engine_dir: PathBuf,
     ephemeral_key: Option<Zeroizing<[u8; 32]>>,
-    listen_port: Option<NonZeroU16>,
     system_subscription_policy: bool,
     startup_observer: StartupObserver,
     startup_xdg_root: Option<PathBuf>,
     start_hidden: bool,
     startup_custody: Option<yonik_linux::CredentialOwnerGuard>,
     schedule_observer: Option<Arc<dyn Fn(yonik_linux::SubscriptionPolicy, bool) + Send + Sync>>,
-    #[cfg(feature = "test-support")]
-    cleanup_fault: Option<Arc<AtomicBool>>,
-    #[cfg(feature = "test-support")]
-    lifecycle_gate: Option<yonik_linux::LifecycleGate>,
     #[cfg(feature = "test-support")]
     catalog_observer: Option<yonik_linux::applications::CatalogObserver>,
     #[cfg(feature = "test-support")]
@@ -95,17 +88,12 @@ impl HostConfig {
             data_dir,
             engine_dir,
             ephemeral_key: None,
-            listen_port: None,
             system_subscription_policy: true,
             schedule_observer: None,
             startup_observer: StartupObserver::default(),
             startup_xdg_root: crate::startup_xdg::config_root(),
             start_hidden: false,
             startup_custody: None,
-            #[cfg(feature = "test-support")]
-            cleanup_fault: None,
-            #[cfg(feature = "test-support")]
-            lifecycle_gate: None,
             #[cfg(feature = "test-support")]
             catalog_observer: None,
             #[cfg(feature = "test-support")]
@@ -129,11 +117,6 @@ impl HostConfig {
     #[cfg(feature = "test-support")]
     pub fn with_startup_fixture_config(mut self, root: PathBuf) -> Self {
         self.startup_xdg_root = Some(root);
-        self
-    }
-    #[cfg(feature = "test-support")]
-    pub fn with_lifecycle_gate(mut self, gate: yonik_linux::LifecycleGate) -> Self {
-        self.lifecycle_gate = Some(gate);
         self
     }
     /// Concrete socket transport отдельного subscription fixture; не native authority.
@@ -212,15 +195,6 @@ impl HostConfig {
         self.startup_observer = StartupObserver::new(observer);
         self
     }
-    /// Только доверенный отрицательный Rust-стенд с отдельной ephemeral БД.
-    #[cfg(feature = "test-support")]
-    pub fn with_cleanup_fault(mut self, fault: Arc<AtomicBool>) -> Result<Self> {
-        if self.ephemeral_key.is_none() {
-            return Err(DesktopError("invalid_input"));
-        }
-        self.cleanup_fault = Some(fault);
-        Ok(self)
-    }
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
     }
@@ -246,10 +220,6 @@ impl HostConfig {
         self.schedule_observer = Some(Arc::new(observer));
         self
     }
-    pub fn with_listen_port(mut self, port: NonZeroU16) -> Self {
-        self.listen_port = Some(port);
-        self
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -270,8 +240,9 @@ type Result<T> = std::result::Result<T, DesktopError>;
 type Callback = Arc<dyn Fn(String) + Send + Sync>;
 /// Предел одной загрузки подписки или списка пресета.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+/// Значение legacy-поля preferences `probe_url`: HTTPS-проверка снята вместе с
+/// локальным прокси (ADR-011), поле записывается как было (ADR-017).
 pub(crate) const DEFAULT_PROBE_URL: &str = "https://www.gstatic.com/generate_204";
-const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
@@ -481,10 +452,6 @@ enum Command {
     SetLanguage {
         language: String,
     },
-    ResetListenPort,
-    SetListenPort {
-        port: NonZeroU16,
-    },
     CheckTcp,
     CheckBatch,
     CancelBatch,
@@ -492,10 +459,6 @@ enum Command {
         offset: usize,
     },
     CancelTcp,
-    /// Устаревшая команда прежнего GUI: принимается только `system`.
-    SetConnectionMode {
-        mode: ConnectionMode,
-    },
     SystemState,
     SystemUnlock,
     Connect,
@@ -613,7 +576,7 @@ impl EngineChoice {
     }
 }
 
-/// Устаревший REALITY с ALPN h2: собирается только отдельным ядром Local.
+/// Устаревший REALITY с ALPN h2: собирался только отдельным ядром снятого локального прокси.
 #[cfg(test)]
 const LEGACY_REALITY_H2: &str = "vless://00112233-4455-6677-8899-aabbccddeeff@secret.example:443?encryption=none&security=reality&sni=verify.example&fp=chrome&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=ab12&packetEncoding=xudp&type=grpc&mode=gun&serviceName=sample&alpn=h2";
 
@@ -624,7 +587,6 @@ mod engine_availability_tests {
     #[test]
     fn подключение_всегда_системное_и_через_xray() {
         let mut snapshot = Snapshot::new(true);
-        assert!(snapshot.connection_mode == ConnectionMode::System);
         for kind in [
             None,
             Some("server"),
@@ -633,13 +595,29 @@ mod engine_availability_tests {
             snapshot.selected_kind = kind;
             assert_eq!(snapshot.connection_engine().engine(), Engine::Xray);
         }
-        let value = serde_json::to_value(&snapshot).expect("снимок");
-        assert_eq!(value["connection_mode"], "system");
+        // Проверяется опубликованный снимок: в нём и поля View поверх Snapshot.
+        let published = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let output = published.clone();
+        let callback: Callback = std::sync::Arc::new(move |raw| {
+            *output.lock().expect("снимок") = raw;
+        });
+        snapshot.emit(&callback);
+        let value: serde_json::Value =
+            serde_json::from_str(&published.lock().expect("снимок")).expect("JSON");
         assert_eq!(value["engine"], "xray");
+        // Поля локального прокси и HTTPS-проверки сняты вместе с его машинерией.
         for removed in [
             "system_fake_dns",
             "system_fake_dns_policy_resolver",
             "system_fake_dns_enabled",
+            "connection_mode",
+            "port",
+            "listen_address",
+            "proxy_fetch_dns",
+            "probe_custom",
+            "probe_persistent",
+            "probe_expected_status",
+            "probe_result",
         ] {
             assert!(value.get(removed).is_none(), "{removed}");
         }
@@ -655,15 +633,15 @@ mod engine_availability_tests {
             serde_json::json!({"command":"set_proxy_fetch_dns","upstream":"192.0.2.53:53"}),
             serde_json::json!({"command":"set_system_fake_dns","suffixes":"example.test"}),
             serde_json::json!({"command":"set_system_fake_dns_resolver","upstream":"192.0.2.53:53"}),
+            serde_json::json!({"command":"set_connection_mode","mode":"system"}),
+            serde_json::json!({"command":"set_connection_mode","mode":"local"}),
+            serde_json::json!({"command":"set_listen_port","port":18889}),
+            serde_json::json!({"command":"reset_listen_port"}),
         ] {
             assert!(
                 serde_json::from_value::<Command>(removed.clone()).is_err(),
                 "{removed}"
             );
-        }
-        for mode in ["system", "local"] {
-            let command = serde_json::json!({"command":"set_connection_mode","mode":mode});
-            assert!(serde_json::from_value::<Command>(command).is_ok());
         }
     }
 
@@ -698,11 +676,12 @@ mod engine_availability_tests {
         let native = dispatch
             .find("Command::Connect if actor.selected_native.is_some() && !actor.full_profile_as_server() => {")
             .expect("Connect полного профиля");
-        let system = dispatch.find("command @ (Command::Connect | Command::RoutingApply { .. }) if actor.state.connection_mode == ConnectionMode::System").expect("System Connect");
-        let local = dispatch
-            .find("Command::Connect => {")
-            .expect("Local Connect");
-        assert!(guard < native && guard < system && guard < local);
+        let system = dispatch
+            .find("command @ (Command::Connect | Command::RoutingApply { .. }) => {")
+            .expect("System Connect");
+        assert!(guard < native && guard < system);
+        // Ветки локального прокси нет: Connect сервера — только через helper.
+        assert!(!dispatch.contains("Command::Connect => {"));
         // Причина вычисляется заново на каждой команде, а не берётся из снимка.
         assert!(source.contains("let connect_blocker = matches!(&envelope.command, Command::Connect).then(|| actor.connect_blocker()).flatten();"));
         // «Применить к сети» проходит тот же запрет после сверки ревизий запроса.
@@ -732,27 +711,12 @@ mod engine_availability_tests {
         }
     }
 }
-#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-enum ConnectionMode {
-    Local,
-    System,
-}
-
-// Только LocalSocks имеет доказанное software lowering transport, без process authority.
-fn unsupported_connect_policy(policy: &yonik_domain::Policy, mode: ConnectionMode) -> Option<u64> {
-    policy.unsupported_selector().or_else(|| {
-        if mode == ConnectionMode::System {
-            policy.unsupported_transport()
-        } else {
-            policy
-                .user_rules
-                .iter()
-                .chain(&policy.preset_rules)
-                .find(|rule| rule.enabled && !rule.conditions.executables.is_empty())
-                .map(|rule| rule.id)
-        }
-    })
+/// Правило, которое системный путь не может исполнить: селектор без
+/// поддержки или транспорт вне возможностей helper.
+fn unsupported_connect_policy(policy: &yonik_domain::Policy) -> Option<u64> {
+    policy
+        .unsupported_selector()
+        .or_else(|| policy.unsupported_transport())
 }
 
 /// Устаревший REALITY с ALPN h2 собирался только для отдельного ядра локального
@@ -762,108 +726,6 @@ fn legacy_reality_h2(server: &yonik_import::ParsedServer) -> bool {
     const COMPILE_CHECK_PORT: NonZeroU16 = NonZeroU16::MIN;
     yonik_engine::compile(server, Engine::Xray, COMPILE_CHECK_PORT).is_err()
         && yonik_engine::PendingXrayRealityH2::compile(server, COMPILE_CHECK_PORT).is_ok()
-}
-
-/// Единственный compiler selection Local Connect; generic compile здесь недопустим.
-fn compile_local_connect(
-    server: &yonik_import::ParsedServer,
-    engine: Engine,
-    port: NonZeroU16,
-    probe_port: NonZeroU16,
-    policy: &yonik_domain::Policy,
-) -> Result<SessionConfig> {
-    if unsupported_connect_policy(policy, ConnectionMode::Local).is_some() {
-        return Err(DesktopError("unsupported_option"));
-    }
-    let mode = local_policy_mode(policy);
-    match yonik_engine::compile_policy(server, engine, port, probe_port, policy, mode) {
-        Ok(config) => Ok(SessionConfig::Server(config)),
-        Err(yonik_engine::PolicyCompileError::Server(
-            yonik_engine::CompileError::UnsupportedOption,
-        )) if engine == Engine::Xray => yonik_engine::PendingXrayRealityH2::compile_policy(
-            server, port, probe_port, policy, mode,
-        )
-        .map(SessionConfig::ServerRealityH2)
-        .map_err(|_| DesktopError("engine_config")),
-        Err(_) => Err(DesktopError("engine_config")),
-    }
-}
-
-fn local_policy_mode(policy: &yonik_domain::Policy) -> yonik_engine::PolicyMode {
-    let enabled = || {
-        policy
-            .user_rules
-            .iter()
-            .chain(&policy.preset_rules)
-            .filter(|rule| rule.enabled)
-    };
-    let has_names = enabled().any(|rule| !rule.conditions.domains.is_empty());
-    let has_ip_bypass = enabled().any(|rule| {
-        rule.action == yonik_domain::Action::Direct && !rule.conditions.destinations.is_empty()
-    });
-    let needs_resolved_ip = enabled().any(|rule| {
-        rule.action != yonik_domain::Action::Direct && !rule.conditions.destinations.is_empty()
-    });
-    if has_names || has_ip_bypass && !needs_resolved_ip {
-        yonik_engine::PolicyMode::Observed
-    } else {
-        yonik_engine::PolicyMode::IpOnly
-    }
-}
-
-fn add_local_vpn_routes(
-    policy: &mut yonik_domain::Policy,
-    prefixes: Vec<yonik_linux::IpPrefix>,
-) -> Result<()> {
-    if prefixes.is_empty() {
-        return Ok(());
-    }
-    let destinations = prefixes
-        .into_iter()
-        .map(|prefix| format!("{}/{}", prefix.address, prefix.length).parse())
-        .collect::<std::result::Result<_, _>>()
-        .map_err(|_| DesktopError("routing_vpn_topology"))?;
-    policy.preset_rules.push(yonik_domain::Rule {
-        id: 3,
-        enabled: true,
-        conditions: yonik_domain::Conditions {
-            destinations,
-            ..Default::default()
-        },
-        action: yonik_domain::Action::Direct,
-    });
-    Ok(())
-}
-
-fn persisted_local_draft(
-    stored: Option<(i64, Zeroizing<Vec<u8>>)>,
-    expected_revision: Option<i64>,
-    current: &crate::editor::Draft,
-) -> Result<crate::editor::Draft> {
-    let (revision, draft) = match stored {
-        Some((revision, raw)) => (
-            revision,
-            crate::editor::Draft::parse(
-                std::str::from_utf8(&raw).map_err(|_| DesktopError("routing_storage"))?,
-            )
-            .map_err(|_| DesktopError("routing_storage"))?,
-        ),
-        None => (0, crate::editor::Draft::default()),
-    };
-    if expected_revision != Some(revision) || draft.json() != current.json() {
-        return Err(DesktopError("routing_stale"));
-    }
-    Ok(draft)
-}
-
-fn available_probe_port(listen: NonZeroU16) -> Result<NonZeroU16> {
-    for _ in 0..16 {
-        let probe = available_port(0)?;
-        if probe != listen {
-            return Ok(probe);
-        }
-    }
-    Err(DesktopError("listen_port_busy"))
 }
 
 struct Envelope {
@@ -999,7 +861,6 @@ impl DesktopHost {
                     )),
                     Err(_) => {
                         let mut snapshot = Snapshot::new(config.ephemeral_key.is_some());
-                        snapshot.port = config.listen_port.map_or(0, NonZeroU16::get);
                         snapshot
                             .contextual_error(false, ContextFailure::new(Cause::RuntimePanicked));
                         snapshot.closed = true;
@@ -1061,7 +922,6 @@ impl DesktopHost {
                 | Command::Connect
                 | Command::Stop
                 | Command::Shutdown
-                | Command::ResetListenPort
                 | Command::CheckTcp
                 | Command::CheckBatch
                 | Command::CancelBatch
@@ -1380,18 +1240,14 @@ struct SourceChangeAck {
 }
 
 // Только DATA affordance: installed image/owner/source authority остаётся prepare.
-fn native_subset_plannable(entry: &yonik_import::ProfileEntry, mode: ConnectionMode) -> bool {
+fn native_subset_plannable(entry: &yonik_import::ProfileEntry) -> bool {
     let yonik_import::ProfileEntry::Xray(profile) = entry else {
         return false;
     };
     let Ok(intent) = yonik_engine::native_profile::ProfileIntent::from_profile(profile) else {
         return false;
     };
-    let mode = match mode {
-        ConnectionMode::Local => yonik_linux::FullProfileMode::Local,
-        ConnectionMode::System => yonik_linux::FullProfileMode::System,
-    };
-    yonik_linux::full_profile_plan_preflight(mode, &intent).is_ok()
+    yonik_linux::full_profile_plan_preflight(yonik_linux::FullProfileMode::System, &intent).is_ok()
 }
 
 #[cfg(test)]
@@ -1400,33 +1256,24 @@ mod full_profile_review_tests {
     fn native_subset_data_affordance_is_not_generic_codec_availability() {
         let raw = br#"[{"remarks":"fixture","outbounds":[{"tag":"b","protocol":"vless","settings":{"vnext":[{"address":"physical.invalid","port":8443,"users":[{"id":"00000000-0000-0000-0000-000000000001","encryption":"none"}]}]}}]}]"#;
         let report = yonik_import::import_profiles(raw.to_vec()).unwrap();
-        assert!(super::native_subset_plannable(
-            &report.entries[0],
-            super::ConnectionMode::Local
-        ));
-        assert!(super::native_subset_plannable(
-            &report.entries[0],
-            super::ConnectionMode::System
-        ));
+        assert!(super::native_subset_plannable(&report.entries[0]));
         let report = yonik_import::import_profiles(
             include_bytes!("../../../tests/fixtures/xray-full-profile-seven.json").to_vec(),
         )
         .unwrap();
         assert_eq!(report.entries.len(), 7);
-        for mode in [super::ConnectionMode::Local, super::ConnectionMode::System] {
-            let plannable = report
-                .entries
-                .iter()
-                .filter_map(|entry| {
-                    let yonik_import::ProfileEntry::Xray(profile) = entry else {
-                        panic!("Ожидался полный профиль Xray");
-                    };
-                    super::native_subset_plannable(entry, mode).then_some(profile.name())
-                })
-                .collect::<Vec<_>>();
-            // FranceSS достигает независимой проверки exact image для TCP и UDP.
-            assert_eq!(plannable, ["FranceSS"]);
-        }
+        let plannable = report
+            .entries
+            .iter()
+            .filter_map(|entry| {
+                let yonik_import::ProfileEntry::Xray(profile) = entry else {
+                    panic!("Ожидался полный профиль Xray");
+                };
+                super::native_subset_plannable(entry).then_some(profile.name())
+            })
+            .collect::<Vec<_>>();
+        // FranceSS достигает независимой проверки exact image для TCP и UDP.
+        assert_eq!(plannable, ["FranceSS"]);
     }
     #[test]
     fn native_catalog_row_preserves_name_and_has_no_fake_endpoint_or_selection() {
@@ -1555,7 +1402,6 @@ struct Snapshot {
     total: usize,
     offset: usize,
     revision: i64,
-    connection_mode: ConnectionMode,
     system_state: &'static str,
     can_unlock: bool,
     system_recovery_pending: bool,
@@ -1568,7 +1414,6 @@ struct Snapshot {
     catalog_page: u64,
     selected_name: Option<String>,
     engine: EngineChoice,
-    port: u16,
     search: String,
     favorites_only: bool,
     /// Причина недоступности Connect; `can_connect == connect_blocker.is_none()`.
@@ -1579,10 +1424,6 @@ struct Snapshot {
     can_stop: bool,
     active_name: Option<String>,
     active_engine: Option<EngineChoice>,
-    probe_custom: bool,
-    probe_persistent: bool,
-    probe_expected_status: u16,
-    probe_result: Option<HealthResultDto>,
     batch: BatchState,
     tcp_busy: bool,
     tcp_name: Option<String>,
@@ -1668,7 +1509,6 @@ impl Snapshot {
             total: 0,
             offset: 0,
             revision: 0,
-            connection_mode: ConnectionMode::System,
             system_state: "Unknown",
             can_unlock: false,
             system_recovery_pending: false,
@@ -1681,7 +1521,6 @@ impl Snapshot {
             catalog_page: 0,
             selected_name: None,
             engine: EngineChoice::Xray,
-            port: 0,
             search: String::new(),
             favorites_only: false,
             // Снимки до Actor (старт, отказ open()) тоже соблюдают
@@ -1693,10 +1532,6 @@ impl Snapshot {
             can_stop: false,
             active_name: None,
             active_engine: None,
-            probe_custom: false,
-            probe_persistent: true,
-            probe_expected_status: 204,
-            probe_result: None,
             batch: BatchState::default(),
             tcp_busy: false,
             tcp_name: None,
@@ -1856,7 +1691,6 @@ impl Snapshot {
         struct View<'a> {
             #[serde(flatten)]
             snapshot: &'a Snapshot,
-            listen_address: String,
             error_contexts: Vec<crate::diagnostics::context::ErrorContext>,
         }
         let view = View {
@@ -1890,91 +1724,11 @@ impl Snapshot {
             .into_iter()
             .flatten()
             .collect(),
-            listen_address: format!("127.0.0.1:{}", self.port),
         };
         if let Ok(json) = serde_json::to_string(&view) {
             callback(json);
         }
     }
-}
-
-// Ядро не принимает готовые FD: проверка сужает окно гонки, но не резервирует порт.
-// Проверяем также UDP, поскольку SOCKS inbound Xray включает udp:true.
-fn available_port(requested: u16) -> Result<NonZeroU16> {
-    for _ in 0..16 {
-        let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, requested))
-            .map_err(|_| DesktopError("listen_port_busy"))?;
-        let port = tcp
-            .local_addr()
-            .map_err(|_| DesktopError("listen_port_busy"))?
-            .port();
-        if UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).is_ok() {
-            return NonZeroU16::new(port).ok_or(DesktopError("listen_port_busy"));
-        }
-        if requested != 0 {
-            break;
-        }
-    }
-    Err(DesktopError("listen_port_busy"))
-}
-
-fn available_distinct_local_port(
-    excluded: &[NonZeroU16],
-    mut candidate: impl FnMut() -> Result<NonZeroU16>,
-) -> Result<NonZeroU16> {
-    for _ in 0..16 {
-        let port = candidate()?;
-        if !excluded.contains(&port) {
-            return Ok(port);
-        }
-    }
-    Err(DesktopError("listen_port_busy"))
-}
-
-fn native_local_runtime_plan(
-    intent: &yonik_engine::native_profile::ProfileIntent,
-    port: NonZeroU16,
-    mut candidate: impl FnMut() -> Result<NonZeroU16>,
-) -> Result<yonik_engine::native_profile::OwnedRuntimePlan> {
-    use yonik_engine::native_profile::{OwnedIngress, OwnedRuntimePlan, ProviderIngressProtocol};
-
-    let graph = intent
-        .validate()
-        .map_err(|_| DesktopError("engine_config"))?;
-    let ingresses = graph.ingresses();
-    let has_http = ingresses
-        .iter()
-        .any(|ingress| ingress.protocol() == ProviderIngressProtocol::Http);
-    if has_http
-        && (ingresses.len() != 2
-            || !ingresses
-                .iter()
-                .any(|ingress| ingress.protocol() == ProviderIngressProtocol::Socks))
-    {
-        return Err(DesktopError("engine_config"));
-    }
-    let probe = if has_http {
-        available_distinct_local_port(&[port], &mut candidate)?
-    } else {
-        candidate()?
-    };
-    let mut plan = OwnedRuntimePlan::new(port, probe).map_err(|_| DesktopError("engine_config"))?;
-    if has_http {
-        let http = available_distinct_local_port(&[port, probe], candidate)?;
-        plan = plan
-            .with_local_http(http)
-            .map_err(|_| DesktopError("engine_config"))?;
-    }
-    for ingress in ingresses {
-        let owned = match ingress.protocol() {
-            ProviderIngressProtocol::Socks => OwnedIngress::Local,
-            ProviderIngressProtocol::Http => OwnedIngress::LocalHttp,
-        };
-        plan = plan
-            .map_ingress(ingress.tag(), owned)
-            .map_err(|_| DesktopError("engine_config"))?;
-    }
-    Ok(plan)
 }
 
 #[derive(Debug)]
@@ -2151,8 +1905,6 @@ struct Actor {
     catalog_selections: Vec<(CatalogKind, i64, yonik_linux::CatalogSelection)>,
     catalog_coordinates: Option<(i64, i64, i64, i64)>,
     pending: Option<Box<PendingRefresh>>,
-    automatic_port: bool,
-    probe_url: Zeroizing<String>,
     network: Option<NetworkWatch>,
 }
 impl Actor {
@@ -2228,8 +1980,8 @@ impl Actor {
         Ok(())
     }
 
-    /// Обход через локальный VPN читает таблицу маршрутов при Local Connect
-    /// и в System неприменим.
+    /// Обход через локальный VPN пока не исполняется системным путём: подсети
+    /// других VPN исключит helper (ADR-015).
     fn local_only_routing(&self) -> bool {
         self.state.routing.local_vpn_direct
     }
@@ -2268,7 +2020,7 @@ impl Actor {
         });
     }
 
-    /// System получает ту же политику с пресетом, что и Local Connect.
+    /// Политика черновика с пресетом для helper.
     fn current_inline_policy(&self) -> Result<(yonik_linux::system_policy::InlinePolicy, i64)> {
         let revision = self
             .routing_revision
@@ -2280,67 +2032,6 @@ impl Actor {
         let inline = inline_policy_conversion::inline_policy(&policy)
             .map_err(|_| DesktopError("routing_rule_unsupported"))?;
         Ok((inline, revision))
-    }
-
-    async fn local_connect_config(&self) -> Result<(SessionConfig, NonZeroU16)> {
-        let selected = self
-            .selected
-            .as_ref()
-            .ok_or(DesktopError("profile_required"))?;
-        if self.full_profile_as_server() {
-            // Кандидат только что получен из актуального полного профиля.
-            return self.compile_local_server(&selected.server).await;
-        }
-        let fresh = self
-            .service()
-            .select_profile(selected.profile.id, selected.snapshot_revision)
-            .await
-            .map_err(|_| DesktopError("profile_unavailable"))?;
-        if self.state.selected_profile != Some(fresh.profile.id)
-            || self.state.source_id != Some(fresh.profile.source_id)
-            || self.state.revision != fresh.snapshot_revision
-            || self.state.source_generation != Some(fresh.source_generation)
-            || selected.source_generation != fresh.source_generation
-            || self
-                .service()
-                .schedule_generation(fresh.profile.source_id)
-                .await
-                .map_err(|_| DesktopError("profile_unavailable"))?
-                != Some(fresh.source_generation)
-        {
-            return Err(DesktopError("routing_stale"));
-        }
-        self.compile_local_server(&fresh.server).await
-    }
-
-    async fn compile_local_server(
-        &self,
-        server: &yonik_import::ParsedServer,
-    ) -> Result<(SessionConfig, NonZeroU16)> {
-        let stored = self
-            .routing_repository()
-            .routing_draft()
-            .await
-            .map_err(|_| DesktopError("routing_storage"))?;
-        let draft = persisted_local_draft(stored, self.routing_revision, &self.state.routing)?;
-        let port = NonZeroU16::new(self.state.port).ok_or(DesktopError("engine_config"))?;
-        let mut policy = self.preset_policy(&draft)?;
-        if draft.local_vpn_direct {
-            let (_keep, mut cancel) = Cancellation::new();
-            let prefixes =
-                yonik_linux::local_vpn_split_cidrs(&mut cancel, std::time::Duration::from_secs(2))
-                    .await
-                    .map_err(|_| DesktopError("routing_vpn_topology"))?;
-            add_local_vpn_routes(&mut policy, prefixes)?;
-        }
-        compile_local_connect(
-            server,
-            self.state.connection_engine().engine(),
-            port,
-            available_probe_port(port)?,
-            &policy,
-        )
-        .map(|config| (config, port))
     }
 
     async fn save_routing(
@@ -2509,7 +2200,7 @@ impl Actor {
                 if self.state.startup.xdg == "applied" {
                     self.state.startup.xdg = "unchanged";
                 }
-                // Read refresh не переключает текущие engine/port/probe inputs,
+                // Read refresh не переключает текущие входы подключения,
                 // не перепривязывает target/owner и не повторяет запись/Connect.
                 self.state.language = self.preferences.language.clone();
                 self.state.subscription_interval_seconds =
@@ -2544,16 +2235,6 @@ impl Actor {
             outcome == SaveOutcome::PublishedDurabilityUnknown;
         self.preferences = preferences;
         Ok(())
-    }
-    fn prepare_port(&mut self) -> Result<()> {
-        match available_port(self.state.port) {
-            Ok(_) => Ok(()),
-            Err(_) if self.automatic_port => {
-                self.state.port = available_port(0)?.get();
-                Ok(())
-            }
-            Err(error) => Err(error),
-        }
     }
     async fn refresh(
         &mut self,
@@ -2623,18 +2304,6 @@ impl Actor {
             revision: selected.snapshot_revision,
         })
     }
-    fn probe_target(&self) -> Result<ProbeTarget> {
-        ProbeTarget::new(&self.probe_url, PROBE_TIMEOUT)
-            .and_then(|target| target.with_expected_status(self.state.probe_expected_status))
-            .map_err(|_| DesktopError("probe_target_invalid"))
-    }
-    fn update(&mut self, update: SessionUpdate) {
-        apply_session_update(
-            &mut self.state,
-            update,
-            self.network.as_ref().map(NetworkWatch::current),
-        );
-    }
     fn emit(&mut self) {
         self.startup_view();
         self.refresh_routing_preset();
@@ -2674,7 +2343,7 @@ impl Actor {
             if self.selected_native_token.is_none() || Some(profile.source_id) != state.source_id {
                 return Some(ConnectBlocker::ProfileUnavailable);
             }
-            if !native_subset_plannable(&profile.entry, ConnectionMode::System) {
+            if !native_subset_plannable(&profile.entry) {
                 return Some(ConnectBlocker::FullProfileUnsupported);
             }
             // Маршрутизацию полного профиля Xray задаёт сам профиль: пресеты и
@@ -2709,7 +2378,7 @@ impl Actor {
         if !state.system_preset_ready() {
             return Some(ConnectBlocker::RoutingPresetUnavailable);
         }
-        unsupported_connect_policy(&policy, ConnectionMode::System)
+        unsupported_connect_policy(&policy)
             .map(|rule_id| ConnectBlocker::RoutingRuleUnsupported { rule_id })
     }
     async fn native_connect_preflight(
@@ -2718,7 +2387,7 @@ impl Actor {
         control: &Control,
         generation: u64,
         busy: bool,
-    ) -> SourceResult<(yonik_engine::native_profile::ProfileIntent, BinarySnapshot)> {
+    ) -> SourceResult<yonik_engine::native_profile::ProfileIntent> {
         if !matches!(command, Command::Connect) {
             return Err(DesktopError("invalid_input").into());
         }
@@ -2750,7 +2419,7 @@ impl Actor {
         if generation != control.generation.load(Ordering::SeqCst) {
             return Err(DesktopError("cancelled").into());
         }
-        Ok((intent, binary))
+        Ok(intent)
     }
     fn full_profile_as_server(&self) -> bool {
         self.state.selected_kind == Some(crate::full_profile_servers::KIND)
@@ -3245,7 +2914,7 @@ impl Actor {
                         self.state.selected_kind = Some("xray");
                         self.state.selected_profile = Some(id);
                         // Профиль вне узкого плана подключается сервером-кандидатом.
-                        if !native_subset_plannable(&profile.entry, ConnectionMode::System) {
+                        if !native_subset_plannable(&profile.entry) {
                             let name = self.state.selected_name.clone().unwrap_or_default();
                             // Только кандидаты, которые принимает системный helper;
                             // перед подключением выбор повторяется по скорости.
@@ -3715,29 +3384,6 @@ impl Actor {
                 self.state.language = language;
                 Ok(())
             }
-            Command::ResetListenPort => {
-                if self.state.can_stop {
-                    return Err(DesktopError("busy"));
-                }
-                let port = available_port(0)?.get();
-                let mut preferences = self.preferences.clone();
-                preferences.port = None;
-                self.save_preferences(preferences)?;
-                self.state.port = port;
-                self.automatic_port = true;
-                Ok(())
-            }
-            Command::SetListenPort { port } => {
-                if self.state.can_stop {
-                    return Err(DesktopError("busy"));
-                }
-                let mut preferences = self.preferences.clone();
-                preferences.port = Some(port);
-                self.save_preferences(preferences)?;
-                self.state.port = port.get();
-                self.automatic_port = false;
-                Ok(())
-            }
             _ => Err(DesktopError("invalid_input")),
         }
     }
@@ -3818,53 +3464,6 @@ fn map_subscription(error: SubscriptionError) -> DesktopError {
     })
 }
 
-struct SessionUpdate {
-    status: &'static str,
-    error: Option<&'static str>,
-    context: Option<Cause>,
-    generation: Option<u64>,
-    probe_result: Option<HealthResultDto>,
-    network_stamp: Option<NetworkStamp>,
-}
-
-fn probe_session_update(
-    result: ProbeResult,
-    target: &ProbeTarget,
-    generation: u64,
-    network_stamp: Option<NetworkStamp>,
-    network_observed: bool,
-) -> SessionUpdate {
-    let passed = target.accepts(result);
-    let context = (!passed).then_some(match result {
-        ProbeResult::Response { .. } => Cause::ProbeHttpStatus,
-        ProbeResult::Timeout => Cause::ProbeTimeout,
-        ProbeResult::Tls => Cause::ProbeTls,
-        ProbeResult::Transport => Cause::ProbeTransport,
-    });
-    let error = context.map(|cause| ContextFailure::new(cause).error.key());
-    let mut proof: HealthResultDto = result.into();
-    proof.network_epoch = network_stamp.map(|stamp| stamp.to_string());
-    proof.network_observed = network_observed;
-    SessionUpdate {
-        context,
-        generation: Some(generation),
-        status: if passed { "Connected" } else { "Limited" },
-        error,
-        probe_result: Some(proof),
-        network_stamp,
-    }
-}
-
-fn probe_operation_error(error: HostError, cause: &mut Option<Cause>) -> &'static str {
-    if error == HostError::Cancelled {
-        *cause = None;
-        "cancelled"
-    } else {
-        *cause = Some(Cause::ProbeCheckFailed);
-        "check_failed"
-    }
-}
-
 fn network_matches(network: Option<NetworkSnapshot>, stamp: Option<NetworkStamp>) -> bool {
     match (network, stamp) {
         (Some(network), Some(stamp)) => network.is_current(stamp),
@@ -3873,71 +3472,8 @@ fn network_matches(network: Option<NetworkSnapshot>, stamp: Option<NetworkStamp>
     }
 }
 
-fn apply_session_update(
-    state: &mut Snapshot,
-    update: SessionUpdate,
-    network: Option<NetworkSnapshot>,
-) {
-    if update
-        .generation
-        .is_some_and(|generation| generation != state.error_generation)
-    {
-        return;
-    }
-    state
-        .error_contexts
-        .clear(crate::diagnostics::context::Slot::Error);
-    state
-        .error_contexts
-        .clear(crate::diagnostics::context::Slot::Connection);
-    if update.network_stamp.is_some() && !network_matches(network, update.network_stamp) {
-        state.status = "Limited";
-        state
-            .error_contexts
-            .clear(crate::diagnostics::context::Slot::Error);
-        state.error = Some("network_changed");
-        state
-            .error_contexts
-            .clear(crate::diagnostics::context::Slot::Connection);
-        state.connection_error = Some("network_changed");
-        state.error_contexts.set_generation(
-            Slot::Error,
-            Cause::ProbeNetworkChanged,
-            Some(state.error_generation),
-        );
-        state.error_contexts.set_generation(
-            Slot::Connection,
-            Cause::ProbeNetworkChanged,
-            Some(state.error_generation),
-        );
-        state.probe_result = None;
-        return;
-    }
-    state.status = update.status;
-    state
-        .error_contexts
-        .clear(crate::diagnostics::context::Slot::Error);
-    state.error = update.error;
-    state
-        .error_contexts
-        .clear(crate::diagnostics::context::Slot::Connection);
-    state.connection_error = update.error;
-    if let Some(cause) = update.context.filter(|cause| {
-        crate::diagnostics::context::ErrorContext::new(Slot::Error, *cause, None).message_key
-            == update.error.unwrap_or("")
-    }) {
-        state
-            .error_contexts
-            .set_generation(Slot::Error, cause, update.generation);
-        state
-            .error_contexts
-            .set_generation(Slot::Connection, cause, update.generation);
-    }
-    if let Some(result) = update.probe_result {
-        state.probe_result = Some(result);
-    }
-}
-
+/// Смена сети инвалидирует результаты TCP-проверок. Статус системной сессии
+/// ведёт helper: подключение в полёте отменяет цикл, а не этот снимок.
 fn synchronize_network(state: &mut Snapshot, network: Option<NetworkSnapshot>) {
     let epoch = network.map(|network| network.stamp.to_string());
     let changed = state.network_epoch != epoch || network.is_some_and(|network| network.exhausted);
@@ -3950,28 +3486,6 @@ fn synchronize_network(state: &mut Snapshot, network: Option<NetworkSnapshot>) {
     if changed {
         state.tcp_invalidated |= state.tcp_result.is_some() || state.tcp_busy;
         state.tcp_result = None;
-        state.probe_result = None;
-        if matches!(state.status, "Checking" | "Connected" | "Limited") {
-            state.status = "Limited";
-            state
-                .error_contexts
-                .clear(crate::diagnostics::context::Slot::Error);
-            state.error = Some("network_changed");
-            state
-                .error_contexts
-                .clear(crate::diagnostics::context::Slot::Connection);
-            state.connection_error = Some("network_changed");
-            state.error_contexts.set_generation(
-                Slot::Error,
-                Cause::ProbeNetworkChanged,
-                Some(state.error_generation),
-            );
-            state.error_contexts.set_generation(
-                Slot::Connection,
-                Cause::ProbeNetworkChanged,
-                Some(state.error_generation),
-            );
-        }
     }
 }
 
@@ -3996,18 +3510,9 @@ async fn network_changed(network: &mut Option<NetworkWatch>) {
     }
 }
 
-async fn network_invalidated(network: &mut Option<NetworkWatch>, stamp: Option<NetworkStamp>) {
-    loop {
-        if !network_matches(network.as_ref().map(NetworkWatch::current), stamp) {
-            return;
-        }
-        network_changed(network).await;
-    }
-}
-
 #[cfg(test)]
 mod settings_tests {
-    use super::{Actor, DEFAULT_PROBE_URL, HostConfig, Snapshot, Store, open};
+    use super::{Actor, HostConfig, Snapshot, Store, open};
     use std::{
         fs,
         os::unix::fs::DirBuilderExt,
@@ -4015,7 +3520,6 @@ mod settings_tests {
         sync::Arc,
         time::{SystemTime, UNIX_EPOCH},
     };
-    use zeroize::Zeroizing;
 
     struct Directory(PathBuf);
     impl Drop for Directory {
@@ -4039,21 +3543,8 @@ mod settings_tests {
         }
     }
 
-    #[test]
-    fn udp_collision_is_detected_without_touching_occupied_socket() {
-        let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("UDP fixture");
-        let port = udp.local_addr().expect("адрес").port();
-        assert_eq!(
-            super::available_port(port).expect_err("UDP занят").key(),
-            "listen_port_busy"
-        );
-        let automatic = super::available_port(0).expect("автопорт");
-        assert_ne!(automatic.get(), port);
-        assert!(udp.local_addr().is_ok());
-    }
-
     #[tokio::test]
-    async fn listen_port_is_busy_during_active_session_and_failed_cleanup() {
+    async fn delete_source_is_refused_during_session_and_startup_save_is_cas() {
         let path = std::env::temp_dir().join(format!(
             "yonik-desktop-settings-{}-{}",
             std::process::id(),
@@ -4093,36 +3584,11 @@ mod settings_tests {
             catalog_selections: Vec::new(),
             catalog_coordinates: None,
             pending: None,
-            automatic_port: true,
-            probe_url: Zeroizing::new(DEFAULT_PROBE_URL.into()),
             network: None,
         };
-        actor.state.port = 18888;
         actor.state.can_stop = true;
-        for status in ["Preparing", "Connected", "CleanupError"] {
+        for status in ["Preparing", "TunnelStarting", "Unknown"] {
             actor.state.status = status;
-            let command = serde_json::from_str(r#"{"command":"set_listen_port","port":18889}"#)
-                .expect("команда настройки");
-            assert_eq!(
-                actor
-                    .command(command)
-                    .await
-                    .expect_err("сессия удерживается")
-                    .key(),
-                "busy"
-            );
-            assert_eq!(actor.state.port, 18888);
-            for raw in [r#"{"command":"reset_listen_port"}"#] {
-                let command = serde_json::from_str(raw).expect("настройка");
-                assert_eq!(
-                    actor
-                        .command(command)
-                        .await
-                        .expect_err("снимок сессии неизменен")
-                        .key(),
-                    "busy"
-                );
-            }
             let command =
                 serde_json::from_str(r#"{"command":"delete_source","id":1}"#).expect("удаление");
             assert_eq!(
@@ -4136,12 +3602,7 @@ mod settings_tests {
             assert!(actor.state.can_stop);
             assert_eq!(actor.state.status, status);
         }
-        // После подтверждённого освобождения сессии настройка снова применима.
         actor.state.can_stop = false;
-        let command = serde_json::from_str(r#"{"command":"set_listen_port","port":18889}"#)
-            .expect("команда настройки");
-        actor.command(command).await.expect("сессия освобождена");
-        assert_eq!(actor.state.port, 18889);
         actor.state.startup.xdg_root = Some(directory.0.clone());
         let control = super::Control {
             generation: std::sync::atomic::AtomicU64::new(0),
@@ -4229,7 +3690,7 @@ mod settings_tests {
 
 #[cfg(test)]
 mod error_scope_tests {
-    use super::{Command, SessionUpdate, Snapshot, apply_session_update};
+    use super::{Command, Snapshot};
 
     #[test]
     fn metadata_query_does_not_clear_download_error() {
@@ -4244,48 +3705,21 @@ mod error_scope_tests {
     }
 
     #[test]
-    fn session_updates_and_source_commands_keep_independent_errors() {
+    fn session_and_source_commands_keep_independent_errors() {
         let mut state = Snapshot::new(true);
         state.command_error(true, "hwid_required");
-        apply_session_update(
-            &mut state,
-            SessionUpdate {
-                context: None,
-                generation: None,
-                status: "Connected",
-                error: None,
-                probe_result: None,
-                network_stamp: None,
-            },
-            None,
-        );
+        state.status = "TunnelStarting";
+        state.command_error(false, "system_unavailable");
         assert_eq!(state.source_error, Some("hwid_required"));
-        assert_eq!(state.connection_error, None);
-        assert_eq!(state.status, "Connected");
-        state.command_error(false, "engine_failed");
+        assert_eq!(state.connection_error, Some("system_unavailable"));
         state.begin_command(&Command::Refresh);
         assert_eq!(state.source_error, None);
-        assert_eq!(state.connection_error, Some("engine_failed"));
-        assert_eq!(state.status, "Connected");
+        assert_eq!(state.connection_error, Some("system_unavailable"));
+        assert_eq!(state.status, "TunnelStarting");
         state.command_error(true, "fetch");
         state.begin_command(&Command::Connect);
         assert_eq!(state.source_error, Some("fetch"));
         assert_eq!(state.connection_error, None);
-        apply_session_update(
-            &mut state,
-            SessionUpdate {
-                context: None,
-                generation: None,
-                status: "Disconnected",
-                error: Some("engine_missing"),
-                probe_result: None,
-                network_stamp: None,
-            },
-            None,
-        );
-        assert_eq!(state.source_error, Some("fetch"));
-        assert_eq!(state.connection_error, Some("engine_missing"));
-        assert_eq!(state.error, Some("engine_missing"));
     }
 }
 
@@ -4333,45 +3767,21 @@ mod network_tests {
     }
 
     #[tokio::test]
-    async fn late_success_from_previous_network_cannot_restore_connected() {
-        let first = NetworkMonitor::start().expect("первый наблюдатель");
-        let second = NetworkMonitor::start().expect("второй наблюдатель");
-        let mut state = Snapshot::new(true);
-        state.status = "Limited";
-        apply_session_update(
-            &mut state,
-            SessionUpdate {
-                context: None,
-                generation: None,
-                status: "Connected",
-                error: None,
-                probe_result: Some(ProbeResult::Timeout.into()),
-                network_stamp: Some(first.watch().current().stamp),
-            },
-            Some(second.watch().current()),
-        );
-        assert_eq!(state.status, "Limited");
-        assert_eq!(state.error, Some("network_changed"));
-        assert!(state.probe_result.is_none());
-        first.shutdown().await;
-        second.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn new_network_removes_old_proof_without_stopping_core() {
+    async fn new_network_invalidates_tcp_without_touching_session() {
         let first = NetworkMonitor::start().expect("первый наблюдатель");
         let second = NetworkMonitor::start().expect("второй наблюдатель");
         let mut state = Snapshot::new(true);
         state.network_epoch = Some(first.watch().current().stamp.to_string());
-        state.status = "Connected";
+        state.status = "TunnelStarting";
         state.can_stop = true;
-        state.probe_result = Some(ProbeResult::Timeout.into());
         state.tcp_busy = true;
         synchronize_network(&mut state, Some(second.watch().current()));
-        assert!(state.probe_result.is_none());
         assert!(state.tcp_invalidated);
-        assert_eq!(state.status, "Limited");
+        assert!(state.tcp_result.is_none());
+        // Статус и Stop принадлежат helper: смена сети их не подменяет.
+        assert_eq!(state.status, "TunnelStarting");
         assert!(state.can_stop);
+        assert!(state.error.is_none());
         first.shutdown().await;
         second.shutdown().await;
     }
@@ -4421,38 +3831,6 @@ mod tcp_series_tests {
     }
 }
 
-#[derive(Serialize)]
-struct HealthResultDto {
-    kind: &'static str,
-    http_status: Option<u16>,
-    elapsed_ms: Option<u64>,
-    network_epoch: Option<String>,
-    network_observed: bool,
-}
-impl From<ProbeResult> for HealthResultDto {
-    fn from(result: ProbeResult) -> Self {
-        match result {
-            ProbeResult::Response { status, elapsed } => Self {
-                kind: "http",
-                http_status: Some(status),
-                elapsed_ms: Some(elapsed.as_millis().min(u64::MAX as u128) as u64),
-                network_epoch: None,
-                network_observed: false,
-            },
-            other => Self {
-                kind: match other {
-                    ProbeResult::Timeout => "timeout",
-                    ProbeResult::Tls => "tls",
-                    _ => "transport",
-                },
-                http_status: None,
-                elapsed_ms: None,
-                network_epoch: None,
-                network_observed: false,
-            },
-        }
-    }
-}
 /// Сохраняет настроенный интервал поверх legacy reservation/completion, не меняя
 /// API ручного refresh. Retry due и новое поколение не перезаписываются.
 async fn extend_schedule_interval(
@@ -4644,11 +4022,6 @@ impl yonik_linux::SubscriptionFetch for DesktopFetch {
     }
 }
 
-struct Running {
-    cancel: watch::Sender<bool>,
-    task: tokio::task::JoinHandle<std::result::Result<(), LocalSession>>,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct TcpKey {
     source: i64,
@@ -4716,218 +4089,6 @@ struct TcpRunning {
     result: TcpResultDto,
     cancel: watch::Sender<bool>,
     task: tokio::task::JoinHandle<std::result::Result<TcpProbeSeriesResult, HostError>>,
-}
-
-enum SessionConfig {
-    Server(yonik_engine::CompiledConfig),
-    ServerRealityH2(yonik_engine::PendingXrayRealityH2),
-    FullProfile(Box<NativeSessionConfig>),
-}
-
-struct NativeSessionConfig {
-    intent: yonik_engine::native_profile::ProfileIntent,
-    plan: yonik_engine::native_profile::OwnedRuntimePlan,
-    image: Option<BinarySnapshot>,
-}
-#[cfg_attr(feature = "test-support", allow(clippy::too_many_arguments))]
-async fn session(
-    mut config: SessionConfig,
-    engine_dir: PathBuf,
-    engine: Engine,
-    target: ProbeTarget,
-    mut cancel: Cancellation,
-    updates: (
-        mpsc::Sender<SessionUpdate>,
-        yonik_linux::event_log::EventLog,
-        u64,
-    ),
-    mut network: Option<NetworkWatch>,
-    #[cfg(feature = "test-support")] cleanup_fault: Option<Arc<AtomicBool>>,
-) -> std::result::Result<(), LocalSession> {
-    let (updates, event_log, generation) = updates;
-    if cancel.check().is_err() {
-        return Ok(());
-    }
-    if matches!(&config, SessionConfig::FullProfile(native) if yonik_linux::full_profile_plan_preflight(yonik_linux::FullProfileMode::Local, &native.intent).is_err() || native.image.as_ref().is_none_or(|image| yonik_linux::full_profile_image_preflight(yonik_linux::FullProfileMode::Local, &native.intent, image).is_err()))
-    {
-        let _ = updates
-            .send(SessionUpdate {
-                context: None,
-                generation: Some(generation),
-                status: "Error",
-                error: Some("profile_unavailable"),
-                probe_result: None,
-                network_stamp: None,
-            })
-            .await;
-        return Ok(());
-    }
-    let native_image = match &mut config {
-        SessionConfig::FullProfile(native) => native.image.take(),
-        SessionConfig::Server(_) | SessionConfig::ServerRealityH2(_) => None,
-    };
-    let Ok(session) = LocalSession::new() else {
-        let _ = updates
-            .send(SessionUpdate {
-                context: None,
-                generation: Some(generation),
-                status: "Error",
-                error: Some("engine_failed"),
-                probe_result: None,
-                network_stamp: None,
-            })
-            .await;
-        return Ok(());
-    };
-    let mut session = session.with_event_log(event_log);
-    #[cfg(feature = "test-support")]
-    if let Some(fault) = cleanup_fault {
-        session = session.with_cleanup_fault(fault);
-    }
-    let mut operation_cause = None;
-    let operation = async {
-        let (relative, digest) = match engine {
-            Engine::Xray => (
-                "xray-26.10.31/xray",
-                "cc4b84d3069569f297a61f04b914f2bb37e9d202fd7b84cb50def1fc30fd40e1",
-            ),
-            Engine::SingBox => (
-                "sing-box-1.14.4/sing-box",
-                "1264361b5f8868c8768f7555d3e77e20118bf503c41ac08bb290a0d99056aa3a",
-            ),
-        };
-        cancel.check().map_err(|_| "cancelled")?;
-        let path = engine_dir.join(relative);
-        let native = matches!(config, SessionConfig::FullProfile(..));
-        let reality_h2 = matches!(config, SessionConfig::ServerRealityH2(..));
-        let binary = if native { native_image.ok_or("profile_unavailable")? } else {tokio::task::spawn_blocking(move || {
-            if reality_h2 {
-                return BinarySnapshot::load_xray_reality_h2(&engine_dir);
-            }
-            BinarySnapshot::load(
-                &path,
-                digest.parse().map_err(|_| HostError::BinaryHash)?,
-                engine,
-            )
-        })
-        .await
-        .map_err(|_| "engine_missing")?
-        .map_err(|_| "engine_missing")?};
-        cancel.check().map_err(|_| "cancelled")?;
-        let checked = match config {
-            SessionConfig::Server(config) => CheckedConfig::validate(binary, config, &mut cancel).await,
-            SessionConfig::ServerRealityH2(config) => CheckedConfig::validate_xray_reality_h2(binary, config, &mut cancel).await,
-            SessionConfig::FullProfile(native) => CheckedConfig::validate_full_profile(binary, native.intent, native.plan, &mut cancel).await,
-        }
-            .map_err(|e| {
-                if e == HostError::Cancelled {
-                    "cancelled"
-                } else {
-                    "engine_config"
-                }
-            })?;
-        session.start(checked, &mut cancel).await.map_err(|e| {
-            operation_cause = Some(if e == HostError::EngineExited { Cause::EngineStartExited } else { Cause::EngineStartFailed });
-            if e == HostError::Cancelled {
-                "cancelled"
-            } else {
-                "engine_failed"
-            }
-        })?;
-        let checked_network = network.as_ref().map(NetworkWatch::current);
-        let mut network_stamp = checked_network.map(|network| network.stamp);
-        let _ = updates
-            .send(SessionUpdate {
-                context: None,
-                generation: Some(generation),
-                status: "Checking",
-                error: None,
-                probe_result: None,
-                network_stamp,
-            })
-            .await;
-        let result = tokio::select! {
-            biased;
-            _ = network_invalidated(&mut network, network_stamp) => None,
-            result = session.check(&target, &mut cancel) => Some(result),
-        };
-        let result = result.transpose().map_err(|error| {
-            probe_operation_error(error, &mut operation_cause)
-        })?;
-        if let Some(result) = result.filter(|_| {
-            network_matches(network.as_ref().map(NetworkWatch::current), network_stamp)
-        }) {
-            let update = probe_session_update(
-                result, &target, generation, network_stamp,
-                checked_network.is_some_and(NetworkSnapshot::fully_observed),
-            );
-            let _ = updates.send(update).await;
-        } else {
-            session.invalidate_check().map_err(|error| probe_operation_error(error, &mut operation_cause))?;
-            let _ = updates.send(SessionUpdate {
-                context: Some(Cause::ProbeNetworkChanged),
-                generation: Some(generation),
-                status: "Limited",
-                error: Some("network_changed"),
-                probe_result: None,
-                network_stamp: None,
-            }).await;
-            network_stamp = network.as_ref().map(|watch| watch.current().stamp);
-        }
-        loop {
-            tokio::select! {
-                biased;
-                result = session.wait_exit(&mut cancel) => return result.map_err(|e| {
-                    operation_cause = (e == HostError::EngineExited).then_some(Cause::EngineExited);
-                    if e == HostError::Cancelled { "cancelled" } else { "engine_failed" }
-                }),
-                _ = network_changed(&mut network) => {
-                    if !network_matches(network.as_ref().map(NetworkWatch::current), network_stamp) {
-                        session.invalidate_check().map_err(|error| probe_operation_error(error, &mut operation_cause))?;
-                        network_stamp = network.as_ref().map(|watch| watch.current().stamp);
-                        let _ = updates.send(SessionUpdate {
-                            context: Some(Cause::ProbeNetworkChanged),
-                            generation: Some(generation),
-                            status: "Limited",
-                            error: Some("network_changed"),
-                            probe_result: None,
-                            network_stamp: None,
-                        }).await;
-                    }
-                }
-            }
-        }
-    }
-    .await;
-    if session.stop().await.is_err() {
-        let _ = updates
-            .send(SessionUpdate {
-                context: Some(Cause::CleanupFailed),
-                generation: Some(generation),
-                status: "CleanupError",
-                error: Some("cleanup_failed"),
-                probe_result: None,
-                network_stamp: None,
-            })
-            .await;
-        return Err(session);
-    }
-    let error = operation.err().filter(|key| *key != "cancelled");
-    let _ = updates
-        .send(SessionUpdate {
-            context: operation_cause.filter(|_| error.is_some()),
-            generation: Some(generation),
-            status: if error.is_some() {
-                "Error"
-            } else {
-                "Disconnected"
-            },
-            error,
-            probe_result: None,
-            network_stamp: None,
-        })
-        .await;
-    Ok(())
 }
 
 impl maintenance::AdmissionError {
@@ -5071,7 +4232,6 @@ async fn run(
     let startup_generation = Priority::default().generation;
     let mut state = Snapshot::new(config.ephemeral_key.is_some());
     state.startup.start_hidden = config.start_hidden;
-    state.port = config.listen_port.map_or(0, NonZeroU16::get);
     state.busy = true;
     state.emit(&callback);
     config
@@ -5101,14 +4261,7 @@ async fn run(
             return;
         }
     };
-    config.startup_observer.emit(StartupPhase::PortSelection);
-    let opened = match config.listen_port.map_or_else(|| available_port(0), Ok) {
-        Ok(port) => {
-            state.port = port.get();
-            open(&mut config).await
-        }
-        Err(_) => Err(ContextFailure::new(Cause::ListenPortUnavailable)),
-    };
+    let opened = open(&mut config).await;
     state.busy = false;
     let (service, _lock, routing_repository) = match opened {
         Ok(opened) => opened,
@@ -5126,19 +4279,11 @@ async fn run(
         }
     };
     config.startup_observer.emit(StartupPhase::Preferences);
-    let (preferences_store, mut preferences, warning) = Store::open(&config.data_dir);
-    if let Some(port) = config.listen_port {
-        preferences.port = Some(port);
-    }
-    if let Some(port) = preferences.port {
-        state.port = port.get();
-    }
+    let (preferences_store, preferences, warning) = Store::open(&config.data_dir);
     state.language = preferences.language.clone();
     state.subscription_interval_seconds = preferences.subscription_interval_seconds;
     state.subscription_background = preferences.subscription_background;
     state.preferences_warning = warning;
-    state.probe_custom = preferences.probe_url != DEFAULT_PROBE_URL;
-    state.probe_expected_status = preferences.probe_status;
     state.maintenance_available = true;
     state.ready = true;
     config
@@ -5148,8 +4293,6 @@ async fn run(
     config.startup_observer.emit(StartupPhase::NetworkReturned);
     let mut network = network_monitor.as_ref().map(NetworkMonitor::watch);
     synchronize_network(&mut state, network.as_ref().map(NetworkWatch::current));
-    let automatic_port = preferences.port.is_none();
-    let probe_url = Zeroizing::new(preferences.probe_url.clone());
     #[cfg(test)]
     let tunnel_fixture = disk_fixture
         .as_ref()
@@ -5183,8 +4326,6 @@ async fn run(
         catalog_selections: Vec::new(),
         catalog_coordinates: None,
         pending: None,
-        automatic_port,
-        probe_url,
         network: network.clone(),
     };
     if let Some(controller) = &actor.presets {
@@ -5250,7 +4391,6 @@ async fn run(
         }
     }
     actor.emit();
-    let (updates, mut events) = mpsc::channel::<SessionUpdate>(16);
     let (mut startup_command, mut system_session) =
         startup_application::prepare(&mut actor, &control, startup_generation).await;
     actor.emit();
@@ -5258,8 +4398,6 @@ async fn run(
     let mut system_stop = false;
     let mut system_active = false;
     let mut system_poll = tokio::time::interval(Duration::from_secs(2));
-    let mut running: Option<Running> = None;
-    let mut failed_session: Option<LocalSession> = None;
     let mut refreshing: Option<RefreshTask> = None;
     type LocalTask = (
         String,
@@ -5276,7 +4414,6 @@ async fn run(
     let mut batch_running: Option<BatchRunning> = None;
     let mut tcp_running: Option<TcpRunning> = None;
     let mut preset_job: Option<presets::Job> = None;
-    let mut preset_stopping = false;
     let mut tcp_priority = control.tcp_priority.subscribe();
     let mut quitting = false;
     let (system_policy_sender, mut system_policy) = watch::channel(Default::default());
@@ -5346,7 +4483,6 @@ async fn run(
         let fetch = DesktopFetch::new(&tunnel);
         let _observed = fixture.observer.send((tunnel.subscribe(), fetch));
     }
-    let mut session_generation = 0_u64;
     let mut maintenance_controller = maintenance::Controller::default();
     #[cfg(feature = "test-support")]
     let mut schedule_trace = ScheduleTrace::default();
@@ -5445,21 +4581,20 @@ async fn run(
                 if local_pending.take().is_some() { actor.state.pending = None; }
 
                 if changed.is_err() { quitting = true; }
-                if actor.state.connection_mode == ConnectionMode::System && (system_active || system_flight.is_some()) {
+                if system_active || system_flight.is_some() {
                     system_stop |= system_active || system_flight.as_ref().is_some_and(|flight| flight.mutating);
                     actor.state.system_busy = true;
                     actor.state.system_state = "Unknown";
                     actor.state.status = "Unknown";
                     if let Some(flight) = &system_flight { flight.cancel.send_replace(true); }
                 }
-                if let Some(job) = &preset_job { preset_stopping = true; actor.state.presets.stopping = true; job.stop(); }
+                if let Some(job) = &preset_job { actor.state.presets.stopping = true; job.stop(); }
                 tunnel.send_replace(false);
                 let action = *priority.borrow_and_update();
                 quitting |= action.shutdown;
                 // Сначала все сигналы отмены, затем любые await: spawned TCP не должен
                 // получить polling сети во время ожидания scheduler acknowledgement.
                 if let Some((_, cancel, _, _, _)) = refreshing.as_ref() { cancel.send_replace(true); }
-                if let Some(session) = running.as_ref() { session.cancel.send_replace(true); }
                 if let Some(batch) = batch_running.as_mut() { batch.stop(); actor.state.batch.cancelled = true; actor.emit(); }
                 if let Some(tcp) = tcp_running.as_ref() { tcp.cancel.send_replace(true); }
                 #[cfg(feature = "test-support")]
@@ -5479,16 +4614,8 @@ async fn run(
                 actor.state.error_contexts.clear(crate::diagnostics::context::Slot::Connection); actor.state.connection_error = None;
                 actor.pending = None; actor.state.pending = None;
                 if let Some((_, cancel, _, _, _)) = refreshing.as_ref() { cancel.send_replace(true); }
-                if let Some(session) = running.as_ref() { session.cancel.send_replace(true); }
                 if let Some(batch) = batch_running.as_mut() { batch.stop(); actor.state.batch.cancelled = true; actor.emit(); }
                 if let Some(tcp) = tcp_running.as_ref() { tcp.cancel.send_replace(true); }
-                if let Some(mut session) = failed_session.take() {
-                    if session.stop().await.is_err() { failed_session = Some(session); actor.state.session_error(Cause::CleanupFailed, session_generation); }
-                }
-                if actor.state.connection_mode == ConnectionMode::Local && running.is_none() && failed_session.is_none() && preset_job.is_none() {
-                    actor.state.can_stop = false; actor.state.active_name = None; actor.state.active_engine = None;
-                }
-                if actor.state.connection_mode == ConnectionMode::Local { actor.state.status = if running.is_some() || preset_job.is_some() { "Stopping" } else if failed_session.is_some() { "CleanupError" } else { "Disconnected" }; }
                 actor.emit();
             }
             result = async { match system_flight.as_mut() {
@@ -5565,7 +4692,7 @@ async fn run(
                     actor.emit();
                 }
             }
-            _ = system_poll.tick(), if actor.state.connection_mode == ConnectionMode::System && system_flight.is_none() && system_session.is_some() && !quitting => {
+            _ = system_poll.tick(), if system_flight.is_none() && system_session.is_some() && !quitting => {
                 if system_session.as_ref().is_some_and(|session| session.snapshot() == SystemState::Unknown) {
                     record_system(&mut actor.state, SystemState::Unknown); actor.emit();
                 }
@@ -5731,19 +4858,6 @@ async fn run(
                 }
                 actor.emit();
             }
-            result = async { (&mut running.as_mut().expect("guard").task).await }, if running.is_some() => {
-                #[cfg(feature = "test-support")]
-                if matches!(&result, Ok(Ok(()))) {
-                    if let Some(gate) = &config.lifecycle_gate { gate.confirm_stopped(session_generation); }
-                }
-                running = None;
-                if let Ok(Err(session)) = result { failed_session = Some(session); actor.state.session_error(Cause::CleanupFailed, session_generation); }
-                if failed_session.is_none() && !preset_stopping { actor.state.can_stop = false; actor.state.active_name = None; actor.state.active_engine = None; }
-                // Финальный event может ожидать в канале; сначала применяем его.
-                while let Ok(update) = events.try_recv() { actor.update(update); }
-                if preset_stopping { actor.state.status = "Stopping"; actor.state.can_stop = true; }
-                actor.emit();
-            }
             result = async { (&mut local_task.as_mut().expect("guard").2).await }, if local_task.is_some() => {
                 let (name, cancel, _) = local_task.take().expect("guard");
                 actor.state.busy = false;
@@ -5781,12 +4895,7 @@ async fn run(
                 None => std::future::pending().await,
             } } => {
                 preset_job = None;
-                preset_stopping = false;
-                if actor.state.status == "Stopping" && running.is_none() && failed_session.is_none() && actor.state.connection_mode == ConnectionMode::Local {
-                    actor.state.status = "Disconnected";
-                    actor.state.can_stop = false;
-                }
-                if actor.state.connection_mode == ConnectionMode::System && actor.state.status == "Stopping" && system_flight.is_none() {
+                if actor.state.status == "Stopping" && system_flight.is_none() {
                     actor.state.status = actor.state.system_state;
                     actor.state.can_stop = system_active || system_stop;
                 }
@@ -5804,11 +4913,6 @@ async fn run(
                         actor.emit();
                     }
                 }
-            }
-            Some(update) = events.recv() => {
-                actor.update(update);
-                if preset_stopping { actor.state.status = "Stopping"; actor.state.can_stop = true; }
-                actor.emit();
             }
             command = async { if let Some(envelope) = startup_command.take() { Some((envelope, true)) } else { commands.recv().await.map(|envelope| (envelope, false)) } }, if !quitting => {
                 let Some((envelope, from_startup)) = command else { control.interrupt(true); continue; };
@@ -5850,7 +4954,7 @@ async fn run(
                 if let Command::MaintenanceStart { request_id, operation, source, destination, revision } = &envelope.command {
                     let request = maintenance::Request { request_id: *request_id, operation: *operation, source: source.clone(), destination: destination.clone(), revision: *revision };
                     let live = config.data_dir.join("subscriptions.sqlite");
-                    if local_task.is_some() || !actor.state.maintenance_available || preset_job.is_some() || running.is_some() || failed_session.is_some() || system_active || system_flight.is_some() || batch_running.is_some() || tcp_running.is_some() || refreshing.is_some() || scheduled.fetching || scheduled.deferred.is_some() || actor.pending.is_some() || scheduled.review.is_some() || actor.logs_save.active() {
+                    if local_task.is_some() || !actor.state.maintenance_available || preset_job.is_some() || system_active || system_flight.is_some() || batch_running.is_some() || tcp_running.is_some() || refreshing.is_some() || scheduled.fetching || scheduled.deferred.is_some() || actor.pending.is_some() || scheduled.review.is_some() || actor.logs_save.active() {
                         let cause = if actor.state.maintenance_available { Cause::MaintenanceAdmissionBusy } else { Cause::MaintenanceAdmissionUnavailable }; maintenance_refusal(&mut actor.state, request.request_id, cause, envelope.generation);
                         actor.emit(); continue;
                     }
@@ -6075,20 +5179,17 @@ async fn run(
                 let outcome: SourceResult<()> = match envelope.command {
                     Command::Connect if connect_blocker.is_some() => Err(DesktopError(connect_blocker.map_or("busy", ConnectBlocker::key)).into()),
                     Command::Connect if actor.selected_native.is_some() && !actor.full_profile_as_server() => {
-                        if actor.state.can_stop || running.is_some() || refreshing.is_some() || system_flight.is_some() || actor.state.system_busy {
+                        if actor.state.can_stop || refreshing.is_some() || system_flight.is_some() || actor.state.system_busy {
                             Err(DesktopError("busy").into())
-                        } else if session_generation == u64::MAX {
-                            Err(DesktopError("engine_failed").into())
                         } else if actor.pending.is_some() || scheduled.review.is_some() {
                             Err(DesktopError("review_required").into())
                         } else {
                             match actor.native_connect_preflight(&Command::Connect, &control, envelope.generation, false).await {
                                 Err(error) => Err(error),
-                                Ok((intent, binary)) => {
-                                    let mode = match actor.state.connection_mode { ConnectionMode::System => yonik_linux::FullProfileMode::System, ConnectionMode::Local => yonik_linux::FullProfileMode::Local };
-                                    if yonik_linux::full_profile_preflight(mode).is_err() { Err(DesktopError("profile_unavailable").into()) }
+                                Ok(intent) => {
+                                    if yonik_linux::full_profile_preflight(yonik_linux::FullProfileMode::System).is_err() { Err(DesktopError("profile_unavailable").into()) }
                                     else if envelope.generation != control.generation.load(Ordering::SeqCst) { Err(DesktopError("cancelled").into()) }
-                                    else if actor.state.connection_mode == ConnectionMode::System {
+                                    else {
                                         let mut selection = [0; 32];
                                         match getrandom::getrandom(&mut selection).map_err(|_| DesktopError("engine_failed")).and_then(|()| {
                                             yonik_linux::helper::profile_intent::FullProfileRequest::new(intent, envelope.generation.checked_add(1).ok_or(DesktopError("engine_failed"))?, selection, true).map_err(|_| DesktopError("engine_config"))
@@ -6100,21 +5201,6 @@ async fn run(
                                                 actor.state.can_stop = true; system_active = true;
                                                 actor.state.active_name = actor.state.selected_name.clone(); actor.state.active_engine = Some(EngineChoice::Xray);
                                                 actor.state.system_state = "Unknown"; actor.state.status = "Preparing"; Ok(())
-                                            }
-                                        }
-                                    } else {
-                                        match actor.prepare_port().and_then(|()| {
-                                            let port = NonZeroU16::new(actor.state.port).ok_or(DesktopError("invalid_input"))?;
-                                            native_local_runtime_plan(&intent, port, || available_port(0))
-                                        }).and_then(|plan| actor.probe_target().map(|target| (plan, target))) {
-                                            Err(error) => Err(error.into()),
-                                            Ok((plan, target)) => {
-                                                let (cancel, receiver) = Cancellation::new();
-                                                session_generation = session_generation.saturating_add(1); actor.state.error_generation = session_generation;
-                                                let task = tokio::spawn(session(SessionConfig::FullProfile(Box::new(NativeSessionConfig {intent, plan, image: Some(binary)})), config.engine_dir.clone(), Engine::Xray, target, receiver, (updates.clone(), actor.event_log.clone(), session_generation), network.clone(), #[cfg(feature = "test-support")] config.cleanup_fault.clone()));
-                                                running = Some(Running { cancel, task });
-                                                actor.state.can_stop = true; actor.state.active_name = actor.state.selected_name.clone(); actor.state.active_engine = Some(EngineChoice::Xray);
-                                                actor.state.probe_result = None; actor.state.status = "Preparing"; Ok(())
                                             }
                                         }
                                     }
@@ -6282,12 +5368,8 @@ async fn run(
                             Err(error) => Err(error),
                         } }
                     }
-                    // Локальный прокси снят с продукта (ADR-011): прежний GUI может
-                    // прислать только подтверждение системного режима.
-                    Command::SetConnectionMode { mode: ConnectionMode::System } => Ok(()),
-                    Command::SetConnectionMode { mode: ConnectionMode::Local } => Err(DesktopError("invalid_input").into()),
                     Command::SystemState | Command::SystemUnlock => {
-                        if actor.state.connection_mode != ConnectionMode::System || system_flight.is_some() || (system_active && matches!(envelope.command, Command::SystemUnlock)) { Err(DesktopError("busy").into()) }
+                        if system_flight.is_some() || (system_active && matches!(envelope.command, Command::SystemUnlock)) { Err(DesktopError("busy").into()) }
                         else {
                             let operation = if matches!(envelope.command, Command::SystemUnlock) { Operation::Unlock } else { Operation::State };
                             system_flight = Some(Flight::start(system_session.take(), operation, system_revision(&actor), envelope.generation, actor.event_log.clone()));
@@ -6295,7 +5377,7 @@ async fn run(
                         }
                     }
                     Command::Connect if actor.routing_revision.is_none() => Err(DesktopError("routing_storage").into()),
-                    command @ (Command::Connect | Command::RoutingApply { .. }) if actor.state.connection_mode == ConnectionMode::System => {
+                    command @ (Command::Connect | Command::RoutingApply { .. }) => {
                         let request_id = if let Command::RoutingApply { request_id, .. } = &command { Some(*request_id) } else { None };
                         if let Err(error) = actor.check_routing_apply(&command).await { Err(error.into()) }
                         else if let Some(blocker) = actor.connect_blocker() { Err(DesktopError(blocker.key()).into()) }
@@ -6315,34 +5397,6 @@ async fn run(
                                     actor.state.system_state = "Unknown"; actor.state.status = "Preparing"; Ok(())
                                 }
                                 Err(error) => Err(error.into()),
-                            }
-                        } else { Err(DesktopError("profile_required").into()) }
-                    }
-                    Command::Connect => {
-                        if actor.state.can_stop || running.is_some() || refreshing.is_some() { Err(DesktopError("busy").into()) }
-                        else if session_generation == u64::MAX { Err(DesktopError("engine_failed").into()) }
-                        else if actor.selected.is_none() { Err(DesktopError("profile_required").into()) }
-                        else if actor.pending.is_some() || scheduled.review.is_some() { Err(DesktopError("review_required").into()) }
-                        else if let Err(error) = actor.prepare_port() { Err(error.into()) }
-                        else if let Err(error) = actor.refresh_full_profile_server(&control, envelope.generation).await { Err(error) }
-                        else if let Some(profile) = actor.selected.as_ref() {
-                            if actor.pending.is_some() { Err(DesktopError("review_required").into()) }
-                            else {
-                                let Some(compiled) = await_current_schedule(actor.local_connect_config(), &control.generation, envelope.generation).await else { continue; };
-                                match (compiled, actor.probe_target()) {
-                                    (Ok((compiled, _)), Ok(target)) => {
-                                        let (cancel, receiver) = Cancellation::new();
-                                        session_generation = session_generation.saturating_add(1); actor.state.error_generation = session_generation;
-                                        #[cfg(feature = "test-support")]
-                                        let receiver = if let Some(gate) = config.lifecycle_gate.clone() { receiver.with_lifecycle_gate(gate, session_generation) } else { receiver };
-                                        let task = tokio::spawn(session(compiled, config.engine_dir.clone(), actor.state.connection_engine().engine(), target, receiver, (updates.clone(), actor.event_log.clone(), session_generation), network.clone(), #[cfg(feature = "test-support")] config.cleanup_fault.clone()));
-                                        running = Some(Running { cancel, task }); actor.state.can_stop = true;
-                                        actor.state.active_name = Some(profile.profile.name.clone()); actor.state.active_engine = Some(actor.state.connection_engine());
-                                        actor.state.probe_result = None; actor.state.status = "Preparing"; Ok(())
-                                    }
-                                    (_, Err(error)) => Err(error.into()),
-                                    (Err(error), _) => Err(error.into()),
-                                }
                             }
                         } else { Err(DesktopError("profile_required").into()) }
                     }
@@ -6474,15 +5528,13 @@ async fn run(
             && system_flight.is_none()
             && !system_stop
             && batch_running.is_none()
-            && running.is_none()
             && refreshing.is_none()
             && tcp_running.is_none()
         {
-            if failed_session.is_some() || system_active {
+            if system_active {
                 quitting = false;
-                actor
-                    .state
-                    .session_error(Cause::CleanupFailed, session_generation);
+                let generation = actor.state.error_generation;
+                actor.state.session_error(Cause::CleanupFailed, generation);
                 actor.emit();
                 continue;
             }
@@ -6599,8 +5651,6 @@ mod routing_regressions {
                 catalog_selections: Vec::new(),
                 catalog_coordinates: None,
                 pending: None,
-                automatic_port: true,
-                probe_url: Zeroizing::new(DEFAULT_PROBE_URL.into()),
                 network: None,
             },
             lock,
@@ -6789,7 +5839,10 @@ mod routing_regressions {
                 "cancelled"
             );
             control.generation.store(0, Ordering::SeqCst);
-            assert!(actor.selected.is_none(), "legacy runner не получает native");
+            assert!(
+                actor.selected.is_none(),
+                "закрытый gate не выбирает кандидата"
+            );
             assert!(!actor.state.can_stop && !actor.state.system_busy);
         }
         // Сервер-кандидат перед подключением заново сверяет профиль с каталогом.
@@ -6851,40 +5904,6 @@ mod routing_regressions {
             "SystemClient не создаётся при закрытом gate"
         );
         assert!(matches!(outcome, Err(ClientError::Unsupported(None))));
-        let intent = actor
-            .native_connect_intent(&control, 0)
-            .await
-            .expect("local intent");
-        let plan = yonik_engine::native_profile::OwnedRuntimePlan::new(
-            10808.try_into().expect("port"),
-            10809.try_into().expect("probe port"),
-        )
-        .expect("owned plan");
-        let (_cancel, cancellation) = Cancellation::new();
-        let (output, mut events) = mpsc::channel(1);
-        assert!(
-            session(
-                SessionConfig::FullProfile(Box::new(NativeSessionConfig {
-                    intent,
-                    plan,
-                    image: None
-                })),
-                path.join("nonexistent-engine"),
-                Engine::Xray,
-                actor.probe_target().expect("probe target DATA"),
-                cancellation,
-                (output, actor.event_log.clone(), 0),
-                None,
-                #[cfg(feature = "test-support")]
-                None
-            )
-            .await
-            .is_ok()
-        );
-        assert_eq!(
-            events.recv().await.expect("закрытый preflight").error,
-            Some("profile_unavailable")
-        );
         actor.emit();
         assert!(!actor.state.can_connect);
         // Полный профиль вне узкого плана без кандидата нельзя подключить, а
@@ -6896,7 +5915,6 @@ mod routing_regressions {
             Some(ConnectBlocker::FullProfileUnsupported)
         );
         actor.state.routing.local_vpn_direct = true;
-        actor.state.connection_mode = ConnectionMode::System;
         assert_eq!(
             actor.connect_blocker(),
             Some(ConnectBlocker::FullProfileUnsupported)
@@ -6915,7 +5933,6 @@ mod routing_regressions {
         );
         actor.selected_native_token = token;
         actor.state.routing.local_vpn_direct = false;
-        actor.state.connection_mode = ConnectionMode::Local;
         actor.state.ready = false;
         for value in [
             serde_json::json!({"command":"connect"}),
@@ -7356,7 +6373,6 @@ mod routing_regressions {
                 expected.map(ConnectBlocker::dto)
             );
         };
-        assert!(actor.state.connection_mode == ConnectionMode::System);
         check(&mut actor, None);
 
         // Временные причины идут раньше устранимых.
@@ -7529,28 +6545,6 @@ mod routing_regressions {
                 destination: address.parse().expect("IP-адрес"),
             });
             assert_eq!(decision.action, expected);
-        }
-        let profile = yonik_import::import_bytes(
-            b"vless://00112233-4455-6677-8899-aabbccddeeff@127.0.0.1:24443".to_vec(),
-        )
-        .expect("профиль");
-        for engine in [yonik_engine::Engine::Xray, yonik_engine::Engine::SingBox] {
-            let config = super::compile_local_connect(
-                &profile.servers[0],
-                engine,
-                std::num::NonZeroU16::new(10808).expect("порт"),
-                std::num::NonZeroU16::new(10809).expect("порт проверки"),
-                &policy,
-            )
-            .expect("маршрутизация пресета в режиме Local");
-            let super::SessionConfig::Server(config) = config else {
-                panic!("ожидается обычная конфигурация");
-            };
-            let mut bytes = Vec::new();
-            config.write_sensitive(&mut bytes).expect("конфигурация");
-            let config = std::str::from_utf8(&bytes).expect("UTF-8");
-            assert!(config.contains("gosuslugi.ru"));
-            assert!(config.contains("5.45.192.0/"));
         }
         send(
             &mut actor,
@@ -8783,7 +7777,7 @@ mod error_context_tests {
     use super::*;
 
     #[test]
-    fn replacement_and_late_session_update_do_not_keep_context() {
+    fn replacement_does_not_keep_context() {
         let mut state = Snapshot::new(true);
         state.contextual_error(false, ContextFailure::new(Cause::DataDirectoryPermissions));
         assert!(
@@ -8799,21 +7793,7 @@ mod error_context_tests {
                 .matching(Slot::Connection, Some("storage"), None)
                 .is_none()
         );
-        state.error_generation = 9;
         state.contextual_error(false, ContextFailure::new(Cause::RepositoryOpenStorage));
-        apply_session_update(
-            &mut state,
-            SessionUpdate {
-                status: "Error",
-                error: Some("engine_failed"),
-                context: Some(Cause::EngineExited),
-                generation: Some(8),
-                probe_result: None,
-                network_stamp: None,
-            },
-            None,
-        );
-        assert_eq!(state.error, Some("storage"));
         assert_eq!(
             state
                 .error_contexts
@@ -8821,24 +7801,6 @@ mod error_context_tests {
                 .expect("текущий контекст")
                 .reason,
             Cause::RepositoryOpenStorage
-        );
-        apply_session_update(
-            &mut state,
-            SessionUpdate {
-                status: "Disconnected",
-                error: None,
-                context: None,
-                generation: Some(9),
-                probe_result: None,
-                network_stamp: None,
-            },
-            None,
-        );
-        assert!(
-            state
-                .error_contexts
-                .matching(Slot::Connection, Some("storage"), None)
-                .is_none()
         );
     }
 
@@ -9015,142 +7977,16 @@ mod integration_policy_cancel_tests {
     }
 }
 
-#[cfg(test)]
-mod probe_context_tests {
-    use super::*;
-    use serde_json::Value;
-
-    fn emitted(state: &Snapshot) -> String {
-        let captured = Arc::new(std::sync::Mutex::new(String::new()));
-        let output = captured.clone();
-        let callback: Callback = Arc::new(move |raw| *output.lock().expect("snapshot") = raw);
-        state.emit(&callback);
-        let raw = captured.lock().expect("snapshot").clone();
-        raw
-    }
-
-    #[test]
-    fn probe_failure_and_network_loss_have_current_context() {
-        let mut cause = Some(Cause::EngineExited);
-        assert_eq!(
-            probe_operation_error(HostError::Cancelled, &mut cause),
-            "cancelled"
-        );
-        assert!(
-            cause.is_none(),
-            "ожидаемая отмена не является ошибкой probe"
-        );
-        assert_eq!(
-            probe_operation_error(HostError::State, &mut cause),
-            "check_failed"
-        );
-        assert_eq!(cause, Some(Cause::ProbeCheckFailed));
-        let mut state = Snapshot::new(true);
-        state.error_generation = 9;
-        apply_session_update(
-            &mut state,
-            SessionUpdate {
-                status: "Error",
-                error: Some("check_failed"),
-                context: cause,
-                generation: Some(9),
-                probe_result: None,
-                network_stamp: None,
-            },
-            None,
-        );
-        assert!(crate::diagnostics::export_snapshot_v2(&emitted(&state)).is_some());
-        state.status = "Connected";
-        state.network_epoch = Some("previous-network".into());
-        synchronize_network(&mut state, None);
-        assert_eq!(state.status, "Limited");
-        let export =
-            crate::diagnostics::export_snapshot_v2(&emitted(&state)).expect("network loss context");
-        let value: Value = serde_json::from_str(&export).expect("V2");
-        for context in value["errors"].as_array().expect("contexts") {
-            assert_eq!(context["reason"], "probe_network_changed");
-            assert_eq!(context["generation"], "9");
-        }
-    }
-
-    #[test]
-    fn probe_producer_exports_typed_failure_and_rejects_stale_generation() {
-        let target = ProbeTarget::new(
-            "https://fixture.invalid/PRIVATE-PATH",
-            Duration::from_secs(1),
-        )
-        .expect("target");
-        for (result, reason) in [
-            (
-                ProbeResult::Response {
-                    status: 503,
-                    elapsed: Duration::from_millis(1),
-                },
-                "probe_http_status",
-            ),
-            (ProbeResult::Timeout, "probe_timeout"),
-            (ProbeResult::Tls, "probe_tls"),
-            (ProbeResult::Transport, "probe_transport"),
-        ] {
-            let mut state = Snapshot::new(true);
-            state.error_generation = 7;
-            apply_session_update(
-                &mut state,
-                probe_session_update(result, &target, 7, None, false),
-                None,
-            );
-            assert_eq!(state.status, "Limited");
-            let raw = emitted(&state);
-            let export = crate::diagnostics::export_snapshot_v2(&raw)
-                .expect("actual producer must provide typed context");
-            let value: Value = serde_json::from_str(&export).expect("V2");
-            let contexts = value["errors"].as_array().expect("contexts");
-            assert_eq!(contexts.len(), 2);
-            for context in contexts {
-                assert_eq!(context["reason"], reason);
-                assert_eq!(context["stage"], "probe");
-                assert_eq!(context["generation"], "7");
-                assert_eq!(context["params"], serde_json::json!({}));
-            }
-            assert!(!export.contains("PRIVATE-PATH"));
-            assert!(!export.contains("fixture.invalid"));
-            let success = ProbeResult::Response {
-                status: 204,
-                elapsed: Duration::from_millis(1),
-            };
-            apply_session_update(
-                &mut state,
-                probe_session_update(success, &target, 6, None, false),
-                None,
-            );
-            assert_eq!(
-                emitted(&state),
-                raw,
-                "late success must not replace current failure"
-            );
-            apply_session_update(
-                &mut state,
-                probe_session_update(success, &target, 7, None, false),
-                None,
-            );
-            assert_eq!(state.status, "Connected");
-            assert!(state.connection_error.is_none());
-            let current: Value = serde_json::from_str(&emitted(&state)).expect("snapshot");
-            assert_eq!(current["error_contexts"], serde_json::json!([]));
-        }
-    }
-}
-
 #[cfg(all(test, feature = "test-support"))]
 #[path = "disk_host_acceptance.rs"]
 mod disk_host_acceptance;
 
 #[cfg(test)]
-mod p07_local_transport_tests {
-    use super::{ConnectionMode, unsupported_connect_policy};
+mod p07_system_transport_tests {
+    use super::unsupported_connect_policy;
     use yonik_domain::{Action, Conditions, Policy, Rule, TransportConditions};
     #[test]
-    fn connect_gate_разделяет_local_и_system() {
+    fn connect_gate_отклоняет_транспорт_вне_helper() {
         let mut policy = Policy::default();
         policy.user_rules.push(Rule {
             id: 71,
@@ -9161,290 +7997,13 @@ mod p07_local_transport_tests {
                 ..Default::default()
             },
         });
-        assert_eq!(
-            unsupported_connect_policy(&policy, ConnectionMode::Local),
-            None
-        );
-        assert_eq!(
-            unsupported_connect_policy(&policy, ConnectionMode::System),
-            Some(71)
-        );
+        assert_eq!(unsupported_connect_policy(&policy), Some(71));
         policy.user_rules[0]
             .conditions
             .executables
             .push("/usr/bin/app".into());
-        assert_eq!(
-            unsupported_connect_policy(&policy, ConnectionMode::Local),
-            Some(71)
-        );
         assert!(super::inline_policy_conversion::inline_policy(&policy).is_err());
         policy.user_rules[0].enabled = false;
-        assert_eq!(
-            unsupported_connect_policy(&policy, ConnectionMode::Local),
-            None
-        );
-        assert_eq!(
-            unsupported_connect_policy(&policy, ConnectionMode::System),
-            None
-        );
-    }
-}
-
-#[cfg(test)]
-mod p07_connect_compiler_tests {
-    use super::compile_local_connect;
-    use serde_json::{Value, json};
-    use std::num::NonZeroU16;
-    use yonik_engine::Engine;
-
-    fn draft() -> crate::editor::Draft {
-        crate::editor::Draft::parse(&json!({"version":3,"default_action":"direct","rules":[{
-            "id":71,"enabled":true,"action":"block","executables":[],"domains":[],"destinations":[],"platform_sources":[],
-            "transport":{"transport_protocols":["udp"],"destination_ports":[[53,53],[8000,8010]]}
-        }]}).to_string()).unwrap()
-    }
-    fn compile(
-        engine: Engine,
-        draft: &crate::editor::Draft,
-        probe: u16,
-    ) -> super::Result<yonik_engine::CompiledConfig> {
-        let report = yonik_import::import_bytes(
-            b"vless://00112233-4455-6677-8899-aabbccddeeff@127.0.0.1:24443".to_vec(),
-        )
-        .unwrap();
-        let policy = draft
-            .policy()
-            .map_err(|_| super::DesktopError("unsupported_option"))?;
-        match compile_local_connect(
-            &report.servers[0],
-            engine,
-            NonZeroU16::new(10808).unwrap(),
-            NonZeroU16::new(probe).unwrap(),
-            &policy,
-        )? {
-            super::SessionConfig::Server(config) => Ok(config),
-            _ => panic!("Ожидался обычный конфиг сервера"),
-        }
-    }
-    fn value(config: &yonik_engine::CompiledConfig) -> Value {
-        let mut bytes = Vec::new();
-        config.write_sensitive(&mut bytes).unwrap();
-        serde_json::from_slice(&bytes).unwrap()
-    }
-    #[test]
-    fn connect_compiler_передаёт_udp_ports_block_и_private_probe_в_session_config() {
-        for engine in [Engine::Xray, Engine::SingBox] {
-            let config = compile(engine, &draft(), 10809).unwrap();
-            assert_eq!(config.listen_port().get(), 10808);
-            assert_eq!(config.probe_port().get(), 10809);
-            assert_eq!(config.probe_auth().unwrap().password().len(), 64);
-            let json = value(&config);
-            assert_eq!(json["inbounds"].as_array().unwrap().len(), 2);
-            let rules = &json[if engine == Engine::Xray {
-                "routing"
-            } else {
-                "route"
-            }]["rules"];
-            let rules = rules.as_array().unwrap();
-            let policy = &rules[rules.len() - 2];
-            if engine == Engine::Xray {
-                assert_eq!(policy["network"], "udp");
-                assert_eq!(policy["port"], "53,8000-8010");
-                assert_eq!(policy["outboundTag"], "block");
-                assert_eq!(rules[0]["inboundTag"], json!(["probe"]));
-                assert_eq!(rules.last().unwrap()["outboundTag"], "direct");
-            } else {
-                assert_eq!(policy["network"], json!(["udp"]));
-                assert_eq!(policy["port"], json!([53]));
-                assert_eq!(policy["port_range"], json!(["8000:8010"]));
-                assert_eq!(policy["action"], "reject");
-                assert_eq!(rules[0]["inbound"], json!(["probe"]));
-                assert_eq!(rules.last().unwrap()["outbound"], "direct");
-            }
-        }
-    }
-    #[test]
-    fn connect_compiler_не_делает_generic_или_inline_fallback() {
-        for engine in [Engine::Xray, Engine::SingBox] {
-            assert!(compile(engine, &draft(), 10808).is_err());
-            let mut draft = draft();
-            draft.ru_direct = Some(crate::editor::PresetReference {
-                snapshot: "a".repeat(64),
-                enabled: true,
-            });
-            assert_eq!(
-                compile(engine, &draft, 10809).unwrap_err().0,
-                "unsupported_option"
-            );
-            draft.ru_direct = None;
-            draft.rules[0].executables.push("/usr/bin/app".into());
-            assert_eq!(
-                compile(engine, &draft, 10809).unwrap_err().0,
-                "unsupported_option"
-            );
-            draft.rules[0].executables.clear();
-            draft.rules[0].domains.push("example.org".into());
-            let config = compile(engine, &draft, 10809).unwrap();
-            assert!(value(&config).to_string().contains("example.org"));
-            draft.rules[0].destinations.push("192.0.2.0/24".into());
-            assert!(compile(engine, &draft, 10809).is_err());
-        }
-    }
-    #[test]
-    fn явная_блокировка_важнее_пресета_vpn() {
-        let draft = crate::editor::Draft::parse(
-            &json!({
-                "version":1, "default_action":"proxy", "rules":[{
-                    "id":1, "enabled":true, "action":"block",
-                    "executables":[], "domains":[], "destinations":["10.10.0.1"]
-                }]
-            })
-            .to_string(),
-        )
-        .expect("черновик");
-        let mut policy = draft.base_policy().expect("политика");
-        super::add_local_vpn_routes(
-            &mut policy,
-            vec![yonik_linux::IpPrefix {
-                address: "10.10.0.0".parse().expect("адрес"),
-                length: 16,
-            }],
-        )
-        .expect("пресет");
-        assert_eq!(
-            super::local_policy_mode(&policy),
-            yonik_engine::PolicyMode::IpOnly
-        );
-        for (address, action) in [
-            ("10.10.0.1", yonik_domain::Route::Block),
-            ("10.10.0.2", yonik_domain::Route::Direct),
-            ("192.0.2.1", yonik_domain::Route::Proxy),
-        ] {
-            assert_eq!(
-                policy
-                    .evaluate(&yonik_domain::Flow {
-                        executable: None,
-                        destination: address.parse().expect("адрес"),
-                    })
-                    .action,
-                action
-            );
-        }
-        policy.user_rules.clear();
-        assert_eq!(
-            super::local_policy_mode(&policy),
-            yonik_engine::PolicyMode::Observed
-        );
-    }
-    #[test]
-    fn persisted_capture_требует_revision_и_точное_содержимое() {
-        let draft = draft();
-        let raw = super::Zeroizing::new(draft.json().into_bytes());
-        assert!(super::persisted_local_draft(Some((7, raw.clone())), Some(7), &draft).is_ok());
-        assert_eq!(
-            super::persisted_local_draft(Some((7, raw.clone())), Some(6), &draft)
-                .err()
-                .unwrap()
-                .0,
-            "routing_stale"
-        );
-        assert_eq!(
-            super::persisted_local_draft(None, Some(7), &draft)
-                .err()
-                .unwrap()
-                .0,
-            "routing_stale"
-        );
-        assert_eq!(
-            super::persisted_local_draft(
-                Some((7, super::Zeroizing::new(b"broken".to_vec()))),
-                Some(7),
-                &draft
-            )
-            .err()
-            .unwrap()
-            .0,
-            "routing_storage"
-        );
-        let mut changed = draft.clone();
-        changed.rules[0].enabled = false;
-        assert_eq!(
-            super::persisted_local_draft(Some((7, raw)), Some(7), &changed)
-                .err()
-                .unwrap()
-                .0,
-            "routing_stale"
-        );
-        let mut resource = draft;
-        resource.ru_direct = Some(crate::editor::PresetReference {
-            snapshot: "a".repeat(64),
-            enabled: true,
-        });
-        let captured = super::persisted_local_draft(
-            Some((8, super::Zeroizing::new(resource.json().into_bytes()))),
-            Some(8),
-            &resource,
-        )
-        .unwrap();
-        assert_eq!(
-            compile(Engine::SingBox, &captured, 10809).unwrap_err().0,
-            "unsupported_option"
-        );
-    }
-}
-
-#[cfg(test)]
-mod local_native_port_tests {
-    use super::*;
-    use yonik_engine::native_profile::{OwnedIngress, ProfileIntent};
-
-    #[test]
-    fn http_port_selection_skips_socks_and_probe() {
-        let excluded = [10808, 10809].map(|port| NonZeroU16::new(port).unwrap());
-        let mut candidates = [10808, 10809, 10810].into_iter();
-        let picked = available_distinct_local_port(&excluded, || {
-            Ok(NonZeroU16::new(candidates.next().unwrap()).unwrap())
-        });
-        assert_eq!(picked.unwrap().get(), 10810);
-        assert_eq!(
-            available_distinct_local_port(&excluded, || Ok(excluded[0]))
-                .unwrap_err()
-                .0,
-            "listen_port_busy"
-        );
-    }
-
-    #[test]
-    fn native_local_mapping_keeps_socks_and_http_separate() {
-        for dual in [false, true] {
-            let mut graph = serde_json::json!({
-                "inbounds":[{"tag":"socks","protocol":"socks","settings":{"udp":true}}],
-                "outbounds":[{"tag":"direct","protocol":"freedom"}]
-            });
-            if dual {
-                graph["inbounds"]
-                    .as_array_mut()
-                    .unwrap()
-                    .push(serde_json::json!({"tag":"http","protocol":"http"}));
-            }
-            let intent =
-                ProfileIntent::decode(&serde_json::json!({"version":1,"graph":graph}).to_string())
-                    .unwrap();
-            let mut candidates = [10809, 10810].into_iter();
-            let plan = native_local_runtime_plan(&intent, 10808.try_into().unwrap(), || {
-                Ok(candidates.next().unwrap().try_into().unwrap())
-            })
-            .unwrap();
-            assert_eq!(plan.probe_port().get(), 10809);
-            assert_eq!(
-                plan.local_http_port().map(NonZeroU16::get),
-                dual.then_some(10810)
-            );
-            let mut expected = vec![("socks", OwnedIngress::Local)];
-            if dual {
-                expected.insert(0, ("http", OwnedIngress::LocalHttp));
-            }
-            assert_eq!(plan.ingress_mappings().collect::<Vec<_>>(), expected);
-        }
+        assert_eq!(unsupported_connect_policy(&policy), None);
     }
 }

@@ -42,8 +42,7 @@ ApplicationWindow {
     readonly property color line: "#36303f"
     readonly property bool editable: state.ready && !state.busy && !state.system_busy && !state.can_stop && !state.closed
     readonly property string actionText: state.can_stop
-        ? (state.status === "CleanupError" ? tr("Повторить остановку", "Retry stopping")
-           : (["Preparing", "Starting", "Checking"].indexOf(state.status) >= 0 ? tr("Отменить подключение", "Cancel connection") : tr("Отключить", "Disconnect")))
+        ? (state.status === "Preparing" ? tr("Отменить подключение", "Cancel connection") : tr("Отключить", "Disconnect"))
         : tr("Подключить", "Connect")
     property string language: "ru"
     property int page: 0
@@ -359,28 +358,10 @@ ApplicationWindow {
             VerifiedRules: ["Правила подтверждены; доступ не подтверждён", "Rules verified; connectivity unverified"],
             RecoveryRequired: ["Требуется восстановление сети", "Network recovery required"],
             Disconnected: ["Отключено", "Disconnected"], Preparing: ["Подготовка…", "Preparing…"],
-            Starting: ["Запуск ядра…", "Starting engine…"], Checking: ["Проверка доступа…", "Checking connectivity…"],
-            Connected: ["Подключено", "Connected"], Stopping: ["Отключение…", "Stopping…"],
-            Limited: ["Соединение ограничено", "Connection limited"],
-            Error: ["Ошибка подключения", "Connection failed"], CleanupError: ["Не удалось завершить отключение", "Cleanup failed"]
+            Stopping: ["Отключение…", "Stopping…"]
         }
         const pair = values[status]
         return pair ? tr(pair[0], pair[1]) : tr("Состояние недоступно", "State unavailable")
-    }
-    // Переводы результата HTTPS-проверки снятого локального прокси: ключи остаются
-    // в каталоге диагностики, пока backend публикует probe_result.
-    function probeResultText(result) {
-        if (!result) return ""
-        const kinds = {
-            http: ["Ответ HTTPS", "HTTPS response"],
-            tls: ["Ошибка TLS", "TLS error"],
-            timeout: ["Истекло время проверки", "Check timed out"],
-            transport: ["Ошибка транспорта", "Transport error"]
-        }
-        const pair = kinds[result.kind]
-        return (pair ? tr(pair[0], pair[1]) : tr("Результат проверки", "Check result"))
-            + (result.http_status !== null && result.http_status !== undefined ? " · HTTP " + result.http_status : "")
-            + (result.elapsed_ms !== null && result.elapsed_ms !== undefined ? " · " + result.elapsed_ms + tr(" мс", " ms") : "")
     }
     function tcpStatusText(status) {
         const values = {
@@ -457,7 +438,6 @@ ApplicationWindow {
 
     function errorText(key) {
         const messages = {
-            listen_port_busy: ["Порт занят. Повторите подключение.", "Port is busy. Try connecting again."],
             startup: ["Не удалось запустить приложение.", "Could not start the application."],
             keyring_locked: ["Хранилище секретов заблокировано. Разблокируйте системный кошелёк и повторите запуск.", "Secret storage is locked. Unlock the system wallet and restart."],
             keyring_missing: ["Системное хранилище секретов недоступно.", "System secret storage is unavailable."],
@@ -483,7 +463,6 @@ ApplicationWindow {
             review_required: ["Сначала подтвердите или отмените текущий импорт.", "Approve or discard the current import first."],
             profile_required: ["Сначала выберите профиль.", "Select a profile first."],
             profile_unavailable: ["Профиль недоступен или список изменился. Выберите профиль заново.", "The profile is unavailable or the list has changed. Select the profile again."],
-            engine_missing: ["Прокси-ядро не найдено. Установите выбранное ядро и перезапустите приложение.", "Proxy engine not found. Install the selected engine and restart the application."],
             system_unsupported: ["Системное подключение не поддерживается в текущей конфигурации сети. Подробности — в журнале службы yonik-helper.", "The system connection is not supported in the current network configuration. See the yonik-helper service log for details."],
             system_policy_unsupported: ["Текущие правила маршрутизации нельзя применить в системном подключении. Измените или отключите их.", "The current routing rules cannot be applied to the system connection. Change or disable them."],
             system_attribution_unavailable: ["Правила для приложений недоступны на этой системе. Отключите правила по приложениям.", "Per-application rules are unavailable on this system. Disable per-application rules."],
@@ -507,13 +486,11 @@ ApplicationWindow {
             system_unavailable: ["Системный помощник недоступен. Убедитесь, что он установлен и служба yonik-helper запущена (systemctl status yonik-helper).", "The system helper is unavailable. Make sure it is installed and the yonik-helper service is running (systemctl status yonik-helper)."],
             engine_config: ["Этот сервер нельзя использовать для системного подключения. Выберите другой сервер.", "This server cannot be used for the system connection. Choose another server."],
             engine_failed: ["Прокси-ядро не запущено или завершилось с ошибкой. Проверьте профиль и наличие ядра.", "The proxy engine is not running or exited with an error. Check the profile and engine installation."],
-            probe_target_invalid: ["Укажите корректный HTTPS URL (до 2048 символов) и ожидаемый статус 200–299.", "Enter a valid HTTPS URL (up to 2048 characters) and an expected status of 200–299."],
             check_http_status: ["Сайт проверки вернул неожиданный HTTP-статус. Редирект не считается успехом.", "The check endpoint returned an unexpected HTTP status. Redirects are not successful."],
             check_tls: ["Не удалось проверить TLS сайта проверки.", "TLS verification failed for the check endpoint."],
             check_timeout: ["Истекло время проверки доступа через прокси.", "The connectivity check through the proxy timed out."],
             check_transport: ["Не удалось выполнить запрос через прокси: ошибка транспорта.", "The request through the proxy failed with a transport error."],
             check_failed: ["Прокси работает, но доступность интернета не подтверждена.", "The proxy is running, but internet access is unconfirmed."],
-            network_changed: ["Обнаружено изменение сети. Прежняя HTTPS-проверка больше не актуальна; прокси-ядро продолжает работать с ограниченным статусом. Переподключитесь для новой HTTPS-проверки.", "A network change was detected. The previous HTTPS check is no longer current; the proxy engine keeps running with limited status. Reconnect for a new HTTPS check."],
             tcp_failed: ["Не удалось выполнить TCP-проверку. Повторите попытку.", "Could not complete the TCP check. Try again."],
             cancelled: ["Операция отменена.", "Operation cancelled."],
             cleanup_failed: ["Не удалось завершить отключение. Повторите остановку перед выходом.", "Cleanup failed. Retry stopping before quitting."]
@@ -914,14 +891,14 @@ ApplicationWindow {
                         Layout.alignment: Qt.AlignHCenter; Layout.maximumWidth: homeScroll.availableWidth; Layout.topMargin: window.height < 720 ? 20 : 26; spacing: 9
                         Rectangle {
                             implicitWidth: 7; implicitHeight: 7; radius: 4
-                            color: window.state.status === "Connected" ? window.mint : ["Limited", "CleanupError", "Error"].indexOf(window.state.status) >= 0 ? window.warning : window.accent
+                            color: window.state.status === "RecoveryRequired" ? window.warning : window.accent
                         }
                         PlainLabel {
                             objectName: "mainStatusLabel"
                             Layout.fillWidth: true; horizontalAlignment: Text.AlignHCenter
                             font.pixelSize: 22; font.weight: Font.Medium
                             text: !window.state.ready ? window.tr("Инициализация…", "Initializing…") : window.statusText(window.state.status)
-                            color: ["Limited", "CleanupError", "Error"].indexOf(window.state.status) >= 0 ? window.warning : window.ink
+                            color: window.state.status === "RecoveryRequired" ? window.warning : window.ink
                             Accessible.role: Accessible.StaticText
                         }
                     }
@@ -931,8 +908,6 @@ ApplicationWindow {
                         Layout.fillWidth: true; Layout.topMargin: window.height < 720 ? 8 : 10
                         horizontalAlignment: Text.AlignHCenter
                         text: window.parseError || (window.connectionError ? window.errorText(window.connectionError)
-                            : window.state.status === "Limited" ? window.tr("Доступ к интернету не подтверждён", "Internet access is unconfirmed")
-                            : window.state.status === "CleanupError" ? window.tr("Повторите остановку перед выходом", "Retry stopping before quitting")
                             : window.state.can_stop ? window.actionText
                             : window.state.selected_name ? (!window.selectionConfirmed ? window.tr("Применяем выбор сервера…", "Applying server selection…")
                                 : window.state.connect_blocker ? window.blockerText(window.state.connect_blocker)

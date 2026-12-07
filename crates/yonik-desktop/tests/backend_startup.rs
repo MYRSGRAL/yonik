@@ -72,7 +72,6 @@ fn parallel_startup_reports_phases_and_keeps_owned_fds_close_on_exec() {
             [
                 StartupPhase::RuntimeBuild,
                 StartupPhase::SignalRegistration,
-                StartupPhase::PortSelection,
                 StartupPhase::DirectoryQueued,
                 StartupPhase::DirectoryLock,
                 StartupPhase::DirectoryReturned,

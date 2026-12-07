@@ -544,10 +544,6 @@ def run_case(
                 "--smoke-screenshot",
                 str(screenshot),
             ]
-            # Порт нужен только устаревшим сценариям живого ядра локального
-            # прокси; подключение desktop идёт через системный helper.
-            if engine is not None:
-                command.extend(["--listen-port", str(free_port())])
             if engines is not None:
                 command.extend(["--engine-dir", str(engines)])
             done = threading.Event()

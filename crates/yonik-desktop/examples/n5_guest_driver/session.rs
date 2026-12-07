@@ -75,9 +75,9 @@ impl Session {
         }
         session
             .send(json!({"command":"select_profile","id":fixture.controls().profile_id,"revision":revision}))?;
-        session.wait(|v| v["selected_profile"].as_i64() == Some(fixture.controls().profile_id))?;
-        session.send(json!({"command":"set_connection_mode","mode":"system"}))?;
-        let snapshot = session.wait(|v| v["connection_mode"] == "system")?;
+        // Подключение desktop всегда идёт через системный TUN (ADR-011).
+        let snapshot = session
+            .wait(|v| v["selected_profile"].as_i64() == Some(fixture.controls().profile_id))?;
         require_attribution(&snapshot)?;
         Ok(session)
     }
@@ -114,14 +114,15 @@ impl Session {
             return Err("SESSION_TERMINAL");
         }
         self.send(json!({"command":"connect"}))?;
-        // Connected — только наблюдение публичного состояния, не attach ACK/coverage.
+        // TunnelStarting — только наблюдение публичного состояния helper, не
+        // attach ACK/coverage.
         let snapshot = self.wait(|v| {
             matches!(
                 v["status"].as_str(),
-                Some("Connected" | "Failed" | "Unknown" | "CleanupError")
+                Some("TunnelStarting" | "Unknown" | "RecoveryRequired")
             )
         })?;
-        if snapshot["status"] == "Connected" {
+        if snapshot["status"] == "TunnelStarting" {
             self.observe_logs("connected")?;
         }
         Ok(snapshot)

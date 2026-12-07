@@ -119,36 +119,6 @@
     ],
     "generation_required": false
   },
-  "listen_port_unavailable": {
-    "code": "LISTEN_PORT_BUSY",
-    "message_key": "listen_port_busy",
-    "stage": "startup",
-    "slots": [
-      "error",
-      "connection"
-    ],
-    "generation_required": false
-  },
-  "engine_start_failed": {
-    "code": "ENGINE_FAILED",
-    "message_key": "engine_failed",
-    "stage": "engine_start",
-    "slots": [
-      "error",
-      "connection"
-    ],
-    "generation_required": true
-  },
-  "engine_exited": {
-    "code": "ENGINE_FAILED",
-    "message_key": "engine_failed",
-    "stage": "engine_run",
-    "slots": [
-      "error",
-      "connection"
-    ],
-    "generation_required": true
-  },
   "cleanup_failed": {
     "code": "CLEANUP_FAILED",
     "message_key": "cleanup_failed",
@@ -740,16 +710,6 @@
     "stage": "logs_save",
     "slots": [
       "logs_save"
-    ],
-    "generation_required": true
-  },
-  "engine_start_exited": {
-    "code": "ENGINE_FAILED",
-    "message_key": "engine_failed",
-    "stage": "engine_start",
-    "slots": [
-      "error",
-      "connection"
     ],
     "generation_required": true
   },
@@ -1744,16 +1704,6 @@
   "probe_check_failed": {
     "code": "CHECK_FAILED",
     "message_key": "check_failed",
-    "stage": "probe",
-    "slots": [
-      "error",
-      "connection"
-    ],
-    "generation_required": true
-  },
-  "probe_network_changed": {
-    "code": "NETWORK_CHANGED",
-    "message_key": "network_changed",
     "stage": "probe",
     "slots": [
       "error",

@@ -27,17 +27,25 @@ fn подключение_только_системное_и_снятые_ком
     let directory = Directory::new();
     let mut app = Harness::new(directory.config());
     let ready = app.wait(|value| value["ready"] == true);
-    assert_eq!(ready["connection_mode"], "system");
     assert_eq!(ready["engine"], "xray");
+    assert_eq!(ready["system_state"], "Unknown");
     for removed in [
         "system_fake_dns",
         "system_fake_dns_policy_resolver",
         "system_fake_dns_enabled",
+        "connection_mode",
+        "port",
+        "listen_address",
+        "proxy_fetch_dns",
+        "probe_custom",
+        "probe_persistent",
+        "probe_expected_status",
+        "probe_result",
     ] {
         assert!(ready.get(removed).is_none(), "{removed}");
     }
-    // Выбор ядра, HTTPS-проверка, DNS обновлений через прокси и Fake DNS
-    // сняты вместе с локальным прокси: прежний GUI получает отказ разбора.
+    // Режим, порт, выбор ядра, HTTPS-проверка, DNS обновлений через прокси и
+    // Fake DNS сняты вместе с локальным прокси: прежний GUI получает отказ разбора.
     for removed in [
         json!({"command":"set_engine","engine":"xray"}),
         json!({"command":"set_engine","engine":"sing-box"}),
@@ -46,6 +54,11 @@ fn подключение_только_системное_и_снятые_ком
         json!({"command":"set_proxy_fetch_dns","upstream":"127.0.0.1:5353"}),
         json!({"command":"set_system_fake_dns","suffixes":"example.test"}),
         json!({"command":"set_system_fake_dns_resolver","upstream":"[2001:db8::53]:5353"}),
+        json!({"command":"set_connection_mode","mode":"local"}),
+        json!({"command":"set_connection_mode","mode":"system"}),
+        json!({"command":"set_listen_port","port":18889}),
+        json!({"command":"reset_listen_port"}),
+        json!({"command":"preset_validate","request_id":1,"expected_revision":0}),
     ] {
         assert_eq!(
             app.host
@@ -56,14 +69,6 @@ fn подключение_только_системное_и_снятые_ком
             "{removed}"
         );
     }
-    app.send(json!({"command":"set_connection_mode","mode":"local"}));
-    let refused = app.wait(|value| value["error"] == "invalid_input");
-    assert_eq!(refused["connection_mode"], "system");
-    assert_eq!(refused["can_stop"], false);
-    app.send(json!({"command":"set_connection_mode","mode":"system"}));
-    let accepted = app.wait(|value| value["error"].is_null());
-    assert_eq!(accepted["connection_mode"], "system");
-    assert_ne!(accepted["status"], "Connected");
     app.close();
 }
 
@@ -130,10 +135,7 @@ fn routing_apply_после_stop_получает_свой_cancel_ack() {
 fn routing_apply_отклоняет_чужую_ревизию_до_helper() {
     let directory = Directory::new();
     let mut app = Harness::with_hook(directory.config(), |_| {});
-    assert_eq!(
-        app.wait(|v| v["ready"] == true)["connection_mode"],
-        "system"
-    );
+    app.wait(|v| v["ready"] == true);
     app.send(
         json!({"command":"routing_apply", "expected_revision":99, "request_id":80,
         "source_generation":1, "snapshot_revision":1, "selected_profile_id":1}),
@@ -455,54 +457,6 @@ fn review_reasons_are_paginated_and_do_not_expose_source_data() {
             assert!(!snapshot.contains(secret), "секрет не попадает в DTO");
         }
     }
-}
-
-#[test]
-fn listen_port_settings_are_strict_and_survive_reload() {
-    let directory = Directory::new();
-    let config = directory
-        .config()
-        .with_listen_port(std::num::NonZeroU16::new(18888).expect("порт"));
-    let mut app = Harness::new(config);
-    assert_eq!(app.wait(|v| v["ready"] == true)["port"], 18888);
-    // Занятый порт допустим: применение настройки не открывает listener.
-    let listener = TcpListener::bind("127.0.0.1:0").expect("свой listener");
-    let port = listener.local_addr().expect("порт").port();
-    app.send(json!({"command":"set_listen_port","port":port}));
-    app.wait(|v| v["port"] == port);
-    for invalid in [
-        json!({"command":"set_listen_port","port":0}),
-        json!({"command":"set_listen_port","port":65536}),
-        json!({"command":"set_listen_port","port":-1}),
-        json!({"command":"set_listen_port","port":"10808"}),
-        json!({"command":"set_listen_port","port":true}),
-        json!({"command":"set_listen_port","port":1.5}),
-        json!({"command":"set_listen_port","port":null}),
-        json!({"command":"set_listen_port"}),
-        json!({"command":"set_listen_port","port":12345,"unknown":true}),
-    ]
-    .into_iter()
-    {
-        assert_eq!(
-            app.host
-                .dispatch(&invalid.to_string())
-                .expect_err("строгая команда")
-                .key(),
-            "invalid_input"
-        );
-        app.send(json!({"command":"reload"}));
-        // Отказ локального режима после reload служит FIFO-барьером: случайный
-        // сетевой snapshot не должен выдаваться за подтверждение обработки reload.
-        app.send(json!({"command":"set_connection_mode","mode":"local"}));
-        let rejected = app.wait(|v| v["error"] == "invalid_input");
-        assert_eq!(rejected["connection_mode"], "system");
-        assert_eq!(rejected["port"], port);
-    }
-    for boundary in [1, 65535] {
-        app.send(json!({"command":"set_listen_port","port":boundary}));
-        app.wait(|v| v["port"] == boundary);
-    }
-    app.close();
 }
 
 #[test]
@@ -1081,26 +1035,6 @@ fn import_source_loads_profiles_and_clears_stale_filters() {
 }
 
 #[test]
-fn automatic_port_avoids_occupied_default_and_remains_stable_on_reload() {
-    let occupied = TcpListener::bind("127.0.0.1:10808").ok();
-    let directory = Directory::new();
-    let mut app = Harness::new(directory.config());
-    let ready = app.wait(|v| v["ready"] == true);
-    let port = ready["port"].as_u64().expect("порт");
-    assert!((1..=65535).contains(&port));
-    if occupied.is_some() {
-        assert_ne!(port, 10808);
-    }
-    assert_eq!(ready["listen_address"], format!("127.0.0.1:{port}"));
-    let probe =
-        TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port as u16)).expect("порт доступен");
-    app.send(json!({"command":"reload"}));
-    assert_eq!(app.wait(|v| v["ready"] == true)["port"], port);
-    app.close();
-    drop(probe);
-}
-
-#[test]
 fn import_source_partial_requires_review_and_failed_fetch_keeps_sources() {
     let directory = Directory::new();
     let (url, server) = fixture(vec![
@@ -1386,25 +1320,12 @@ fn cancel_refresh_checks_id_retains_busy_until_terminal_and_preserves_sources() 
 }
 
 #[test]
-fn preferences_reopen_applies_port_and_language_and_keeps_legacy_fields() {
+fn preferences_reopen_applies_language_and_keeps_legacy_fields() {
     let directory = Directory::new();
     let mut first = Harness::new(directory.config());
     first.wait(|v| v["ready"] == true);
-    for (command, field, expected) in [
-        (
-            json!({"command":"set_listen_port","port":18889}),
-            "port",
-            json!(18889),
-        ),
-        (
-            json!({"command":"set_language","language":"en"}),
-            "language",
-            json!("en"),
-        ),
-    ] {
-        first.send(command);
-        first.wait(|v| v[field] == expected);
-    }
+    first.send(json!({"command":"set_language","language":"en"}));
+    first.wait(|v| v["language"] == "en");
     first.close();
     // Настройки, сохранённые версией с локальным прокси и Fake DNS (ADR-017):
     // читаются без блокировки, на подключение не влияют и не стираются.
@@ -1412,6 +1333,7 @@ fn preferences_reopen_applies_port_and_language_and_keeps_legacy_fields() {
     let mut legacy: Value = serde_json::from_slice(&fs::read(&preference_path).expect("настройки"))
         .expect("legacy JSON");
     legacy["engine"] = json!("sing-box");
+    legacy["port"] = json!(18889);
     legacy["proxy_fetch_dns"] = json!("127.0.0.1:5353");
     legacy["probe_url"] = json!("https://example.com/health");
     legacy["probe_status"] = json!(200);
@@ -1426,18 +1348,20 @@ fn preferences_reopen_applies_port_and_language_and_keeps_legacy_fields() {
     let state = second.wait(|v| v["ready"] == true);
     assert_eq!(state["preferences_warning"], false);
     assert_eq!(state["engine"], "xray");
-    assert_eq!(state["connection_mode"], "system");
-    assert_eq!(state["port"], 18889);
     assert_eq!(state["language"], "en");
-    assert!(state.get("system_fake_dns").is_none());
-    second.send(json!({"command":"reset_listen_port"}));
-    second.wait(|v| v["port"] != 18889);
+    for removed in ["system_fake_dns", "port", "proxy_fetch_dns", "probe_custom"] {
+        assert!(state.get(removed).is_none(), "{removed}");
+    }
+    // Запись другой настройки сохраняет legacy-поля как были.
+    second.send(json!({"command":"set_language","language":"ru"}));
+    second.wait(|v| v["language"] == "ru");
     second.close();
     let raw: Value =
         serde_json::from_slice(&fs::read(&preference_path).expect("настройки")).expect("JSON");
-    assert_eq!(raw["port"], Value::Null);
+    assert_eq!(raw["language"], "ru");
     for field in [
         "engine",
+        "port",
         "proxy_fetch_dns",
         "probe_url",
         "probe_status",
@@ -1832,20 +1756,6 @@ fn stop_cancels_queued_logs_without_waiting_for_a_page() {
     assert!(cancelled["logs"]["export"].is_null());
     app.send(json!({"command":"logs_read", "after":"0", "source":"all", "request_id":"2"}));
     app.wait(|v| v["logs"]["request_id"] == "2");
-    app.close();
-}
-
-#[test]
-fn системный_режим_не_подменяется_local_socks() {
-    let directory = Directory::new();
-    let mut app = Harness::new(directory.config());
-    let ready = app.wait(|v| v["ready"] == true);
-    assert_eq!(ready["connection_mode"], "system");
-    assert_ne!(ready["status"], "Connected");
-    assert_eq!(ready["system_state"], "Unknown");
-    app.send(json!({"command":"set_connection_mode", "mode":"local"}));
-    let refused = app.wait(|v| v["error"] == "invalid_input");
-    assert_eq!(refused["connection_mode"], "system");
     app.close();
 }
 
