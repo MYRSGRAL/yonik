@@ -153,8 +153,10 @@ and verified its rules; internet access is not checked separately. TCP in
 
 Language, login startup and the autoconnect target persist in preferences.
 Preserve the original preferences file on read/write errors and resolve
-permissions/access instead of deleting it. Routing rules apply when connecting;
-**Apply to network** reconnects the active session with the current draft.
+permissions/access instead of deleting it. Routing rules apply when connecting:
+**Apply to network** connects with the current draft. It does not change an
+active session: to apply new rules, **Disconnect** (this restores the regular
+network) and connect again.
 
 The routing draft supports destination `tcp`/`udp` and ports 1–65535
 (for example `443,8000-8080`, up to 16 ranges per rule). These are destination

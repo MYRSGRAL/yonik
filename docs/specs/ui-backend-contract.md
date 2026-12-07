@@ -61,7 +61,8 @@ ID правила маршрутизации, `target` — раздел, где 
 `network_unlock_failed` (Unlock после «Отключить» или выхода не подтверждён),
 `network_lock_connection_lost` (непредвиденный обрыв: State вернул
 `RecoveryRequired` при активной сессии, либо подключение в полёте отменено
-автоматически — сменой сети или ревизии подписки) и `network_locked` (причина
+автоматически — сменой сети или ревизии подписки — или обновлением данных
+источника) и `network_locked` (причина
 неизвестна или блокировка ожидаема: блокировка прошлого запуска, найденная
 State при старте, или `stop` с `reconnect` до нового подключения).
 `status` при этом — `RecoveryRequired`, `VerifiedRules` или `Unknown`; UI не
@@ -82,14 +83,20 @@ controller), сразу даёт `network_lock == "network_locked"` с кноп�
 State повторяется не более одного раза на такую отмену (ADR-008).
 Пока State запуска (или автоподключение) не получил ответа helper, `status` и
 `system_state` — `Unknown` («Состояние сети неизвестно»), а не `Disconnected`:
-отсутствие блокировки ещё не проверено. Недоступный helper (нет системной шины
-или сервиса: клиент шины не создан, `ClientError::Unavailable`) при запуске
-ошибкой не считается: `status` — `Disconnected`, `system_state` — `Unknown`, без
-`error`. Прочие ошибки State запуска (таймаут, `busy`, отказ, несовместимый
-протокол, ответ helper `unavailable`) оставляют `status` и `system_state`
-`Unknown` с причиной в `error` и `connection_error` (`system_timeout`, `busy`,
-`system_denied`, `system_version_mismatch`, `system_unavailable` и т. п.);
-снимает её следующий State или иное действие. Автоподключение, дошедшее до
+отсутствие блокировки ещё не проверено. Неустановленный helper (системной шины
+нет либо сервис на ней неизвестен — `org.freedesktop.DBus.Error.ServiceUnknown`
+у `StartServiceByName`, `ClientError::NotInstalled`) при запуске ошибкой не
+считается: helper сеть не менял, `status` — `Disconnected`, `system_state` —
+`Unknown`, без `error`. Отказ активации установленного helper (unit упал,
+`start-limit-hit`, `Spawn.*`) и прочие ошибки шины — `ClientError::Unavailable`:
+блокировка kill switch переживает падение и перезапуск helper, поэтому это не
+«Отключено», а `Unknown` с причиной `system_unavailable`. Прочие ошибки State
+запуска (таймаут, `busy`, отказ, несовместимый протокол, ответ helper
+`unavailable`) так же оставляют `status` и `system_state` `Unknown` с причиной
+в `error` и `connection_error` (`system_timeout`, `busy`, `system_denied`,
+`system_version_mismatch`, `system_unavailable` и т. п.). Фонового повтора нет
+(ADR-008): причину снимает «Проверить состояние» (`system_state`) или иное
+действие. Автоподключение, дошедшее до
 helper, сверяет State само и отдельного запроса не делает.
 
 `can_connect` не является проверкой системного помощника: отказ helper
@@ -155,17 +162,22 @@ SIGINT/SIGTERM) закрывает его без нового Unlock, блоки
 планировщик подписок, остановленный выходом, возобновлён. То же после
 `cleanup_failed`.
 
-Отмена подключения в полёте действием пользователя — сменой сервера, источника
-или профиля (`select_profile`, `select_catalog`, `select_source`, `refresh`,
-`approve_refresh` и др.) или правкой маршрутизации — тоже явное отключение:
-Stop, затем Unlock, без карточки блокировки. Автоматическая отмена (смена сети,
-ревизии подписки) и обрыв, обнаруженный State, Unlock не вызывают:
-`network_lock_connection_lost`.
+Отмена подключения в полёте сменой сервера, источника или маршрутизации
+(`select_profile`, `select_catalog`, `select_source`, `source_change`,
+`delete_source`, правки маршрутизации, `preset_activate`, `preset_rollback`) —
+тоже явное отключение: Stop, затем Unlock, без карточки блокировки. Обновление
+данных того же источника (`refresh`, `reload`, `approve_refresh`,
+`set_source_hwid`) подключение отменяет, но цель не выбирает и сеть не
+открывает: как автоматическая отмена (смена сети, ревизии подписки) и обрыв,
+обнаруженный State, оно Unlock не вызывает — `network_lock_connection_lost`.
+Избранное (`catalog_favorite`, `favorite`) подключение не отменяет.
 
 `{"command":"stop","reconnect":true}` — остановка ради нового подключения
-(«Переподключиться»), как reconnect у Mullvad: Stop без Unlock, блокировка kill
-switch держится, пока не уйдёт новый `connect` или `routing_apply`, и сеть
-между сессиями не открывается. Пока идёт такой Stop, `status` — `Unknown`, а не
+(«Переподключиться»), как reconnect у Mullvad. Это возможность протокола
+backend: в текущем GUI такого действия нет, окно и трей отправляют только
+обычный `stop`, а «Применить к сети» при активной сессии отвечает `busy`.
+Stop без Unlock: блокировка kill switch держится, пока не уйдёт новый `connect`
+или `routing_apply`, и сеть между сессиями не открывается. Пока идёт такой Stop, `status` — `Unknown`, а не
 `Stopping`: это не отключение. В этом окне `network_lock == "network_locked"`,
 а `routing_apply` допускается, хотя `system_recovery_pending == true` (без
 `reconnect` блокировка прошлой сессии `routing_apply` запрещает). Если новое
@@ -173,8 +185,16 @@ switch держится, пока не уйдёт новый `connect` или `r
 следующее «Отключить». Поле необязательное: `{"command":"stop"}` и
 `"reconnect": false` — явное отключение; лишние поля и не-boolean значение —
 `invalid_input`. Команды приоритетного канала сливаются: из нескольких `stop`,
-не прочитанных backend, действует последний, а `shutdown` всегда снимает
-блокировку.
+не прочитанных backend, действует последний, а `shutdown` среди них —
+явное отключение. `shutdown` в окне `reconnect` (новое подключение не
+отправлено, в том числе `routing_apply` отказал до helper) — тоже явное
+отключение: backend отправляет Unlock до закрытия, сбой Unlock — как при выходе
+с сессией. Окно закрывает отправка нового подключения: если helper его
+отклонил или сессия оборвалась, блокировка дальше ведёт себя как после обрыва.
+Выход без сессии при такой блокировке (`network_lock_connection_lost`,
+`network_locked` прошлого запуска, `network_unlock_failed`) Unlock не
+отправляет: блокировка остаётся и видна при следующем запуске, снимают её
+«Разблокировать сеть» и «Отключить» трея.
 Автоподключение при старте не меняется: блокировка (`system_recovery_pending`)
 по-прежнему даёт `startup_admission`. `cancel_tcp` относится только к TCP и не
 отключает туннель.
