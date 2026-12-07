@@ -237,7 +237,11 @@ def script(url: str, width: int, height: int) -> list[dict[str, object]]:
     check(
         {
             "mainConnectBlockerAction": {"visible": True},
-            "mainErrorLabel": {"text": {"contains": "Правило #1."}},
+            "mainErrorLabel": {
+                "text": {
+                    "contains": "условие не поддерживается. Выключите или измените правило в «Маршрутизация → Правила». Правило #1."
+                }
+            },
         },
         capture="connect-blocker.png",
     )

@@ -293,8 +293,8 @@
     {
       "code": "ROUTING_RULE_UNSUPPORTED",
       "message_key": "routing_rule_unsupported",
-      "ru": "Правило маршрутизации содержит условие, которое системное подключение не поддерживает. Отключите или измените его.",
-      "en": "A routing rule has a condition the system connection does not support. Disable or change it.",
+      "ru": "Правило маршрутизации нельзя применить: условие не поддерживается. Выключите или измените правило в «Маршрутизация → Правила».",
+      "en": "A routing rule cannot be applied: its condition is unsupported. Disable or edit the rule in Routing → Rules.",
       "stage": "operation",
       "retryable": false
     },

@@ -498,7 +498,7 @@ ApplicationWindow {
             routing_invalid: ["Правила маршрутизации повреждены или превышают лимит. Проверьте их в разделе «Маршрутизация».", "Routing rules are damaged or exceed the limit. Review them in Routing."],
             full_profile_unsupported: ["Этот полный профиль Xray нельзя подключить. Выберите другой сервер.", "This full Xray profile cannot be connected. Choose another server."],
             helper_busy: ["Системный помощник выполняет операцию. Подождите.", "The system helper is busy. Please wait."],
-            routing_rule_unsupported: ["Правило маршрутизации содержит условие, которое системное подключение не поддерживает. Отключите или измените его.", "A routing rule has a condition the system connection does not support. Disable or change it."],
+            routing_rule_unsupported: ["Правило маршрутизации нельзя применить: условие не поддерживается. Выключите или измените правило в «Маршрутизация → Правила».", "A routing rule cannot be applied: its condition is unsupported. Disable or edit the rule in Routing → Rules."],
             fake_dns_policy: ["Для Fake DNS выберите «Прокси» по умолчанию. Доменные правила должны входить в указанные суффиксы.", "Select Proxy as the default for Fake DNS. Domain rules must be covered by the configured suffixes."],
             system_denied: ["Нет разрешения на системное подключение.", "System connection authorization denied."],
             system_owner_lost: ["Helper перезапущен. Проверьте состояние сети.", "Helper restarted. Check network state."],
