@@ -60,7 +60,13 @@ Cancellation тоже отменяет операцию.
 Непосредственная проверка без интерактивного диалога ограничена пятью секундами;
 явно разрешённая доверенным caller интерактивная проверка — 120 секундами.
 Подготовительные IPC-вызовы тоже ограничены. Prompt Allow допустим для действия,
-инициированного пользователем; фоновые проверки используют Never.
+инициированного пользователем; Never — значение по умолчанию для проверок без
+участия пользователя. Сейчас все production-вызовы polkit (`Prepare*`, `Apply*`,
+Stop, Unlock в `helper/service.rs`) инициирует пользователь, и они передают
+Allow; фоновых проверок polkit в production нет, Never используют только тесты.
+При implicit `yes` (см. [неявные разрешения](#неявные-разрешения)) флаг Allow
+диалога не вызывает: он нужен, если администратор потребовал аутентификацию
+правилом.
 
 Для отмены генерируется собственный уникальный cancellation ID. Timeout/отмена, ошибка вызова либо чужой/oversized reply
 запрашивают CancelCheckAuthorization у того же pinned authority с отдельным
@@ -73,6 +79,96 @@ Cancellation тоже отменяет операцию.
 о предотвращении всех транспортных аллокаций или лимит количества профилей.
 Ошибки представлены enum без raw D-Bus error strings. Polkit details и temporary
 authorization IDs не возвращаются и не записываются в логи.
+
+## Неявные разрешения
+
+Пакет устанавливает `packaging/polkit/cloud.highpriority.yonik.policy`
+в `/usr/share/polkit-1/actions/`. Implicit defaults обоих действий:
+
+| Действие | Операции helper | `allow_any` | `allow_inactive` | `allow_active` |
+| --- | --- | --- | --- | --- |
+| `cloud.highpriority.tofu.manage-network` | `Prepare*`, `Apply*`, `Stop` | `no` | `no` | `yes` |
+| `cloud.highpriority.tofu.unlock-network` | `Unlock` | `no` | `no` | `yes` |
+
+Пользователь активной локальной сессии (logind/elogind видит её активной на
+seat) подключает, останавливает и снимает блокировку без пароля. SSH и другие
+удалённые сессии, неактивная сессия при быстром переключении пользователей и
+OpenRC/runit без elogind получают отказ без диалога. Процесс без собственной
+logind-сессии (cron без `pam_systemd`, например на Debian/Ubuntu, сервисы и
+таймеры `systemd --user`, rootless-контейнеры, flatpak с доступом к system bus)
+polkit относит к графической сессии того же UID: при неудаче `sd_pid_get_session`
+он берёт `sd_uid_get_display`. Пока эта сессия активна, такой процесс получает
+`allow_active=yes` без пароля. Действия остаются
+раздельными, а helper по-прежнему выполняет свежую проверку polkit на каждом
+мутирующем вызове: правило администратора начинает действовать со следующего
+вызова. Контракт закреплён тестом `tools/tests/test_polkit_policy.py`.
+
+Почему `yes`, а не `auth_admin`. С `auth_admin` один цикл Connect → Stop →
+Unlock давал до четырёх диалогов (Prepare, Apply, Stop, Unlock): `auth_admin`
+не сохраняет авторизацию. GUI всегда включает kill switch, поэтому вернуть
+интернет после Stop можно только через Unlock, и пароль на unlock-network
+запрашивался бы при каждом отключении. Ориентир — NetworkManager: его
+`network-control` и `settings.modify.own` разрешены активной сессии без пароля.
+Yonik строже по `allow_inactive` и `allow_any`.
+
+### Модель угроз
+
+Структура helper защищает без пароля:
+
+- UID берётся из credentials bus daemon, а не из payload.
+- Владелец сессии закреплён по UID: другой пользователь получает Busy и не
+  может остановить или разблокировать чужую сессию.
+- Kill switch нельзя понизить через manage-network: новая сессия с другим
+  kill switch при сохранённом recovery получает Conflict, Stop сохраняет
+  блокировку. Снять её можно только через Unlock (unlock-network).
+- IPC типизирован: клиент не передаёт пути, argv, unit, policy JSON или
+  произвольные CIDR; ядро выбирается из доверенного реестра.
+- Prepared handle одноразовый, имеет TTL и привязан к UID и sender.
+
+Не защищено: вредоносный код с правами пользователя активной сессии может без
+пароля подключить VPN к своему серверу (и так увидеть трафик и адрес) или снять
+блокировку. Сюда же относятся фоновые задачи этого пользователя вне
+logind-сессии (cron, `systemd --user`, контейнеры): polkit считает их частью
+активной графической сессии. Это тот же класс риска, что у NetworkManager.
+Пароль на Unlock этого не меняет, потому что Connect к чужому серверу уже
+разрешён. Закрыть класс целиком можно только паролем на оба действия через
+[правило `rules.d`](#ужесточение-администратором): тогда фоновый вызов
+приводит к диалогу в графической сессии, а не проходит молча.
+
+### Ужесточение администратором
+
+Правила `/etc/polkit-1/rules.d/` проверяются раньше implicit defaults и
+переживают обновление пакета. Пример: вернуть пароль администратора с
+сохранением на 5 минут и разрешить действия только группе `yonik`:
+
+```js
+// /etc/polkit-1/rules.d/50-yonik-require-admin.rules
+polkit.addRule(function(action, subject) {
+    if (action.id !== "cloud.highpriority.tofu.manage-network" &&
+        action.id !== "cloud.highpriority.tofu.unlock-network") {
+        return polkit.Result.NOT_HANDLED;
+    }
+    if (!subject.local || !subject.active || !subject.isInGroup("yonik")) {
+        return polkit.Result.NO;
+    }
+    return polkit.Result.AUTH_ADMIN_KEEP;
+});
+```
+
+Условие `subject.local && subject.active` процесс вне logind-сессии не
+отсекает (см. [неявные разрешения](#неявные-разрешения)), его отсекает только
+требование пароля.
+
+Пакет такое правило не устанавливает. `AUTH_ADMIN_KEEP` вместо `AUTH_ADMIN`
+нужен потому, что Connect выполняет Prepare и Apply в пределах общего
+30-секундного deadline клиента: два диалога подряд могут его не уложить.
+Чтобы требовать пароль только на снятие блокировки, оставьте в условии одно
+действие `unlock-network`.
+
+Ручная проверка после установки:
+`pkaction --verbose --action-id cloud.highpriority.tofu.manage-network`
+показывает `implicit active: yes`, а Connect → Stop → Unlock в графической
+сессии проходит без диалога. Тот же пользователь по SSH получает отказ.
 
 ## Приёмка компонента
 

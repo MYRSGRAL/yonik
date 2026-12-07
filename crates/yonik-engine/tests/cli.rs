@@ -119,7 +119,8 @@ fn tunnel_dns_cli_requires_system_tun_and_puts_interception_first() {
         (
             "sing-box",
             "route",
-            serde_json::json!({"inbound":["system-tun"],"port":[53],"action":"hijack-dns"}),
+            serde_json::json!({"inbound":["system-tun"],"port":[53],"action":"sniff",
+                "sniffer":["dns"]}),
         ),
     ] {
         let mut args = vec![engine];

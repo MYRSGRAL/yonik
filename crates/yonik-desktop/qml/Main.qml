@@ -477,6 +477,7 @@ ApplicationWindow {
             system_denied: ["Нет разрешения на системное подключение.", "System connection authorization denied."],
             system_owner_lost: ["Helper перезапущен. Проверьте состояние сети.", "Helper restarted. Check network state."],
             system_timeout: ["Время ожидания helper истекло. Исход неизвестен.", "Helper timed out. Outcome unknown."],
+            system_version_mismatch: ["Версии приложения и системного помощника не совпадают. Перезапустите помощник (systemctl restart yonik-helper) или приложение.", "The application and system helper versions do not match. Restart the helper (systemctl restart yonik-helper) or the application."],
             system_unavailable: ["Helper недоступен. Проверьте состояние сети.", "Helper unavailable. Check network state."],
             engine_config: ["Профиль несовместим с выбранным ядром. Проверьте параметры подключения.", "The profile is incompatible with the selected engine. Check connection settings."],
             engine_failed: ["Прокси-ядро не запущено или завершилось с ошибкой. Проверьте профиль и наличие ядра.", "The proxy engine is not running or exited with an error. Check the profile and engine installation."],

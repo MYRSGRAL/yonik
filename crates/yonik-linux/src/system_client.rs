@@ -1,5 +1,10 @@
 //! Клиент закрытого IPC v1. Потеря имени необратимо инвалидирует экземпляр.
 //!
+//! Helper запускается только D-Bus-активацией (у unit нет `[Install]`): клиент
+//! перед закреплением владельца вызывает `StartServiceByName`. Все RPC идут на
+//! закреплённый unique name и новый экземпляр не активируют; сигнал захвата имени
+//! тем же владельцем (`"" -> pinned`) потерей не считается.
+//!
 //! Отмена или deadline после отправки мутации означает неизвестный исход эффекта.
 //! При неизвестном исходе controller должен явно запросить State.
 //! Prepare с политикой Fake DNS повторяется только после подтверждённого отказа.
@@ -14,6 +19,9 @@ const SERVICE_PATH: &str = "/cloud/highpriority/yonik/Network";
 const SERVICE_INTERFACE: &str = SERVICE_NAME;
 
 const MAX_JSON: usize = 64 * 1024;
+/// Ответы `StartServiceByName` из спецификации D-Bus.
+const DBUS_START_REPLY_SUCCESS: u32 = 1;
+const DBUS_START_REPLY_ALREADY_RUNNING: u32 = 2;
 
 pub use crate::helper::UnsupportedReason;
 
@@ -116,8 +124,9 @@ struct StateReply {
     version: u32,
     state: State,
 }
+/// Без `deny_unknown_fields` (ADR-017): новое поле в ответе об ошибке от более
+/// свежего helper не должно превращать известный отказ в ошибку протокола.
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ErrorReply {
     version: u32,
     error: String,
@@ -140,6 +149,13 @@ fn version(version: u32) -> Result<(), ClientError> {
 }
 fn remote(_error: zbus::Error) -> ClientError {
     ClientError::Unavailable
+}
+/// `NameOwnerChanged` о захвате имени уже закреплённым владельцем.
+fn is_pinned_acquisition(message: &zbus::Message, pinned: &str) -> bool {
+    message
+        .body()
+        .deserialize::<(&str, &str, &str)>()
+        .is_ok_and(|(name, _, new)| name == SERVICE_NAME && new == pinned)
 }
 fn helper_error(json: &str) -> ClientError {
     let Ok(reply) = decode::<ErrorReply>(json) else {
@@ -199,6 +215,9 @@ impl SystemClient {
         mut cancel: Cancellation,
     ) -> Result<Self, ClientError> {
         let setup = async {
+            // Ошибка активации не фатальна: решает GetNameOwner (helper мог быть
+            // запущен без service-файла). Её причину сохраняем, если имени нет.
+            let activation = Self::activate(&connection).await;
             let rule = MatchRule::builder()
                 .msg_type(Type::Signal)
                 .sender("org.freedesktop.DBus")
@@ -215,11 +234,22 @@ impl SystemClient {
             let mut changes = MessageStream::for_match_rule(rule, &connection, Some(16))
                 .await
                 .map_err(remote)?;
-            let owner = Self::owner(&connection).await?;
+            let owner = match Self::owner(&connection).await {
+                Ok(owner) => owner,
+                Err(error) => return Err(activation.err().unwrap_or(error)),
+            };
             let (tx, lost) = watch::channel(false);
+            let pinned = owner.clone();
             let monitor = tokio::spawn(async move {
-                // Любая смена owner, потеря потока или переполнение закрывает fence.
-                let _ = changes.next().await;
+                // Активация публикует ("" -> owner), и сигнал может уже стоять в
+                // очереди. Unique names не переиспользуются, поэтому new == pinned
+                // означает только этот захват. Любая иная смена owner, ошибка
+                // разбора, переполнение или конец потока закрывают fence.
+                while let Some(Ok(message)) = changes.next().await {
+                    if !is_pinned_acquisition(&message, &pinned) {
+                        break;
+                    }
+                }
                 let _ = tx.send(true);
             });
             Ok(Self {
@@ -234,6 +264,27 @@ impl SystemClient {
             _ = cancel.cancelled() => Err(ClientError::Cancelled),
             _ = tokio::time::sleep_until(deadline) => Err(ClientError::Deadline),
             result = setup => result,
+        }
+    }
+    /// Явная активация по `.service`; владельца не закрепляет — это делает GetNameOwner.
+    async fn activate(connection: &Connection) -> Result<(), ClientError> {
+        let reply = connection
+            .call_method(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                Some("org.freedesktop.DBus"),
+                "StartServiceByName",
+                &(SERVICE_NAME, 0u32),
+            )
+            .await
+            .map_err(remote)?;
+        match reply
+            .body()
+            .deserialize::<u32>()
+            .map_err(|_| ClientError::Protocol)?
+        {
+            DBUS_START_REPLY_SUCCESS | DBUS_START_REPLY_ALREADY_RUNNING => Ok(()),
+            _ => Err(ClientError::Protocol),
         }
     }
     async fn owner(connection: &Connection) -> Result<String, ClientError> {
@@ -844,3 +895,83 @@ pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(60);
 pub mod output;
 
 pub use output::PreparedOutput;
+
+#[cfg(test)]
+mod error_reply_tests {
+    use super::*;
+
+    #[test]
+    fn extra_error_fields_keep_the_same_classification() {
+        for (plain, expected) in [
+            (
+                r#"{"version":1,"error":"unsupported","reason":"vpn_conflict""#,
+                ClientError::Unsupported(Some(UnsupportedReason::VpnConflict)),
+            ),
+            (
+                r#"{"version":1,"error":"unsupported""#,
+                ClientError::Unsupported(None),
+            ),
+            (r#"{"version":1,"error":"busy""#, ClientError::Busy),
+            (r#"{"version":1,"error":"future""#, ClientError::Protocol),
+        ] {
+            assert_eq!(helper_error(&format!("{plain}}}")), expected, "{plain}");
+            let extended = format!(r#"{plain},"stage":"route_check","hint":{{"n":1}}}}"#);
+            assert_eq!(helper_error(&extended), expected, "{extended}");
+        }
+    }
+
+    #[test]
+    fn error_reply_still_requires_version_and_code() {
+        for json in [
+            r#"{"error":"busy","stage":"route_check"}"#,
+            r#"{"version":1,"stage":"route_check"}"#,
+            r#"{"version":2,"error":"busy","stage":"route_check"}"#,
+            r#"{"version":1,"error":"busy","version":1}"#,
+        ] {
+            assert_eq!(helper_error(json), ClientError::Protocol, "{json}");
+        }
+        let oversized = format!(
+            r#"{{"version":1,"error":"busy","stage":"{}"}}"#,
+            "x".repeat(MAX_JSON)
+        );
+        assert_eq!(helper_error(&oversized), ClientError::Protocol);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SERVICE_NAME, is_pinned_acquisition};
+
+    fn name_owner_changed<B>(body: &B) -> zbus::Message
+    where
+        B: serde::Serialize + zbus::zvariant::DynamicType,
+    {
+        zbus::Message::signal(
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "NameOwnerChanged",
+        )
+        .unwrap()
+        .build(body)
+        .unwrap()
+    }
+
+    #[test]
+    fn только_захват_закреплённым_владельцем_не_закрывает_fence() {
+        let pinned = ":1.7";
+        let acquired = name_owner_changed(&(SERVICE_NAME, "", pinned));
+        assert!(is_pinned_acquisition(&acquired, pinned));
+        let transferred = name_owner_changed(&(SERVICE_NAME, ":1.3", pinned));
+        assert!(is_pinned_acquisition(&transferred, pinned));
+        for lost in [
+            name_owner_changed(&(SERVICE_NAME, pinned, "")),
+            name_owner_changed(&(SERVICE_NAME, pinned, ":1.8")),
+            name_owner_changed(&(SERVICE_NAME, "", ":1.8")),
+            name_owner_changed(&("org.example.Other", "", pinned)),
+            name_owner_changed(&(SERVICE_NAME, pinned)),
+            name_owner_changed(&(1u32, 2u32, 3u32)),
+        ] {
+            assert!(!is_pinned_acquisition(&lost, pinned));
+        }
+    }
+}

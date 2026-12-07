@@ -380,8 +380,8 @@
     "generation_required": true
   },
   "helper_protocol": {
-    "code": "SYSTEM_UNAVAILABLE",
-    "message_key": "system_unavailable",
+    "code": "SYSTEM_VERSION_MISMATCH",
+    "message_key": "system_version_mismatch",
     "stage": "helper_rpc",
     "slots": [
       "error",
