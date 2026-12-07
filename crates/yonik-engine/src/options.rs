@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::Value;
-use yonik_import::{ParsedServer, Protocol, ReviewFlag, Security, Transport};
+use yonik_import::{ParsedServer, Protocol, ReviewFlag, Security, Transport, UTLS_FINGERPRINTS};
 
 use crate::{
     CompileError, Engine,
@@ -268,19 +268,9 @@ pub(crate) fn validate(
             return Err(CompileError::InvalidParameter);
         }
         options.fingerprint = take(&mut parameters, "fp");
-        if !matches!(
-            options.fingerprint.as_str(),
-            "" | "chrome"
-                | "firefox"
-                | "safari"
-                | "ios"
-                | "android"
-                | "edge"
-                | "360"
-                | "qq"
-                | "random"
-                | "randomized"
-        ) {
+        if !options.fingerprint.is_empty()
+            && !UTLS_FINGERPRINTS.contains(&options.fingerprint.as_str())
+        {
             return Err(CompileError::UnsupportedOption);
         }
         if security == Security::Tls {
