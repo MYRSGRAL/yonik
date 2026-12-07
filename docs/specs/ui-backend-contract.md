@@ -60,11 +60,24 @@ ID правила маршрутизации, `target` — раздел, где 
 снимает блокировку прямо сейчас. Значения — `message_key` каталога:
 `network_unlock_failed` (Unlock после «Отключить» или выхода не подтверждён),
 `network_lock_connection_lost` (непредвиденный обрыв: State вернул
-`RecoveryRequired` при активной сессии, либо подключение отменено сменой выбора
-или сети) и `network_locked` (причина неизвестна: блокировка прошлого запуска).
+`RecoveryRequired` при активной сессии, либо подключение в полёте отменено
+автоматически — сменой сети или ревизии подписки) и `network_locked` (причина
+неизвестна или блокировка ожидаема: блокировка прошлого запуска, найденная
+State при старте, или `stop` с `reconnect` до нового подключения).
 `status` при этом — `RecoveryRequired`, `VerifiedRules` или `Unknown`; UI не
 показывает его как «Отключено». Главный экран показывает `NoManagedPolicy` как «Отключено»: правил
 helper нет, сеть обычная.
+
+При запуске без автоподключения backend сам отправляет helper read-only State
+(клиент шины активирует helper через D-Bus, ADR-020): блокировка, оставшаяся от
+прошлого запуска (сбой Unlock при выходе, аварийное завершение GUI, потеря
+controller), сразу даёт `network_lock == "network_locked"` с кнопкой
+«Разблокировать сеть», а живая сессия helper — `can_stop`. Этот State не
+занимает `system_busy` и уступает любой команде пользователя (`connect`,
+`routing_apply`, `system_state`, `system_unlock`, `stop`, `shutdown`).
+Недоступный helper (не установлен, нет системной шины) при запуске ошибкой не
+считается: `status` остаётся `Disconnected`, `system_state` — `Unknown`, без
+`error`. Автоподключение сверяет State само и отдельного запроса не делает.
 
 `can_connect` не является проверкой системного помощника: отказ helper
 (`system_unavailable`, `system_denied`, `system_*_unsupported` и др.) приходит
@@ -93,7 +106,7 @@ plain text, без HTML/разметки, исполнения ссылок и �
 
 | `status` | Смысл для пользователя |
 | --- | --- |
-| `Disconnected` | Подключения нет, состояние helper ещё не запрашивалось |
+| `Disconnected` | Подключения нет; State запуска ещё идёт или helper недоступен |
 | `Preparing` | Helper готовит сессию; `stop` служит отменой |
 | `TunnelStarting` | Туннель запускается; доступ не подтверждён |
 | `VerifiedRules` | Правила сессии helper подтверждены; доступ в интернет не проверяется |
@@ -109,8 +122,8 @@ plain text, без HTML/разметки, исполнения ссылок и �
 подключение в полёте и инвалидирует результаты TCP-проверок.
 
 `stop` — приоритетная отмена сессии, refresh и TCP; отдельной универсальной
-команды `cancel` нет. `stop` и `shutdown` (выход, а также SIGINT/SIGTERM) —
-явное отключение: backend отправляет helper Stop, а если Stop подтвердил
+команды `cancel` нет. `{"command":"stop"}` и `shutdown` (выход, а также
+SIGINT/SIGTERM) — явное отключение: backend отправляет helper Stop, а если Stop подтвердил
 остановку и оставил публичную блокировку kill switch (`VerifiedRules` или
 `RecoveryRequired`), сразу отправляет Unlock. Пока идёт Unlock, `status` —
 `Stopping`, `system_busy == true`, `can_stop == false`, а `network_lock ==
@@ -118,9 +131,31 @@ null`. Успех — `NoManagedPolicy`. Неудачный Stop Unlock не в�
 `can_stop` остаётся, `shutdown` даёт `cleanup_failed`. Неудачный Unlock
 оставляет `can_unlock`, `connection_error` с ошибкой helper и
 `network_lock == "network_unlock_failed"`; `shutdown` в этом случае не
-закрывает host (`closed == false`), повторный `shutdown` закрывает его без
-нового Unlock. Внутренние остановки (отмена подключения сменой выбора, сети
-или маршрутизации) и обрыв, обнаруженный State, Unlock не вызывают.
+закрывает host (`closed == false`), повторный `shutdown` (или следующий
+SIGINT/SIGTERM) закрывает его без нового Unlock, блокировка остаётся. Host после
+несостоявшегося выхода работает как обычно: следующий `stop` — не выход, а
+планировщик подписок, остановленный выходом, возобновлён. То же после
+`cleanup_failed`.
+
+Отмена подключения в полёте действием пользователя — сменой сервера, источника
+или профиля (`select_profile`, `select_catalog`, `select_source`, `refresh`,
+`approve_refresh` и др.) или правкой маршрутизации — тоже явное отключение:
+Stop, затем Unlock, без карточки блокировки. Автоматическая отмена (смена сети,
+ревизии подписки) и обрыв, обнаруженный State, Unlock не вызывают:
+`network_lock_connection_lost`.
+
+`{"command":"stop","reconnect":true}` — остановка ради нового подключения
+(«Переподключиться»), как reconnect у Mullvad: Stop без Unlock, блокировка kill
+switch держится, пока не уйдёт новый `connect` или `routing_apply`, и сеть
+между сессиями не открывается. В этом окне `network_lock == "network_locked"`,
+а `routing_apply` допускается, хотя `system_recovery_pending == true` (без
+`reconnect` блокировка прошлой сессии `routing_apply` запрещает). Если новое
+подключение не последует, блокировку снимает «Разблокировать сеть» или
+следующее «Отключить». Поле необязательное: `{"command":"stop"}` и
+`"reconnect": false` — явное отключение; лишние поля и не-boolean значение —
+`invalid_input`. Команды приоритетного канала сливаются: из нескольких `stop`,
+не прочитанных backend, действует последний, а `shutdown` всегда снимает
+блокировку.
 Автоподключение при старте не меняется: блокировка (`system_recovery_pending`)
 по-прежнему даёт `startup_admission`. `cancel_tcp` относится только к TCP и не
 отключает туннель.

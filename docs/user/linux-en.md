@@ -178,11 +178,12 @@ VPN. If the connection drops on its own (the engine crashed, the network changed
 the helper restarted, the computer slept), the network stays blocked so that
 traffic does not bypass the VPN. The main screen then shows "Network blocked"
 with the reason: press **Connect** or **Unblock network** (the same action is in
-**Settings → Connection** and in the tray **Disconnect** item). If the block
-cannot be removed on quit, the application stays open and shows its window;
-quitting again leaves the network blocked: remove the block after the next
-launch. Do not flush
-network state manually.
+**Settings → Connection** and in the tray **Disconnect** item). Switching the
+server or routing while connecting cancels the connection the same way as
+**Disconnect**. If the block cannot be removed on quit, the application stays
+open and shows its window; quitting again leaves the network blocked: on the
+next launch the application shows "Network blocked" right away, remove the
+block there. Do not flush network state manually.
 
 Diagnostics offers a sanitized export and bounded rotating disk logs. Check
 the exported contents before sharing; software checks do not establish physical
