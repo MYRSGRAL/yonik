@@ -1,7 +1,7 @@
 use super::{IpPrefix, LinuxLink, LinuxRoute, NetworkReadError, read_topology};
 use crate::Cancellation;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     time::Duration,
 };
@@ -28,6 +28,19 @@ fn split_cidrs(
     links: &[LinuxLink],
     routes: &[LinuxRoute],
 ) -> Result<Vec<IpPrefix>, NetworkReadError> {
+    Ok(split_routes(links, routes)?
+        .into_iter()
+        .map(|(prefix, _)| prefix)
+        .collect())
+}
+
+/// Однозначные подсети UP-линков WireGuard и tun (кроме собственных `tofu*`)
+/// из основной таблицы вместе с индексом линка. Префикс, доступный через
+/// разные линки, неоднозначен и в результат не входит.
+pub(crate) fn split_routes(
+    links: &[LinuxLink],
+    routes: &[LinuxRoute],
+) -> Result<Vec<(IpPrefix, u32)>, NetworkReadError> {
     let vpn_indices: BTreeSet<_> = links
         .iter()
         .filter(|link| {
@@ -56,10 +69,23 @@ fn split_cidrs(
                 .output_interface
                 .is_some_and(|index| vpn_indices.contains(&index))
     };
-    let mut prefixes: BTreeSet<_> = main_routes()
-        .filter(|route| eligible(route))
-        .map(|route| (route.destination.address, route.destination.length))
-        .collect();
+    let mut prefixes = BTreeMap::new();
+    let mut ambiguous = BTreeSet::new();
+    for route in main_routes().filter(|route| eligible(route)) {
+        let key = (route.destination.address, route.destination.length);
+        let Some(index) = route.output_interface else {
+            continue;
+        };
+        if prefixes
+            .insert(key, index)
+            .is_some_and(|known| known != index)
+        {
+            ambiguous.insert(key);
+        }
+    }
+    for key in ambiguous {
+        prefixes.remove(&key);
+    }
     if prefixes.is_empty() {
         return Ok(Vec::new());
     }
@@ -75,7 +101,7 @@ fn split_cidrs(
     }
     Ok(prefixes
         .into_iter()
-        .map(|(address, length)| IpPrefix { address, length })
+        .map(|((address, length), index)| (IpPrefix { address, length }, index))
         .collect())
 }
 
@@ -175,6 +201,48 @@ mod tests {
                     length: 64
                 },
             ]
+        );
+        assert_eq!(
+            split_routes(&links, &routes).unwrap(),
+            [
+                (
+                    IpPrefix {
+                        address: "10.10.0.0".parse().unwrap(),
+                        length: 16
+                    },
+                    1
+                ),
+                (
+                    IpPrefix {
+                        address: "fd00::".parse().unwrap(),
+                        length: 64
+                    },
+                    2
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn префикс_через_два_vpn_неоднозначен() {
+        let links = [
+            link(1, b"wg0\0", b"wireguard\0", 1),
+            link(2, b"tun0\0", b"tun\0", 1),
+        ];
+        let routes = [
+            route("10.20.0.0/16", 1, 254),
+            route("10.20.0.0/16", 2, 254),
+            route("10.21.0.0/16", 2, 254),
+        ];
+        assert_eq!(
+            split_routes(&links, &routes).unwrap(),
+            [(
+                IpPrefix {
+                    address: "10.21.0.0".parse().unwrap(),
+                    length: 16
+                },
+                2
+            )]
         );
     }
 }

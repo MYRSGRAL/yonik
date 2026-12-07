@@ -651,6 +651,7 @@ async fn actual_backend_rejects_hostname_without_private_zone_state() {
         policy: None,
         fake_dns_domains: None,
         fake_dns_policy_resolver: None,
+        exclusions: Default::default(),
         peer: None,
         server: yonik_import::ServerIntent::from_server(&report.servers[0]).unwrap(),
         engine: yonik_engine::Engine::Xray,
@@ -1389,6 +1390,7 @@ async fn app_policy_denied_before_backend_resources() {
         policy: Some(policy),
         fake_dns_domains: None,
         fake_dns_policy_resolver: None,
+        exclusions: Default::default(),
         peer: None,
     };
     let (_keep, mut cancel) = crate::Cancellation::new();
@@ -1406,6 +1408,155 @@ async fn app_policy_denied_before_backend_resources() {
     assert!(backend.supervisor.is_none());
     assert!(!backend.worker_uncertain);
     assert!(backend.active.is_none());
+}
+
+#[tokio::test]
+async fn исключения_вне_основного_пути_отказывают_до_ресурсов() {
+    let host = actor_fixture();
+    let mut backend = std::sync::Arc::try_unwrap(host.backend)
+        .ok()
+        .unwrap()
+        .into_inner()
+        .ok()
+        .unwrap();
+    let report = yonik_import::import_bytes(
+        b"vless://11111111-1111-1111-1111-111111111111@192.0.2.1:443".to_vec(),
+    )
+    .unwrap();
+    let proxy = r#"{"version":1,"default_action":"proxy","user_rules":[],"preset_rules":[],"lan":[],"private_networks":[],"private_domains":[]}"#;
+    let app = r#"{"version":1,"default_action":"proxy","user_rules":[{"id":1,"enabled":true,"action":"block","domain":[],"domain_suffix":[],"ip_cidr":[],"executable_paths":["/usr/bin/client"]}],"preset_rules":[],"lan":[],"private_networks":[],"private_domains":[]}"#;
+    for (policy, fake_dns) in [(proxy, true), (app, false)] {
+        let request = crate::helper::service::SystemProfileRequest {
+            server: yonik_import::ServerIntent::from_server(&report.servers[0]).unwrap(),
+            engine: yonik_engine::Engine::Xray,
+            kill_switch: true,
+            policy: Some(yonik_engine::policy_wire::SystemPolicy::parse(policy).unwrap()),
+            fake_dns_domains: fake_dns.then(|| vec!["example.test".to_owned()]),
+            fake_dns_policy_resolver: None,
+            exclusions: crate::helper::LocalExclusions {
+                lan: true,
+                local_vpn: false,
+            },
+            peer: None,
+        };
+        let (_keep, mut cancel) = crate::Cancellation::new();
+        assert_eq!(
+            backend
+                .prepare_profile(1000, request, &mut cancel)
+                .await
+                .err(),
+            Some(ServiceError::Refused(UnsupportedReason::Policy)),
+            "fake_dns={fake_dns}"
+        );
+        assert!(backend.journal.is_none());
+        assert!(backend.registry.is_none());
+        assert!(backend.supervisor.is_none());
+        assert!(!backend.worker_uncertain);
+        assert!(backend.active.is_none());
+    }
+}
+
+#[tokio::test]
+#[ignore = "Одноразовая QEMU VM в отдельном сетевом namespace"]
+async fn local_exclusions_resume_cleanup_after_reopen() {
+    use crate::{
+        Cancellation,
+        helper::SessionNetworkPlan,
+        managed_network::{Journal, Resource, tun::TunExecutor},
+    };
+    use std::{fs, process::Command, time::Duration};
+
+    assert_eq!(
+        std::env::var("YONIK_PRODUCTION_HELPER_VM").as_deref(),
+        Ok("1")
+    );
+    assert_eq!(
+        fs::read_to_string("/sys/class/dmi/id/sys_vendor")
+            .unwrap()
+            .trim(),
+        "QEMU"
+    );
+    assert_eq!(
+        fs::read_to_string("/etc/yonik-production-helper-vm").unwrap(),
+        "yonik-production-helper-disposable-v1\n"
+    );
+    assert_ne!(
+        fs::read_link("/proc/thread-self/ns/net").unwrap(),
+        fs::read_link("/proc/1/ns/net").unwrap()
+    );
+    let ip = |arguments: &[&str]| {
+        let output = Command::new("/usr/bin/ip")
+            .args(arguments)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{arguments:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    };
+    ip(&["link", "set", "lo", "up"]);
+    ip(&["link", "add", "exclusion-lan", "type", "dummy"]);
+    ip(&["link", "set", "exclusion-lan", "up"]);
+    ip(&["-4", "addr", "add", "192.0.2.1/24", "dev", "exclusion-lan"]);
+    // L3 TUN другого VPN с подключённой очередью: без неё маршрут был бы linkdown.
+    ip(&["tuntap", "add", "dev", "exclusionvpn", "mode", "tun"]);
+    let _vpn_queue =
+        yonik_nsfs::tun::Queue::open("exclusionvpn", yonik_nsfs::tun::Framing::Plain).unwrap();
+    ip(&["link", "set", "exclusionvpn", "up"]);
+    ip(&["-4", "addr", "add", "10.66.0.1/16", "dev", "exclusionvpn"]);
+
+    let journal_path = StartupJournal::new("local-exclusions");
+    let owner = StartupJournal::owner();
+    let (_keep, cancel) = Cancellation::new();
+    let read_topology = |mut cancel| async move {
+        crate::read_topology(&mut cancel, Duration::from_secs(3))
+            .await
+            .unwrap()
+    };
+    let baseline = read_topology(cancel.clone()).await;
+    let plan = SessionNetworkPlan::reserve(owner, &baseline).unwrap();
+    let networks: Vec<_> = plan.tun_prefixes().collect();
+    let exclusions = super::LocalExclusionPlan::compute(
+        &baseline,
+        crate::helper::LocalExclusions {
+            lan: true,
+            local_vpn: true,
+        },
+        &super::session_exclusions::Reserved {
+            networks: &networks,
+            endpoints: &[],
+        },
+    )
+    .unwrap();
+    let plan = plan
+        .with_throw_routes(&exclusions.throw_prefixes())
+        .unwrap()
+        .with_lan_dns(&baseline, &exclusions.lan_dns_prefixes())
+        .unwrap();
+    let mut journal = Journal::open(&journal_path.0, owner).unwrap();
+    let mut executor = TunExecutor::open(owner).unwrap();
+    let index = plan.configure(&mut executor, &mut journal).await.unwrap();
+    plan.capture(&mut executor, &mut journal, index)
+        .await
+        .unwrap();
+    let dns_rules = journal
+        .records()
+        .iter()
+        .filter(|record| matches!(record.resource(), Resource::TunRule { dns: Some(_), .. }))
+        .count();
+    assert_eq!(dns_rules, 2);
+    // Аварийное завершение: живой план потерян, остался только журнал.
+    drop(executor);
+    drop(journal);
+    drop(plan);
+    let mut journal = Journal::open(&journal_path.0, owner).unwrap();
+    super::cleanup_records(owner, &mut journal).await.unwrap();
+    assert!(journal.records().is_empty());
+    let after = read_topology(cancel.clone()).await;
+    assert!(crate::network::same_external_topology(&baseline, &after));
+    eprintln!("Исключения LAN и VPN сняты по журналу после переоткрытия");
 }
 
 #[tokio::test]

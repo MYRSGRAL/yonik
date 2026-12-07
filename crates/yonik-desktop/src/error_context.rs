@@ -140,6 +140,9 @@ pub enum Cause {
     HelperVpnConflict,
     HelperProxyRoute,
     HelperEngineRejected,
+    HelperLocalExclusionTooBroad,
+    HelperLocalExclusionOverlap,
+    HelperLocalExclusionLimit,
     HelperDenied,
     HelperCancelled,
     HelperBusy,
@@ -566,6 +569,21 @@ impl Cause {
                 Stage::HelperPrepare,
             ),
             Self::HelperEngineRejected => ("ENGINE_CONFIG", "engine_config", Stage::HelperPrepare),
+            Self::HelperLocalExclusionTooBroad => (
+                "SYSTEM_LOCAL_EXCLUSION_TOO_BROAD",
+                "system_local_exclusion_too_broad",
+                Stage::HelperPrepare,
+            ),
+            Self::HelperLocalExclusionOverlap => (
+                "SYSTEM_LOCAL_EXCLUSION_OVERLAP",
+                "system_local_exclusion_overlap",
+                Stage::HelperPrepare,
+            ),
+            Self::HelperLocalExclusionLimit => (
+                "SYSTEM_LOCAL_EXCLUSION_LIMIT",
+                "system_local_exclusion_limit",
+                Stage::HelperPrepare,
+            ),
             Self::HelperDenied => ("SYSTEM_DENIED", "system_denied", Stage::HelperRpc),
             Self::HelperCancelled => ("CANCELLED", "cancelled", Stage::HelperRpc),
             Self::HelperBusy => ("BUSY", "busy", Stage::HelperRpc),
@@ -705,6 +723,9 @@ mod tests {
             Cause::HelperVpnConflict,
             Cause::HelperProxyRoute,
             Cause::HelperEngineRejected,
+            Cause::HelperLocalExclusionTooBroad,
+            Cause::HelperLocalExclusionOverlap,
+            Cause::HelperLocalExclusionLimit,
             Cause::HelperProtocol,
         ] {
             let (_, key, stage) = cause.identity();

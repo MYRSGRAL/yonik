@@ -668,7 +668,25 @@ fn compile_protection(
         .find(|l| l.flags & IFF_LOOPBACK != 0)
         .ok_or(ServiceError::Unavailable)?
         .index;
-    let eligible: std::collections::BTreeSet<_> = topology
+    let eligible = physical_links(topology);
+    let controls: Vec<_> = eligible.iter().copied().collect();
+    let mut lan = Vec::new();
+    if allow_lan {
+        for route in on_link_lan_routes(topology, &eligible) {
+            let index = route.output_interface.ok_or(ServiceError::Unavailable)?;
+            let prefix = IpPrefix::new(route.destination.address, route.destination.length)
+                .map_err(unavailable)?;
+            lan.push(LanException::new(prefix, index).map_err(unavailable)?);
+        }
+    }
+    PublicBlockPolicy::new(loopback, None, vec![], lan, vec![], vec![])
+        .and_then(|p| p.with_link_control(controls))
+        .map_err(unavailable)
+}
+/// UP-линки с Ethernet-заголовком, кроме loopback и туннелей другого VPN:
+/// физические uplink, Wi-Fi, мосты и veth.
+pub(super) fn physical_links(topology: &crate::LinuxTopology) -> std::collections::BTreeSet<u32> {
+    topology
         .links
         .iter()
         .filter(|l| {
@@ -678,33 +696,27 @@ fn compile_protection(
                 && !matches!(l.kind.as_deref(), Some(b"tun" | b"wireguard"))
         })
         .map(|l| l.index)
-        .collect();
-    let controls: Vec<_> = eligible.iter().copied().collect();
-    let mut lan = Vec::new();
-    if allow_lan {
-        for route in &topology.routes {
-            let Some(index) = route.output_interface else {
-                continue;
-            };
-            if route.table == RT_TABLE_MAIN
-                && route.protocol == RTPROT_KERNEL
-                && route.kind == 1
-                && route.destination.length > 0
-                && route.gateway.is_none()
-                && route.multipath.is_empty()
-                && route.nexthop_id.is_none()
-                && (route.scope == RT_SCOPE_LINK || route.family == 10 && route.scope == 0)
-                && eligible.contains(&index)
-            {
-                let prefix = IpPrefix::new(route.destination.address, route.destination.length)
-                    .map_err(unavailable)?;
-                lan.push(LanException::new(prefix, index).map_err(unavailable)?);
-            }
-        }
-    }
-    PublicBlockPolicy::new(loopback, None, vec![], lan, vec![], vec![])
-        .and_then(|p| p.with_link_control(controls))
-        .map_err(unavailable)
+        .collect()
+}
+/// On-link сети LAN: маршруты ядра основной таблицы без шлюза через линки
+/// из `physical_links`. Blanket RFC1918 сюда не входит.
+pub(super) fn on_link_lan_routes<'a>(
+    topology: &'a crate::LinuxTopology,
+    eligible: &'a std::collections::BTreeSet<u32>,
+) -> impl Iterator<Item = &'a crate::LinuxRoute> + 'a {
+    topology.routes.iter().filter(|route| {
+        route.table == RT_TABLE_MAIN
+            && route.protocol == RTPROT_KERNEL
+            && route.kind == 1
+            && route.destination.length > 0
+            && route.gateway.is_none()
+            && route.multipath.is_empty()
+            && route.nexthop_id.is_none()
+            && (route.scope == RT_SCOPE_LINK || route.family == 10 && route.scope == 0)
+            && route
+                .output_interface
+                .is_some_and(|index| eligible.contains(&index))
+    })
 }
 impl ProtectionHost for SystemProtectionHost {
     type Artifact = GuardArtifact;

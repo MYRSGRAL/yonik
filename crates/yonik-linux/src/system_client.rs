@@ -23,7 +23,7 @@ const MAX_JSON: usize = 64 * 1024;
 const DBUS_START_REPLY_SUCCESS: u32 = 1;
 const DBUS_START_REPLY_ALREADY_RUNNING: u32 = 2;
 
-pub use crate::helper::UnsupportedReason;
+pub use crate::helper::{LocalExclusions, UnsupportedReason};
 
 struct FakeDnsProfile<'a> {
     domains: &'a [String],
@@ -733,27 +733,32 @@ impl SystemClient {
         deadline: Instant,
         cancel: Cancellation,
     ) -> Result<Prepared, ClientError> {
-        #[derive(serde::Serialize)]
-        struct Request<'a> {
-            version: u32,
-            mode: &'static str,
-            engine: &'static str,
-            kill_switch: bool,
-            server: &'a yonik_import::ServerIntent,
-            policy: &'a yonik_engine::policy_wire::SystemPolicy,
-        }
-        let request = serde_json::to_string(&Request {
-            version: 1,
-            mode: "system_profile_policy",
-            engine: match engine {
-                yonik_engine::Engine::Xray => "xray",
-                yonik_engine::Engine::SingBox => "sing-box",
-            },
-            kill_switch,
+        self.prepare_profile_policy_with_exclusions(
             server,
+            engine,
+            kill_switch,
             policy,
-        })
-        .map_err(|_| ClientError::InvalidRequest)?;
+            LocalExclusions::default(),
+            deadline,
+            cancel,
+        )
+        .await
+    }
+    /// То же с намерением исключить LAN и подсети других VPN из захвата TUN.
+    /// Поле уходит только при включённом исключении: helper без поддержки
+    /// исключений получает прежний запрос.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn prepare_profile_policy_with_exclusions(
+        &mut self,
+        server: &yonik_import::ServerIntent,
+        engine: yonik_engine::Engine,
+        kill_switch: bool,
+        policy: &yonik_engine::policy_wire::SystemPolicy,
+        exclusions: LocalExclusions,
+        deadline: Instant,
+        cancel: Cancellation,
+    ) -> Result<Prepared, ClientError> {
+        let request = profile_policy_request(server, engine, kill_switch, policy, exclusions)?;
         let reply: PreparedReply = decode(&self.call("Prepare", request, deadline, cancel).await?)?;
         version(reply.version)?;
         Ok(Prepared {
@@ -892,6 +897,39 @@ impl SystemClient {
 pub mod output;
 
 pub use output::PreparedOutput;
+
+pub(crate) fn profile_policy_request(
+    server: &yonik_import::ServerIntent,
+    engine: yonik_engine::Engine,
+    kill_switch: bool,
+    policy: &yonik_engine::policy_wire::SystemPolicy,
+    exclusions: LocalExclusions,
+) -> Result<String, ClientError> {
+    #[derive(serde::Serialize)]
+    struct Request<'a> {
+        version: u32,
+        mode: &'static str,
+        engine: &'static str,
+        kill_switch: bool,
+        server: &'a yonik_import::ServerIntent,
+        policy: &'a yonik_engine::policy_wire::SystemPolicy,
+        #[serde(skip_serializing_if = "LocalExclusions::is_empty")]
+        exclusions: LocalExclusions,
+    }
+    serde_json::to_string(&Request {
+        version: 1,
+        mode: "system_profile_policy",
+        engine: match engine {
+            yonik_engine::Engine::Xray => "xray",
+            yonik_engine::Engine::SingBox => "sing-box",
+        },
+        kill_switch,
+        server,
+        policy,
+        exclusions,
+    })
+    .map_err(|_| ClientError::InvalidRequest)
+}
 
 #[cfg(test)]
 mod error_reply_tests {

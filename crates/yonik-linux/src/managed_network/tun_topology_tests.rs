@@ -90,6 +90,7 @@ fn fixture() -> Fixture {
                 table: 1001,
                 mark: 47,
                 ipv6: true,
+                dns: None,
             },
         ),
     ] {

@@ -93,16 +93,37 @@ impl Action {
             return Err(TunError::Invalid);
         }
         let mut body = match self {
-            Self::Rule { rule, .. } => {
-                let mut value = vec![if rule.ipv6() { 10 } else { 2 }, 0, 0, 0, 0, 0, 0, 1];
-                value.extend_from_slice(&2_u32.to_ne_bytes()); // FIB_RULE_INVERT.
-                attribute(&mut value, 6, &rule.priority().to_ne_bytes());
-                attribute(&mut value, 10, &rule.mark().to_ne_bytes());
-                attribute(&mut value, 15, &rule.table().to_ne_bytes());
-                attribute(&mut value, 16, &u32::MAX.to_ne_bytes());
-                attribute(&mut value, 21, &[253]);
-                value
-            }
+            Self::Rule { rule, .. } => match rule.lan_dns_selector() {
+                None => {
+                    let mut value = vec![if rule.ipv6() { 10 } else { 2 }, 0, 0, 0, 0, 0, 0, 1];
+                    value.extend_from_slice(&2_u32.to_ne_bytes()); // FIB_RULE_INVERT.
+                    attribute(&mut value, 6, &rule.priority().to_ne_bytes());
+                    attribute(&mut value, 10, &rule.mark().to_ne_bytes());
+                    attribute(&mut value, 15, &rule.table().to_ne_bytes());
+                    attribute(&mut value, 16, &u32::MAX.to_ne_bytes());
+                    attribute(&mut value, 21, &[253]);
+                    value
+                }
+                Some(selector) => {
+                    let family = if rule.ipv6() { 10 } else { 2 };
+                    let mut value = vec![family, selector.prefix_len(), 0, 0, 0, 0, 0, 1];
+                    value.extend_from_slice(&0_u32.to_ne_bytes());
+                    let port = super::rule::LAN_DNS_PORT.to_ne_bytes();
+                    let mut port_range = [0; 4];
+                    port_range[..2].copy_from_slice(&port);
+                    port_range[2..].copy_from_slice(&port);
+                    attribute(&mut value, 1, &address_bytes(selector.destination())); // FRA_DST.
+                    attribute(&mut value, 6, &rule.priority().to_ne_bytes()); // FRA_PRIORITY.
+                    // Метка 0 под маской worker: правило не трогает сокеты worker.
+                    attribute(&mut value, 10, &0_u32.to_ne_bytes()); // FRA_FWMARK.
+                    attribute(&mut value, 15, &rule.table().to_ne_bytes()); // FRA_TABLE.
+                    attribute(&mut value, 16, &rule.mark().to_ne_bytes()); // FRA_FWMASK.
+                    attribute(&mut value, 21, &[253]); // FRA_PROTOCOL.
+                    attribute(&mut value, 22, &[selector.ip_protocol()]); // FRA_IP_PROTO.
+                    attribute(&mut value, 24, &port_range); // FRA_DPORT_RANGE.
+                    value
+                }
+            },
             Self::ResolverRule { rule, .. } => {
                 if rule.mark() == 0 {
                     return Err(TunError::Invalid);
@@ -473,6 +494,55 @@ mod tests {
                 attribute(&mut expected, kind, &value.to_ne_bytes());
             }
             attribute(&mut expected, 21, &[253]);
+            assert_eq!(&add[16..], expected);
+        }
+    }
+    #[test]
+    fn lan_dns_rule_wire_image_has_no_invert_and_masks_worker_mark() {
+        for (destination, length, family, bytes, protocol, number) in [
+            (
+                "192.168.1.0",
+                24,
+                2,
+                vec![192, 168, 1, 0],
+                crate::TransportProtocol::Udp,
+                17,
+            ),
+            (
+                "2001:db8:1::",
+                64,
+                10,
+                vec![0x20, 0x01, 0x0d, 0xb8, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                crate::TransportProtocol::Tcp,
+                6,
+            ),
+        ] {
+            let rule = TunRule::lan_dns(
+                10001,
+                1001,
+                47,
+                destination.parse().unwrap(),
+                length,
+                protocol,
+            )
+            .unwrap();
+            let add = Action::Rule { rule, add: true }.request(3, 5).unwrap();
+            let delete = Action::Rule { rule, add: false }.request(3, 5).unwrap();
+            assert_eq!(value_u16(&add[4..6]), Ok(32));
+            assert_eq!(value_u16(&add[6..8]), Ok(0x605));
+            assert_eq!(value_u16(&delete[4..6]), Ok(33));
+            assert_eq!(&add[16..], &delete[16..]);
+            let mut expected = vec![family, length, 0, 0, 0, 0, 0, 1];
+            // Без FIB_RULE_INVERT: инверсия отменила бы все селекторы сразу.
+            expected.extend_from_slice(&0_u32.to_ne_bytes());
+            attribute(&mut expected, 1, &bytes);
+            attribute(&mut expected, 6, &10001_u32.to_ne_bytes());
+            attribute(&mut expected, 10, &0_u32.to_ne_bytes());
+            attribute(&mut expected, 15, &1001_u32.to_ne_bytes());
+            attribute(&mut expected, 16, &47_u32.to_ne_bytes());
+            attribute(&mut expected, 21, &[253]);
+            attribute(&mut expected, 22, &[number]);
+            attribute(&mut expected, 24, &53_u16.to_ne_bytes().repeat(2));
             assert_eq!(&add[16..], expected);
         }
     }

@@ -130,6 +130,11 @@ impl BootstrapAddress {
             .filter(|&ip| valid_proxy_ip(ip))
     }
 
+    /// Адреса DNS-серверов `resolv.conf`, к которым helper обращался по uplink.
+    pub(super) fn resolver_peers(&self) -> impl Iterator<Item = IpAddr> + '_ {
+        self.routes.iter().map(|route| route.peer)
+    }
+
     pub(super) fn check_fresh(&self) -> Result<(), ServiceError> {
         if fresh(
             self.answers.valid_until(),
@@ -348,6 +353,7 @@ async fn capture_stub_peer(
 }
 
 struct BoundRoute {
+    peer: IpAddr,
     kernel: KernelRoute,
     capture: RouteCapture,
     index: NonZeroU32,
@@ -370,6 +376,7 @@ impl BoundRoute {
             .map_err(|error| error.with_reason(UnsupportedReason::DnsRoute))?;
         let index = resolver_link(baseline, index)?;
         Ok(Self {
+            peer: peer.ip(),
             kernel,
             capture,
             index,

@@ -290,3 +290,72 @@ async fn план_tun_устанавливает_и_снимает_точные_
     let after = read_topology(&mut cancel, timeout).await.unwrap();
     assert!(crate::network::same_external_topology(&baseline, &after));
 }
+
+#[test]
+fn правила_lan_dns_ниже_окна_резолвера_в_отдельной_таблице() {
+    let mut topology = baseline();
+    let candidate = || SessionNetworkPlan::candidate(owner(), [1; 24]).unwrap();
+    let lan: [(IpAddr, u8); 3] = [
+        ("192.168.1.0".parse().unwrap(), 24),
+        ("2001:db8:1::".parse().unwrap(), 64),
+        ("192.168.1.0".parse().unwrap(), 24),
+    ];
+    let plain = candidate();
+    assert_eq!(plain.configured_count(), 5);
+    assert!(plain.lan_dns_routes().unwrap().is_empty());
+    let plan = candidate()
+        .with_throw_routes(&lan)
+        .unwrap()
+        .with_lan_dns(&topology, &lan)
+        .unwrap();
+    assert_ne!(plan.lan_dns_table, plan.table);
+    // Две таблицы по умолчанию, по правилу TCP и UDP на каждый префикс.
+    assert_eq!(plan.lan_dns_rules.len(), 4);
+    assert_eq!(plan.configured_count(), 5 + 2 + 2);
+    assert_eq!(plan.captured_count(), 9 + 2 + 4);
+    let first = plan.priority - 1 - MAX_RESOLVER_RULES as u32;
+    for (offset, rule) in plan.lan_dns_rules.iter().enumerate() {
+        assert_eq!(rule.priority(), first - offset as u32);
+        assert_eq!(rule.table(), plan.lan_dns_table);
+        assert_eq!(rule.mark(), plan.mark);
+        assert!(rule.lan_dns_selector().is_some());
+    }
+    let resources = plan.resources(7);
+    assert_eq!(resources.len(), plan.captured_count());
+    let mut ids: Vec<_> = resources.iter().map(|(id, _)| *id).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), resources.len());
+    assert!(
+        resources
+            .iter()
+            .filter(|(id, _)| (FIRST_LAN_DNS_ROUTE..=LAST_LAN_DNS_RULE).contains(id))
+            .count()
+            == 6
+    );
+
+    let too_many: Vec<(IpAddr, u8)> = (0..=MAX_LAN_DNS_PREFIXES as u8)
+        .map(|octet| (IpAddr::V4(Ipv4Addr::new(192, 168, octet, 0)), 24))
+        .collect();
+    assert!(matches!(
+        candidate().with_lan_dns(&topology, &too_many),
+        Err(TunError::Invalid)
+    ));
+    // Префикс, пересекающий собственный TUN, — ошибка плана.
+    let own = (plan.addresses[0].address(), 32);
+    assert!(matches!(
+        candidate().with_lan_dns(&topology, &[own]),
+        Err(TunError::Invalid)
+    ));
+    // Чужое правило внутри окна ниже захвата.
+    topology.rules.push(test_rule(254, Some(first - 1)));
+    assert!(matches!(
+        candidate().with_lan_dns(&topology, &lan),
+        Err(TunError::Foreign)
+    ));
+    assert!(candidate().with_lan_dns(&topology, &[]).is_ok());
+    // Таблица LAN DNS тоже должна быть свободна.
+    let mut topology = baseline();
+    topology.rules.push(test_rule(plan.lan_dns_table, None));
+    assert!(!candidate().available(&topology));
+}
