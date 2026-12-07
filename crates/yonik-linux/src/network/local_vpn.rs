@@ -24,23 +24,37 @@ pub async fn local_vpn_split_cidrs(
     Ok(cidrs)
 }
 
+/// Для Local выбор DIRECT оставляет маршрут ядру, поэтому префикс через
+/// несколько VPN-линков остаётся DIRECT, как и до появления `split_routes`.
 fn split_cidrs(
     links: &[LinuxLink],
     routes: &[LinuxRoute],
 ) -> Result<Vec<IpPrefix>, NetworkReadError> {
-    Ok(split_routes(links, routes)?
-        .into_iter()
-        .map(|(prefix, _)| prefix)
+    Ok(vpn_prefixes(links, routes)?
+        .into_keys()
+        .map(|(address, length)| IpPrefix { address, length })
         .collect())
 }
 
 /// Однозначные подсети UP-линков WireGuard и tun (кроме собственных `tofu*`)
 /// из основной таблицы вместе с индексом линка. Префикс, доступный через
-/// разные линки, неоднозначен и в результат не входит.
+/// разные линки, неоднозначен и в результат не входит: helper привязывает
+/// исключение к одному интерфейсу.
 pub(crate) fn split_routes(
     links: &[LinuxLink],
     routes: &[LinuxRoute],
 ) -> Result<Vec<(IpPrefix, u32)>, NetworkReadError> {
+    Ok(vpn_prefixes(links, routes)?
+        .into_iter()
+        .filter_map(|((address, length), index)| Some((IpPrefix { address, length }, index?)))
+        .collect())
+}
+
+/// Подсети VPN-линков и их линк; `None` — префикс есть на нескольких линках.
+fn vpn_prefixes(
+    links: &[LinuxLink],
+    routes: &[LinuxRoute],
+) -> Result<BTreeMap<(IpAddr, u8), Option<u32>>, NetworkReadError> {
     let vpn_indices: BTreeSet<_> = links
         .iter()
         .filter(|link| {
@@ -70,24 +84,21 @@ pub(crate) fn split_routes(
                 .is_some_and(|index| vpn_indices.contains(&index))
     };
     let mut prefixes = BTreeMap::new();
-    let mut ambiguous = BTreeSet::new();
     for route in main_routes().filter(|route| eligible(route)) {
-        let key = (route.destination.address, route.destination.length);
         let Some(index) = route.output_interface else {
             continue;
         };
-        if prefixes
-            .insert(key, index)
-            .is_some_and(|known| known != index)
-        {
-            ambiguous.insert(key);
-        }
-    }
-    for key in ambiguous {
-        prefixes.remove(&key);
+        prefixes
+            .entry((route.destination.address, route.destination.length))
+            .and_modify(|known: &mut Option<u32>| {
+                if *known != Some(index) {
+                    *known = None;
+                }
+            })
+            .or_insert(Some(index));
     }
     if prefixes.is_empty() {
-        return Ok(Vec::new());
+        return Ok(prefixes);
     }
     // Одно совпадение префикса в ядре маршрутизации означает DIRECT для всего CIDR.
     // Маршрут другого типа на этом или более узком CIDR делает его неоднозначным.
@@ -99,10 +110,7 @@ pub(crate) fn split_routes(
     if prefixes.len() > MAX_SPLIT_PREFIXES {
         return Err(NetworkReadError::Limit);
     }
-    Ok(prefixes
-        .into_iter()
-        .map(|((address, length), index)| (IpPrefix { address, length }, index))
-        .collect())
+    Ok(prefixes)
 }
 
 fn network_address(address: IpAddr, length: u8) -> IpAddr {
@@ -243,6 +251,20 @@ mod tests {
                 },
                 2
             )]
+        );
+        // Local оставляет выбор пути ядру: такой префикс по-прежнему DIRECT.
+        assert_eq!(
+            split_cidrs(&links, &routes).unwrap(),
+            [
+                IpPrefix {
+                    address: "10.20.0.0".parse().unwrap(),
+                    length: 16
+                },
+                IpPrefix {
+                    address: "10.21.0.0".parse().unwrap(),
+                    length: 16
+                },
+            ]
         );
     }
 }
