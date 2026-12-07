@@ -976,3 +976,243 @@ async fn output_cancel_after_send_is_one_shot_and_foreign_prepared_is_stale() {
     assert!(drain.is_none());
     assert_eq!(effects.load(Ordering::SeqCst), 1);
 }
+
+/// Что приватная шина запускает по `.service` для имени helper.
+enum Activation {
+    /// Нет `.service`: шина отвечает `ServiceUnknown`.
+    Absent,
+    /// Повторный запуск этого тестового бинарника как fake helper.
+    FakeHelper,
+    /// Произвольная команда, которая имя не занимает.
+    Exec(&'static str),
+}
+
+/// Приватная шина с собственным `servicedir`, как system bus с activation-файлом.
+struct ActivationBus {
+    bus: Bus,
+    dir: std::path::PathBuf,
+}
+impl ActivationBus {
+    fn new(activation: Activation) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "yonik-activation-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let services = dir.join("services");
+        std::fs::create_dir_all(&services).unwrap();
+        let exec = match activation {
+            Activation::Absent => None,
+            Activation::FakeHelper => Some(format!(
+                "/usr/bin/env YONIK_FAKE_HELPER={} {} activated_fake_helper --exact --ignored --nocapture",
+                dir.display(),
+                std::env::current_exe().unwrap().display()
+            )),
+            Activation::Exec(command) => Some(command.to_owned()),
+        };
+        if let Some(exec) = exec {
+            // dbus-daemon разбирает Exec как shell-строку; пути без спецсимволов.
+            assert!(
+                !exec.contains(['"', '\'', '\\', '\n', '$', '%']),
+                "Exec без кавычек и экранирования: {exec}"
+            );
+            std::fs::write(
+                services.join(format!("{SERVICE_NAME}.service")),
+                format!("[D-BUS Service]\nName={SERVICE_NAME}\nExec={exec}\n"),
+            )
+            .unwrap();
+        }
+        let config = dir.join("bus.conf");
+        std::fs::write(
+            &config,
+            format!(
+                r#"<busconfig><type>session</type><listen>unix:tmpdir=/tmp</listen><auth>EXTERNAL</auth><servicedir>{}</servicedir><policy context="default"><allow send_destination="*"/><allow receive_sender="*"/><allow own="*"/></policy></busconfig>"#,
+                services.display()
+            ),
+        )
+        .unwrap();
+        let mut child = std::process::Command::new("dbus-daemon")
+            .arg("--config-file")
+            .arg(&config)
+            .args(["--nofork", "--nopidfile", "--print-address=1"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut address = String::new();
+        stdout.read_line(&mut address).unwrap();
+        // Активированные процессы наследуют stdout шины: закрытый pipe уронил бы
+        // их на первой записи, поэтому вывод дочитывается до закрытия шины.
+        std::thread::spawn(move || std::io::copy(&mut stdout, &mut std::io::sink()));
+        Self {
+            bus: Bus(child, address.trim().into()),
+            dir,
+        }
+    }
+    /// Появление файла завершает активированный fake helper.
+    fn exit_marker(&self) -> std::path::PathBuf {
+        self.dir.join("exit")
+    }
+    async fn owner(&self, connection: &zbus::Connection) -> String {
+        zbus::fdo::DBusProxy::new(connection)
+            .await
+            .unwrap()
+            .get_name_owner(zbus::names::BusName::try_from(SERVICE_NAME).unwrap())
+            .await
+            .unwrap()
+            .to_string()
+    }
+}
+impl Drop for ActivationBus {
+    fn drop(&mut self) {
+        // Шина останавливается раньше удаления каталога с её конфигом;
+        // удалённый каталог завершает и fake helper.
+        let _ = self.bus.0.kill();
+        let _ = self.bus.0.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Бюджет с запасом на запуск процесса: холодная активация в CI не мгновенна.
+fn activation_deadline() -> Instant {
+    Instant::now() + Duration::from_secs(10)
+}
+
+/// Fake helper для тестов активации: его запускает dbus-daemon по `.service`.
+#[tokio::test]
+#[ignore = "запускается только D-Bus-активацией из тестов этого файла"]
+async fn activated_fake_helper() {
+    let Some(dir) = std::env::var_os("YONIK_FAKE_HELPER") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    let address = std::env::var("DBUS_STARTER_ADDRESS").unwrap();
+    let connection = zbus::connection::Builder::address(address.as_str())
+        .unwrap()
+        .serve_at(
+            SERVICE_PATH,
+            Server {
+                system_tun: true,
+                response: Arc::new(Mutex::new(
+                    "{\"version\":1,\"state\":\"verified_rules\"}".into(),
+                )),
+                effects: Arc::new(AtomicUsize::new(0)),
+            },
+        )
+        .unwrap()
+        .name(SERVICE_NAME)
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    let exit = dir.join("exit");
+    // Ограниченное время жизни: упавший тест не оставляет процесс надолго.
+    let limit = Instant::now() + Duration::from_secs(30);
+    while dir.exists() && !exit.exists() && Instant::now() < limit {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop(connection);
+}
+
+#[tokio::test]
+async fn cold_start_activates_helper_and_keeps_owner_fence() {
+    let bus = ActivationBus::new(Activation::FakeHelper);
+    let observer = bus.bus.connect().await;
+    let (_keep, cancel) = Cancellation::new();
+    let mut client = SystemClient::on_connection(
+        bus.bus.connect().await,
+        activation_deadline(),
+        cancel.clone(),
+    )
+    .await
+    .unwrap();
+    // Сигнал захвата имени при активации не должен закрыть fence.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!client.owner_lost());
+    assert_eq!(
+        client.state(deadline(), cancel.clone()).await.unwrap(),
+        State::VerifiedRules
+    );
+    let first = bus.owner(&observer).await;
+
+    std::fs::write(bus.exit_marker(), b"").unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !client.owner_lost() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        client.state(deadline(), cancel.clone()).await,
+        Err(ClientError::OwnerLost)
+    );
+
+    std::fs::remove_file(bus.exit_marker()).unwrap();
+    let mut fresh = SystemClient::on_connection(
+        bus.bus.connect().await,
+        activation_deadline(),
+        cancel.clone(),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!fresh.owner_lost());
+    assert_eq!(
+        fresh.state(deadline(), cancel).await.unwrap(),
+        State::VerifiedRules
+    );
+    assert_ne!(bus.owner(&observer).await, first);
+}
+
+#[tokio::test]
+async fn no_owner_without_service_file_is_unavailable_before_deadline() {
+    let bus = ActivationBus::new(Activation::Absent);
+    let (_keep, cancel) = Cancellation::new();
+    let started = Instant::now();
+    let result =
+        SystemClient::on_connection(bus.bus.connect().await, activation_deadline(), cancel).await;
+    assert_eq!(result.err(), Some(ClientError::Unavailable));
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[tokio::test]
+async fn activation_failure_is_unavailable() {
+    let bus = ActivationBus::new(Activation::Exec("/bin/false"));
+    let (_keep, cancel) = Cancellation::new();
+    let started = Instant::now();
+    let result =
+        SystemClient::on_connection(bus.bus.connect().await, activation_deadline(), cancel).await;
+    assert_eq!(result.err(), Some(ClientError::Unavailable));
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[tokio::test]
+async fn activation_respects_deadline_and_cancel() {
+    let bus = ActivationBus::new(Activation::Exec("/bin/sleep 10"));
+    let (_keep, cancel) = Cancellation::new();
+    let started = Instant::now();
+    let result = SystemClient::on_connection(
+        bus.bus.connect().await,
+        Instant::now() + Duration::from_millis(300),
+        cancel,
+    )
+    .await;
+    assert_eq!(result.err(), Some(ClientError::Deadline));
+    assert!(started.elapsed() < Duration::from_secs(2));
+
+    let (stop, cancelled) = Cancellation::new();
+    let connection = bus.bus.connect().await;
+    let started = Instant::now();
+    let trigger = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        stop.send(true).unwrap();
+    };
+    let (result, _) = tokio::join!(
+        SystemClient::on_connection(connection, activation_deadline(), cancelled),
+        trigger
+    );
+    assert_eq!(result.err(), Some(ClientError::Cancelled));
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
