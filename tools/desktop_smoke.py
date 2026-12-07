@@ -23,6 +23,10 @@ LOG = logging.getLogger("desktop-smoke")
 TRAY_STATES = frozenset(
     {"connected", "attention", "error", "pending", "unknown", "disconnected"}
 )
+# Причины карточки «Сеть заблокирована» (`network_lock`, ADR-018): ключи каталога.
+NETWORK_LOCKS = frozenset(
+    {"network_locked", "network_lock_connection_lost", "network_unlock_failed"}
+)
 
 
 def validate_trace_metadata(events: list[dict[str, Any]]) -> None:
@@ -48,13 +52,20 @@ def validate_trace_metadata(events: list[dict[str, Any]]) -> None:
         "window_visible",
         "tray_available",
         "tray_state",
+        "network_lock",
+        "system_busy",
     }
     if any(set(event) - allowed for event in events):
         raise RuntimeError("Trace содержит поля вне разрешённых metadata")
     for event in events:
-        for key in ("window_visible", "tray_available"):
+        for key in ("window_visible", "tray_available", "system_busy"):
             if key in event and type(event[key]) is not bool:
                 raise RuntimeError("Lifecycle metadata должны быть булевыми")
+        lock = event.get("network_lock")
+        if lock is not None and (
+            not isinstance(lock, str) or lock not in NETWORK_LOCKS
+        ):
+            raise RuntimeError("network_lock вне перечня причин блокировки")
         state = event.get("tray_state", "disconnected")
         if not isinstance(state, str) or state not in TRAY_STATES:
             raise RuntimeError("tray_state вне перечня состояний трея")

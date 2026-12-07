@@ -16,7 +16,7 @@ class DesktopTraceTests(unittest.TestCase):
         smoke.validate_trace_metadata(
             [{"closed": False, "window_visible": True, "tray_available": False}]
         )
-        for key in ("window_visible", "tray_available"):
+        for key in ("window_visible", "tray_available", "system_busy"):
             for value in ("secret", 1, None, {}):
                 with (
                     self.subTest(key=key, value=value),
@@ -36,6 +36,14 @@ class DesktopTraceTests(unittest.TestCase):
         for value in ("Connected", "Limited", "Подключено", None, 1, {}):
             with self.subTest(value=value), self.assertRaises(RuntimeError):
                 smoke.validate_trace_metadata([{"tray_state": value}])
+
+    def test_trace_accepts_only_known_network_locks(self) -> None:
+        for lock in (None, *sorted(smoke.NETWORK_LOCKS)):
+            with self.subTest(lock=lock):
+                smoke.validate_trace_metadata([{"network_lock": lock}])
+        for value in ("Сеть заблокирована", "secret", 1, {}):
+            with self.subTest(value=value), self.assertRaises(RuntimeError):
+                smoke.validate_trace_metadata([{"network_lock": value}])
 
     def test_trace_is_bounded_and_ignores_incomplete_last_record(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

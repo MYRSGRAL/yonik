@@ -153,8 +153,10 @@ and verified its rules; internet access is not checked separately. TCP in
 
 Language, login startup and the autoconnect target persist in preferences.
 Preserve the original preferences file on read/write errors and resolve
-permissions/access instead of deleting it. Routing rules apply when connecting;
-**Apply to network** reconnects the active session with the current draft.
+permissions/access instead of deleting it. Routing rules apply when connecting:
+**Apply to network** connects with the current draft. It does not change an
+active session: to apply new rules, **Disconnect** (this restores the regular
+network) and connect again.
 
 The routing draft supports destination `tcp`/`udp` and ports 1–65535
 (for example `443,8000-8080`, up to 16 ranges per rule). These are destination
@@ -177,11 +179,22 @@ binary there. Normal launches stay visible; hidden launch requires a registered
 tray, otherwise the window appears.
 
 Closing the window with a working tray can hide it and leave the session running.
-Choose **Quit** in the tray for full exit and wait for shutdown. Relaunching with
+Choose **Quit and Disconnect** in the tray for full exit and wait for shutdown. Relaunching with
 the same data-dir restores the existing instance. If the outcome of Stop is
 unknown, repeat Stop if offered and retain a sanitized error description.
-"Network recovery required" means the network lock remains: remove it in
-**Settings → Connection**. Do not flush network state manually.
+
+**Disconnect** (in the window and the tray) and **Quit and Disconnect** stop the
+tunnel and remove the network block: afterwards the internet works as without the
+VPN. If the connection drops on its own (the engine crashed, the network changed,
+the helper restarted, the computer slept), the network stays blocked so that
+traffic does not bypass the VPN. The main screen then shows "Network blocked"
+with the reason: press **Connect** or **Unblock network** (the same action is in
+**Settings → Connection** and in the tray **Disconnect** item). Switching the
+server or routing while connecting cancels the connection the same way as
+**Disconnect**. If the block cannot be removed on quit, the application stays
+open and shows its window; quitting again leaves the network blocked: on the
+next launch the application shows "Network blocked" right away, remove the
+block there. Do not flush network state manually.
 
 Diagnostics offers a sanitized export and bounded rotating disk logs. Check
 the exported contents before sharing; software checks do not establish physical
