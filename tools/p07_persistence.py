@@ -101,6 +101,7 @@ def gui_campaign(
         return [
             button("settingsButton", when=dict(when, ephemeral=False)),
             button("settingsRoutingButton"),
+            button("routingAdvancedToggle"),
         ]
 
     def exit_step(policy: dict, revision: int, **extra: object) -> dict:

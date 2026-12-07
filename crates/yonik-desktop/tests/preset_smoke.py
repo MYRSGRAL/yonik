@@ -44,6 +44,8 @@ def run(binary: Path, output: Path, *, unavailable: bool = False) -> None:
     steps = [
         ui("click", "settingsButton", when={"ready": True}),
         ui("click", "settingsRoutingButton"),
+        ui("click", "routingAdvancedToggle"),
+        ui("click", "routingListsTab"),
         ui("click", "presetConfigure"),
         ui("text", "presetVersion", value="fixture-v1"),
         ui("text", "presetDomainsURL", value=address + "/domains"),

@@ -278,7 +278,10 @@ def run(binary: Path, output: Path, scenario: str) -> None:
                     ui("click", "homeButton", when={"system_tun_available": True, "system_busy": False}),
                     ui("click", "settingsRoutingButton"),
                     {"command": {"command": "routing_default", "expected_revision": 0, "request_id": 91, "action": "block"}},
-                    ui("click", "routingApplyButton", when={"routing_revision": 1}, expect={"routingApplyButton": {"enabled": True}}),
+                    # «Применить к сети» снята: правила действуют при подключении.
+                    ui("click", "homeButton", when={"routing_revision": 1}),
+                    ui("click", "homeButton"),
+                    ui("click", "mainConnectButton", when={"can_connect": True}),
                 ]
             if scenario in ("cancel", "applycancel", "stale", "policy-edit", "shutdown"):
                 steps += [

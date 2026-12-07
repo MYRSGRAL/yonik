@@ -234,7 +234,7 @@ SCOPED_TECHNICAL = frozenset(
         "dns_witness_missing",
         "dns_missing",
         "evaluation_rejected",
-        "vpn_topology_required",
+        "helper_exclusion",
         "xray",
         "startupTab",
         "updatesTab",

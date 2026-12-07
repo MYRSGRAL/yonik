@@ -220,37 +220,86 @@ def script(url: str, width: int, height: int) -> list[dict[str, object]]:
         expect={"profileSelect_1": {"highlighted": True}},
         capture="selected-server.png",
     )
-    # Обход через локальный VPN системное подключение пока не поддерживает:
-    # главный экран называет причину, кнопка ведёт к пресетам маршрутизации,
-    # выключение пункта снимает запрет.
-    click("settingsButton")
-    click("settingsRoutingButton")
-    click("routingListsTab")
-    click("routingLocalVpnDirect", expect={"routingLocalVpnDirect": {"checked": False}})
-    blocked = {"code": "routing_local_vpn_system", "target": "routing_presets"}
+    # Новая установка: «По правилам» с RU Direct и исключениями. Строка режима
+    # на главном экране ведёт в раздел; режим и исключения меняются одной
+    # командой, «Свои правила» свёрнуты и не удаляются в «Всё через VPN».
+    rules_chip = {"text": {"contains": "По правилам · РФ напрямую"}}
+    click(
+        "mainRoutingChip",
+        when={"routing_mode": "rules", "routing_ru_direct": True},
+        expect={"mainRoutingChip": {"visible": True, **rules_chip}},
+    )
+    settings_origin, page, settings_section = 0, 2, "settingsRoutingButton"
+    click(
+        "routingModeAll",
+        expect={
+            "window": {"page": 2, "settingsSection": "routing"},
+            "routingModeRules": {"highlighted": True},
+            "routingRuDirect": {"checked": True, "enabled": True},
+            "routingLanDirect": {"checked": True},
+            "routingLocalVpnDirect": {"checked": True},
+            "routingAdvanced": {"visible": False},
+        },
+        capture="routing-simple.png",
+    )
+    click(
+        "routingAdvancedToggle",
+        when={"routing_mode": "all", "routing_revision": 1},
+        expect={
+            "routingModeAll": {"highlighted": True},
+            "routingRuDirect": {"checked": True, "enabled": False},
+        },
+    )
+    click(
+        "routingLanDirect",
+        expect={
+            "routingAdvanced": {"visible": True},
+            "routingAdvancedModeBanner": {"visible": True},
+        },
+        capture="routing-advanced.png",
+    )
+    click(
+        "routingModeRules",
+        when={"routing_lan_direct": False, "routing_revision": 2},
+        expect={"routingLanDirect": {"checked": False}},
+    )
+    # Правило по программе требует атрибуции, которую helper не совмещает с
+    # исключениями: главный экран называет причину, кнопка ведёт к своим
+    # правилам, удаление правила снимает запрет.
+    click(
+        "routingEditorTab",
+        when={"routing_mode": "rules", "routing_revision": 3},
+        expect={"routingAdvancedModeBanner": {"visible": False}},
+    )
+    steps.append(ui("text", "routingExecutable", value="/usr/bin/fixture-app"))
+    click("routingSaveRule")
+    blocked = {"code": "routing_exclusions_app_rules", "target": "routing_rules"}
     navigate(0, when={"connect_blocker": blocked, "can_connect": False})
     check(
         {
             "mainConnectBlockerAction": {"visible": True},
             "mainErrorLabel": {
                 "text": {
-                    "contains": "пока не работает с системным подключением. Выключите пункт в «Маршрутизация → Пресеты»."
+                    "contains": "Правила по приложениям пока нельзя совмещать с исключениями"
                 }
             },
+            "mainRoutingChip": rules_chip,
         },
         capture="connect-blocker.png",
     )
     click("mainConnectBlockerAction")
     settings_origin, page, settings_section = 0, 2, "settingsRoutingButton"
-    check(
-        {
+    click(
+        "routingDelete1",
+        expect={
             "window": {"page": 2, "settingsSection": "routing"},
-            "routingLocalVpnDirect": {"visible": True, "checked": True},
-            "routingLocalVpnSystemWarning": {"visible": True},
-        }
+            "routingAdvanced": {"visible": True},
+            "routingRuleTitle1": {"visible": True},
+        },
     )
-    click("routingLocalVpnDirect")
-    navigate(0, when={"connect_blocker": None, "can_connect": True})
+    navigate(
+        0, when={"connect_blocker": None, "can_connect": True, "routing_revision": 5}
+    )
     check({"mainConnectBlockerAction": {"visible": False}})
     click(
         "mainConnectButton",
