@@ -29,7 +29,8 @@ ID правила маршрутизации, `target` — раздел, где 
 `servers`, `routing_rules`, `routing_presets` или `connection`. Временные
 причины (`busy`, `helper_busy`, `review_required`) не имеют `target` и исчезают
 сами. Backend выводит причины в порядке: временные, выбор профиля,
-маршрутизация, ядро и Fake DNS. `can_connect == (connect_blocker == null)`;
+маршрутизация, ядро и Fake DNS. Сломанные правила дают `routing_invalid` раньше недоступного пресета.
+`can_connect == (connect_blocker == null)` в каждом снимке;
 то же вычисление выполняется в начале команды `connect`, автоподключения и
 `routing_apply` (после сверки ревизий), поэтому отказ возвращает тот же `code`.
 

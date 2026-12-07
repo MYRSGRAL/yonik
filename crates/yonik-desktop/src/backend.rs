@@ -2765,17 +2765,21 @@ impl Actor {
             // пользовательские правила к нему не применяются и не блокируют.
             return None;
         }
-        if state.connection_mode == ConnectionMode::System {
-            if self.local_only_routing() {
-                return Some(ConnectBlocker::RoutingLocalVpnSystem);
-            }
-            if !state.system_preset_ready() {
-                return Some(ConnectBlocker::RoutingPresetUnavailable);
-            }
+        if state.connection_mode == ConnectionMode::System && self.local_only_routing() {
+            return Some(ConnectBlocker::RoutingLocalVpnSystem);
         }
-        let Ok(policy) = state.routing.base_policy() else {
-            return Some(ConnectBlocker::RoutingInvalid);
+        // Базовая политика проверяется до пресета: разрешение пресета строится
+        // поверх неё, и при сломанных правилах кеш пресета пуст, хотя чинить
+        // нужно правила. `invalid_input` у base_policy — только битая ссылка на
+        // снимок RU Direct, то есть проблема пресета.
+        let policy = match state.routing.base_policy() {
+            Ok(policy) => policy,
+            Err("invalid_input") => return Some(ConnectBlocker::RoutingPresetUnavailable),
+            Err(_) => return Some(ConnectBlocker::RoutingInvalid),
         };
+        if state.connection_mode == ConnectionMode::System && !state.system_preset_ready() {
+            return Some(ConnectBlocker::RoutingPresetUnavailable);
+        }
         if let Some(rule_id) = unsupported_connect_policy(&policy, state.connection_mode) {
             return Some(ConnectBlocker::RoutingRuleUnsupported { rule_id });
         }
@@ -7821,6 +7825,43 @@ mod routing_regressions {
         check(&mut actor, Some(ConnectBlocker::RoutingPresetUnavailable));
         actor.state.connection_mode = ConnectionMode::Local;
         check(&mut actor, None);
+        // Сломанные правила при включённом встроенном RU Direct — причина в
+        // правилах, а не в пресете, хотя кеш пресета из-за них пуст.
+        // Кеш сбрасывается, как при замене черновика командой.
+        actor.state.connection_mode = ConnectionMode::System;
+        let builtin = crate::editor::Draft {
+            ru_direct: Some(crate::editor::PresetReference {
+                snapshot: presets::BUILTIN_SNAPSHOT.into(),
+                enabled: true,
+            }),
+            ..crate::editor::Draft::default()
+        };
+        actor.state.routing = crate::editor::Draft {
+            version: 0,
+            ..builtin.clone()
+        };
+        actor.state.routing_preset = None;
+        check(&mut actor, Some(ConnectBlocker::RoutingInvalid));
+        assert!(
+            !actor.state.system_preset_ready(),
+            "пресет поверх сломанных правил не разрешается"
+        );
+        actor.state.routing = builtin;
+        actor.state.routing_preset = None;
+        check(&mut actor, None);
+        // Битая ссылка на снимок RU Direct — причина в пресете в обоих режимах.
+        actor.state.routing = crate::editor::Draft {
+            ru_direct: Some(crate::editor::PresetReference {
+                snapshot: "not-a-snapshot".into(),
+                enabled: true,
+            }),
+            ..crate::editor::Draft::default()
+        };
+        for mode in [ConnectionMode::Local, ConnectionMode::System] {
+            actor.state.connection_mode = mode;
+            check(&mut actor, Some(ConnectBlocker::RoutingPresetUnavailable));
+        }
+        actor.state.connection_mode = ConnectionMode::Local;
 
         // Ядро и Fake DNS проверяются последними.
         actor.state.routing = crate::editor::Draft::default();
