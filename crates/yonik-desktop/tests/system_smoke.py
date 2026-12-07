@@ -37,6 +37,9 @@ def fixture(address: str, scenario: str, log: Path) -> None:
     unlock_failures = (
         1 if scenario.startswith("retained-") or scenario == "tray-unlock-retry" else 0
     )
+    # Helper не подтверждает Stop при выходе: повторный выход закрывает GUI
+    # без нового Stop и без Unlock (ADR-018, T20).
+    stop_failures = 1 if scenario == "stop-failed-quit" else 0
 
     def record(method: str) -> None:
         with log.open("a") as stream:
@@ -188,8 +191,15 @@ def fixture(address: str, scenario: str, log: Path) -> None:
 
         @dbus.service.method(NAME, in_signature="s", out_signature="s")
         def Stop(self, request: str) -> str:
-            nonlocal state
+            nonlocal state, stop_failures
             record("Stop")
+            if stop_failures:
+                stop_failures -= 1
+                # Неудачный Stop сессию не меняет: туннель продолжает работать.
+                raise dbus.exceptions.DBusException(
+                    json.dumps(dict(version=1, error="unavailable")),
+                    name=NAME + ".Error",
+                )
             state = (
                 "unknown"
                 if scenario == "stopunknown"
@@ -448,6 +458,37 @@ def run(binary: Path, output: Path, scenario: str) -> None:
                         "command": {"command": "shutdown"},
                     },
                 ]
+            elif scenario == "stop-failed-quit":
+                steps += [
+                    # Выход из окна, как без трея: кнопка в настройках.
+                    ui(
+                        "click",
+                        "settingsButton",
+                        when={"status": "TunnelStarting", "system_busy": False},
+                    ),
+                    ui(
+                        "click",
+                        "settingsQuitButton",
+                        expect={"window": {"page": 2}},
+                    ),
+                    # Stop не подтверждён: окно открыто, главный экран объясняет,
+                    # что повторный выход закроет приложение без отключения.
+                    ui(
+                        "click",
+                        "homeButton",
+                        when={
+                            "error": "cleanup_failed",
+                            "quit_failed": True,
+                            "can_stop": True,
+                            "system_busy": False,
+                        },
+                    ),
+                    {
+                        "when": {"quit_failed": True, "closed": False},
+                        "ui_when": {"mainQuitFailedLabel": {"visible": True}},
+                        "ui": {"action": "quit"},
+                    },
+                ]
             elif scenario == "owner":
                 steps += [
                     {
@@ -609,6 +650,11 @@ def run(binary: Path, output: Path, scenario: str) -> None:
                 assert effects == ["Stop", "Unlock"] * (
                     2 if scenario == "normal" else 1
                 ), effects
+            if scenario == "stop-failed-quit":
+                # Повторный выход не повторяет Stop и не снимает блокировку.
+                effects = [m for m in calls if m in ("Stop", "Unlock")]
+                assert effects == ["Stop"], effects
+                assert any(e.get("quit_failed") is True for e in events)
             if scenario.startswith("retained-"):
                 assert [m for m in calls if m in ("Stop", "Unlock")][:2] == [
                     "Stop",
@@ -645,6 +691,7 @@ if __name__ == "__main__":
             "reconnect-retained",
             "reconnect-state-unknown",
             "stopunknown",
+            "stop-failed-quit",
             "timeout",
             "retained-error-unlock",
             "retained-timeout-unlock",

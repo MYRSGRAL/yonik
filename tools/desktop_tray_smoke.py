@@ -17,7 +17,7 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 from desktop_smoke import Fixture, step
-from desktop_ui_smoke import execute
+from desktop_ui_smoke import execute, ui
 
 # Fake helper `Network1` из COMPONENT-смока системной сессии.
 SYSTEM_SMOKE = (
@@ -59,41 +59,65 @@ def stop_group(process: subprocess.Popen) -> None:
         process.wait(timeout=3)
 
 
+def no_tray_steps() -> dict[str, list[dict[str, object]]]:
+    """Выход без трея (GNOME без AppIndicator): закрытие окна и кнопка настроек.
+
+    Без трея скрытое окно не вернуть, поэтому закрытие окна — «Выйти и
+    отключиться» (ADR-018); та же команда есть в настройках.
+    """
+    ready = {"ready": True, "closed": False}
+    return {
+        "close": [
+            {
+                "when": ready,
+                "ui_when": {"window": {"visible": True}},
+                "ui": {"action": "close"},
+                "capture_name": "before-close.png",
+            },
+        ],
+        "settings-quit": [
+            ui("click", "settingsButton", when=ready),
+            ui(
+                "click",
+                "settingsQuitButton",
+                expect={"window": {"page": 2}},
+                capture="settings-quit.png",
+            ),
+        ],
+    }
+
+
+def check_no_tray_trace(events: list[dict]) -> None:
+    """Без трея выход завершает приложение, не пряча окно до закрытия."""
+    if not events or not events[-1].get("closed"):
+        raise RuntimeError("Выход без трея не завершил приложение")
+    if any(event.get("tray_available") is not False for event in events):
+        raise RuntimeError("Gate требует Qt без доступного трея")
+    if any(
+        event.get("window_visible") is False and not event.get("closed")
+        for event in events
+    ):
+        raise RuntimeError("Без трея окно скрыто: вернуть его нечем")
+
+
 def run(binary: Path, output: Path) -> None:
-    """Проверить настоящий close и явный выход в отдельной session bus."""
+    """Проверить настоящий close и выход из окна без трея в отдельной session bus."""
     output.mkdir(parents=True, exist_ok=False)
     with tempfile.TemporaryDirectory(prefix="yonik-tray-") as temporary:
         root = Path(temporary)
         runtime = root / "runtime"
         runtime.mkdir(mode=0o700)
         os.environ["XDG_RUNTIME_DIR"] = str(runtime)
-        steps = [
-            {
-                "when": {"ready": True, "closed": False},
-                "ui_when": {"window": {"visible": True}},
-                "ui": {"action": "close"},
-            },
-            {
-                "when": {"ready": True, "closed": False},
-                "ui_when": {"window": {"visible": True}},
-                "ui": {"action": "quit"},
-                "capture_name": "after-close.png",
-            },
-        ]
-        events = execute(binary, root, steps, output, "1")
-        if any(event.get("tray_available") is not False for event in events):
-            raise RuntimeError("Gate требует Qt без доступного трея")
-        (output / "result.json").write_text(
-            json.dumps(
-                {
-                    "steps": len(steps),
-                    "events": len(events),
-                    "closed": events[-1]["closed"],
-                },
-                indent=2,
-            )
-            + "\n"
-        )
+        result: dict[str, object] = {}
+        for name, steps in no_tray_steps().items():
+            scenario = output / name
+            scenario.mkdir()
+            data = root / name
+            data.mkdir()
+            events = execute(binary, data, steps, scenario, "1")
+            check_no_tray_trace(events)
+            result[name] = {"steps": len(steps), "events": len(events), "closed": True}
+        (output / "result.json").write_text(json.dumps(result, indent=2) + "\n")
 
 
 @contextmanager
