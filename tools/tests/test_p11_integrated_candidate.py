@@ -13,6 +13,18 @@ from pathlib import Path
 from tools.tests.test_p11_acceptance_closure import CONTEXTS, ROOT
 
 LEDGER = ROOT / "docs/validation/p11-integrated-candidate.json"
+# Причины снятых HTTPS-проверки и SOCKS-маршрута Proxy (ADR-011, ADR-016) выведены
+# из контракта V2 после P11: исторический ledger их хранит, продукт не выдаёт.
+RETIRED_AFTER_P11 = frozenset(
+    {
+        "scheduler_service_unsupported_proxy",
+        "probe_http_status",
+        "probe_timeout",
+        "probe_tls",
+        "probe_transport",
+        "probe_check_failed",
+    }
+)
 
 
 def git(*args: str) -> str:
@@ -116,13 +128,19 @@ class IntegratedCandidate(unittest.TestCase):
         rows = self.ledger["boundaries"]
         self.assertEqual(len(rows), 14)
         self.assertEqual({r["id"] for r in rows}, expected)
+        historical_reasons = set()
         for row in rows:
             with self.subTest(boundary=row["id"]):
                 self.assertIn(row["file"], self.ledger["source_blobs"])
                 self.assertTrue(row["publication"])
                 self.assertTrue(row["representative_contract"])
                 for reason, identity in row["representative_contract"].items():
-                    self.assertEqual(CONTEXTS[reason], identity)
+                    historical_reasons.add(reason)
+                    if reason in RETIRED_AFTER_P11:
+                        self.assertNotIn(reason, CONTEXTS)
+                    else:
+                        self.assertEqual(CONTEXTS[reason], identity)
+        self.assertLessEqual(RETIRED_AFTER_P11, historical_reasons)
         self.assertIs(self.ledger["P11_main_closed"], False)
 
     def test_all_typed_producer_references_have_final_contract(self) -> None:

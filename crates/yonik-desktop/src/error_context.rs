@@ -25,7 +25,6 @@ pub enum Stage {
     SchedulerValidation,
     Startup,
     StorageOpen,
-    Probe,
     Cleanup,
     HelperRpc,
     /// Отказ helper на Prepare с известной причиной.
@@ -90,9 +89,6 @@ pub enum Cause {
     SchedulerServiceHwidLimit,
     SchedulerServiceHwidRejected,
     SchedulerServiceHwidRedirect,
-    /// Прежний отказ маршрута Proxy без SOCKS-сессии: больше не создаётся, но
-    /// остаётся в закреплённом контракте V2 для чтения прежних отчётов.
-    SchedulerServiceUnsupportedProxy,
     SchedulerServiceSourceRequiresVpn,
     SchedulerServiceFetchFailed,
     SchedulerServiceImportFailed,
@@ -118,13 +114,6 @@ pub enum Cause {
     KeyringMissing,
     KeyringLocked,
 
-    // Причины HTTPS-проверки снятого локального прокси больше не создаются, но
-    // закреплены в контракте V2 и историческом реестре P11.
-    ProbeHttpStatus,
-    ProbeTimeout,
-    ProbeTls,
-    ProbeTransport,
-    ProbeCheckFailed,
     CleanupFailed,
     HelperUnsupported,
     HelperPolicyUnsupported,
@@ -333,11 +322,6 @@ impl Cause {
             Self::SchedulerServiceHwidRedirect => {
                 ("HWID_REDIRECT", "hwid_redirect", Stage::SchedulerService)
             }
-            Self::SchedulerServiceUnsupportedProxy => (
-                "UNSUPPORTED_PROXY",
-                "unsupported_proxy",
-                Stage::SchedulerService,
-            ),
             Self::SchedulerServiceSourceRequiresVpn => (
                 "SOURCE_REQUIRES_VPN",
                 "source_requires_vpn",
@@ -515,11 +499,6 @@ impl Cause {
             Self::DataDirectoryLock => ("BUSY", "busy", Stage::StorageOpen),
             Self::KeyringMissing => ("KEYRING_MISSING", "keyring_missing", Stage::StorageOpen),
             Self::KeyringLocked => ("KEYRING_LOCKED", "keyring_locked", Stage::StorageOpen),
-            Self::ProbeHttpStatus => ("CHECK_HTTP_STATUS", "check_http_status", Stage::Probe),
-            Self::ProbeTimeout => ("CHECK_TIMEOUT", "check_timeout", Stage::Probe),
-            Self::ProbeTls => ("CHECK_TLS", "check_tls", Stage::Probe),
-            Self::ProbeTransport => ("CHECK_TRANSPORT", "check_transport", Stage::Probe),
-            Self::ProbeCheckFailed => ("CHECK_FAILED", "check_failed", Stage::Probe),
             Self::CleanupFailed => ("CLEANUP_FAILED", "cleanup_failed", Stage::Cleanup),
             Self::HelperUnsupported => {
                 ("SYSTEM_UNSUPPORTED", "system_unsupported", Stage::HelperRpc)

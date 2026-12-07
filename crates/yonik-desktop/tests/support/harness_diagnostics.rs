@@ -91,7 +91,6 @@ fn project(value: &Value) -> Value {
                         "cancelled",
                         "stale",
                         "closed",
-                        "unsupported_proxy",
                         "source_requires_vpn",
                         "routing_storage",
                     ]

@@ -20,7 +20,7 @@
 | RouteExplanation | Входные данные, победившее правило, неизвестные признаки, поколение и тип доказательства: расчёт либо наблюдённый поток |
 | PrivateNetwork | CIDR, DNS-суффиксы, resolver, способ доступа, поведение при потере VPN |
 | DnsPolicy | Fake DNS, реальные upstream, bootstrap, исключения, IPv6 |
-| ConnectionProfile | ServerProfile/NativeProfile, выбранное ядро, RoutingPolicy, DnsPolicy, режим TUN/локального прокси |
+| ConnectionProfile | ServerProfile/NativeProfile, выбранное ядро, RoutingPolicy, DnsPolicy; desktop подключается только через системный TUN (ADR-011) |
 | ProbeResult | Сервер, ядро, метод, URL, network-generation, длительность, этап ошибки, время проверки |
 | EngineDescriptor | Версия, источник, хэш артефакта, поддерживаемые возможности и версия адаптера |
 | AppliedSession | ID сессии, поколения плана/сети, ядро, принадлежащие ресурсы, состояние |
