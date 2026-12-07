@@ -6363,10 +6363,12 @@ mod routing_regressions {
         actor.state.ephemeral = false;
 
         // Успешное подключение записывает цель и снимает причину несостоявшегося
-        // автоподключения с главного экрана; повтор с той же целью файл не трогает.
+        // автоподключения с главного экрана и из раздела «Запуск»; повтор с той
+        // же целью файл не трогает.
         actor.state.startup.block("startup_target_missing");
         actor.remember_autoconnect_target(target.clone());
         assert!(actor.state.startup.blocked_reason.is_none());
+        assert!(actor.state.startup.error.is_none());
         assert_eq!(actor.state.startup.attempt, "blocked");
         assert_eq!(actor.preferences.autoconnect_target, Some(target.clone()));
         assert_eq!(actor.preferences.revision, 1);

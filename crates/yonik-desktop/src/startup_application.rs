@@ -58,6 +58,27 @@ impl View {
         self.error = Some(reason);
         self.blocked_reason = Some(reason);
     }
+    /// Ручное подключение заменяет несостоявшееся автоподключение: причина
+    /// снимается с главного экрана и из статуса раздела «Запуск». Ошибка
+    /// сохранения переключателей, заменившая причину, остаётся.
+    pub(super) fn clear_blocked_reason(&mut self) {
+        if let Some(reason) = self.blocked_reason.take() {
+            if self.error == Some(reason) {
+                self.error = None;
+            }
+        }
+    }
+    /// Запись XDG опубликована без подтверждённой надёжности: автоматические
+    /// действия в этом запуске не выполняются. Главный экран сообщает о
+    /// несостоявшемся автоподключении, только если оно включено.
+    pub(super) fn xdg_durability_unknown(&mut self, autoconnect: bool) {
+        if autoconnect {
+            self.block("startup_xdg_unknown");
+        } else {
+            self.attempt = "off";
+            self.error = Some("startup_xdg_unknown");
+        }
+    }
 }
 pub(super) fn number(value: &str) -> Option<u64> {
     value
@@ -141,8 +162,7 @@ impl Actor {
     /// (ADR-016). Записывается без действия пользователя; та же цель файл не
     /// переписывает. Привязка к repository та же, что проверяет startup.
     pub(super) fn remember_autoconnect_target(&mut self, target: Target) {
-        // Ручное подключение заменяет несостоявшееся автоподключение.
-        self.state.startup.blocked_reason = None;
+        self.state.startup.clear_blocked_reason();
         let Some(owner) = self.state.startup.owner.clone() else {
             return;
         };
@@ -441,7 +461,10 @@ pub(super) async fn prepare(
         }
     }
     if actor.state.startup.xdg == "durability_unknown" {
-        actor.state.startup.block("startup_xdg_unknown");
+        actor
+            .state
+            .startup
+            .xdg_durability_unknown(actor.preferences.autoconnect);
         return (None, None);
     }
     let mut planner = policy::Planner::default();
@@ -597,4 +620,39 @@ async fn prepare_inner(
         return Err(DesktopError("cancelled"));
     }
     Ok(Some(session))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::View;
+
+    #[test]
+    fn ручное_подключение_снимает_только_причину_блокировки() {
+        let mut view = View::default();
+        view.block("startup_profile_missing");
+        view.clear_blocked_reason();
+        assert!(view.blocked_reason.is_none());
+        assert!(view.error.is_none());
+        // Ошибку сохранения переключателей, заменившую причину, видно дальше.
+        view.block("startup_target_missing");
+        view.error = Some("startup_conflict");
+        view.clear_blocked_reason();
+        assert!(view.blocked_reason.is_none());
+        assert_eq!(view.error, Some("startup_conflict"));
+    }
+
+    #[test]
+    fn xdg_без_надёжности_не_выдаёт_причину_при_выключенном_автоподключении() {
+        let mut off = View::default();
+        off.xdg_durability_unknown(false);
+        assert_eq!(off.attempt, "off");
+        assert_eq!(off.error, Some("startup_xdg_unknown"));
+        assert!(off.blocked_reason.is_none());
+
+        let mut on = View::default();
+        on.xdg_durability_unknown(true);
+        assert_eq!(on.attempt, "blocked");
+        assert_eq!(on.error, Some("startup_xdg_unknown"));
+        assert_eq!(on.blocked_reason, Some("startup_xdg_unknown"));
+    }
 }

@@ -1806,9 +1806,13 @@ ApplicationWindow {
                         PlainLabel {
                             objectName: "startupTargetLabel"
                             Layout.fillWidth: true; wrapMode: Text.Wrap
-                            text: window.state.startup && window.state.startup.has_target
+                            // Цель запоминается после любого успешного подключения, поэтому
+                            // обещание подключиться при запуске зависит от переключателя.
+                            text: !window.state.startup || !window.state.startup.has_target
+                                ? window.tr("Подключитесь к серверу один раз — приложение запомнит его для автоподключения.", "Connect to a server once and the app remembers it for autoconnect.")
+                                : window.state.startup.autoconnect
                                 ? window.tr("При запуске приложение подключится к серверу, к которому вы подключались последним.", "At startup the app connects to the server you connected to last.")
-                                : window.tr("Подключитесь к серверу один раз — приложение запомнит его для автоподключения.", "Connect to a server once and the app remembers it for autoconnect.")
+                                : window.tr("Если включить, приложение при запуске подключится к серверу, к которому вы подключались последним.", "When enabled, the app connects at startup to the server you connected to last.")
                         }
                         PlainLabel {
                             Layout.fillWidth: true; wrapMode: Text.Wrap; color: window.warning
