@@ -50,8 +50,8 @@ def run(binary: Path, output: Path, *, unavailable: bool = False) -> None:
         ui("text", "presetIpsURL", value=address + "/ips"),
         ui("text", "presetDomainHash", value=hashlib.sha256(DOMAINS).hexdigest()),
         ui("text", "presetIpHash", value=hashlib.sha256(IPS).hexdigest()),
-        ui("key", "presetFetchRoute", key="Down", capture="source-form.png"),
-        ui("click", "presetLocal"),
+        # Списки загружаются только напрямую: выбора маршрута нет.
+        ui("click", "presetLocal", capture="source-form.png"),
         ui("click", "presetUpdateButton"),
         ui(
             "click",

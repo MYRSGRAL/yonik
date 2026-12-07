@@ -260,13 +260,17 @@ def run(binary: Path, output: Path, scenario: str) -> None:
                 },
                 ui("click", "settingsButton", when={"selected_profile": 1}),
                 ui("click", "settingsConnectionButton"),
-                ui("key", "connectionModeChoice", key="Down"),
-                ui("click", "homeButton", when={"connection_mode": "system"}),
+                ui(
+                    "click",
+                    "homeButton",
+                    when={"connection_mode": "system"},
+                    expect={"connectionModeLabel": {"visible": True}},
+                ),
                 ui("click", "homeButton"),
                 ui("click", "mainConnectButton", when={"can_connect": True}),
             ]
             if scenario == "policy":
-                steps = steps[:5] + [
+                steps = steps[:4] + [
                     ui("click", "systemStateButton", when={"connection_mode": "system"}),
                     ui("click", "homeButton", when={"system_tun_available": True, "system_busy": False}),
                     ui("click", "settingsRoutingButton"),
@@ -380,6 +384,8 @@ def run(binary: Path, output: Path, scenario: str) -> None:
                         )
                         for _ in range(20)
                     ]
+                # Прежний GUI не может уйти в локальный режим при блокировке
+                # сети: режим Local снят, команда отклоняется целиком.
                 steps += [
                     {
                         "when": {
@@ -401,13 +407,10 @@ def run(binary: Path, output: Path, scenario: str) -> None:
                         cleanup,
                         when={
                             "connection_mode": "system",
-                            "error": "busy",
+                            "error": "invalid_input",
                             "system_busy": False,
                         },
-                        expect={
-                            "connectionModeChoice": {"enabled": False},
-                            "systemUnlockButton": {"enabled": True},
-                        },
+                        expect={"systemUnlockButton": {"enabled": True}},
                     ),
                     {
                         "when": {
@@ -415,10 +418,6 @@ def run(binary: Path, output: Path, scenario: str) -> None:
                             "can_unlock": False,
                             "system_busy": False,
                         },
-                        "command": {"command": "set_connection_mode", "mode": "local"},
-                    },
-                    {
-                        "when": {"connection_mode": "local"},
                         "command": {"command": "shutdown"},
                     },
                 ]
@@ -525,7 +524,7 @@ def run(binary: Path, output: Path, scenario: str) -> None:
                         },
                     ]
                 )
-            events = execute(binary, root, steps, output, "1")
+            events = execute(binary, root, steps, output, "1", system_bus=address)
             assert all(e.get("status") != "Connected" for e in events)
             if scenario in ("normal", "recovery", "cancel", "applycancel", "stale"):
                 assert events[-1]["status"] == "NoManagedPolicy"

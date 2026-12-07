@@ -109,6 +109,8 @@ impl Planner {
             return Decision::Blocked(Reason::Admission);
         }
         match (&input.target, &input.resolved) {
+            // Цель локального прокси (до ADR-011) не переводится молча в TUN.
+            (Some(target), _) if target.mode == Mode::Local => Decision::Blocked(Reason::Binding),
             (Some(target), Some(resolved)) if target.valid() && target == resolved => {
                 Decision::Connect(target.clone())
             }
@@ -130,7 +132,7 @@ mod tests {
             snapshot_revision: 5,
             routing_revision: 6,
             engine: Engine::Xray,
-            mode: Mode::Local,
+            mode: Mode::System,
         }
     }
     fn input() -> Input {
@@ -157,6 +159,27 @@ mod tests {
         assert_eq!(
             Planner::default().decide(&input()),
             Decision::Connect(target())
+        );
+    }
+    #[test]
+    fn цель_local_блокируется_без_перевода_в_tun() {
+        let mut local = target();
+        local.mode = Mode::Local;
+        for resolved in [Some(local.clone()), Some(target()), None] {
+            let mut i = input();
+            i.target = Some(local.clone());
+            i.resolved = resolved;
+            let mut p = Planner::default();
+            assert_eq!(p.decide(&i), Decision::Blocked(Reason::Binding));
+            // Отказ окончателен: повтор с исправленной целью уже не подключает.
+            assert_eq!(p.decide(&input()), Decision::Noop);
+        }
+        // Старый формат цели с `mode: local` по-прежнему читается.
+        let stored = serde_json::to_string(&local).expect("цель");
+        assert!(stored.contains(r#""mode":"local""#));
+        assert_eq!(
+            serde_json::from_str::<Target>(&stored).expect("старая цель"),
+            local
         );
     }
     #[test]
@@ -224,7 +247,7 @@ mod tests {
                 4 => t.snapshot_revision += 1,
                 5 => t.routing_revision += 1,
                 6 => t.engine = Engine::SingBox,
-                _ => t.mode = Mode::System,
+                _ => t.mode = Mode::Local,
             }
             assert_eq!(
                 Planner::default().decide(&i),

@@ -13,7 +13,6 @@ pub(crate) enum BlockerTarget {
     Servers,
     RoutingRules,
     RoutingPresets,
-    Connection,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,15 +32,15 @@ pub(crate) enum ConnectBlocker {
     ProfileRequired,
     ProfileUnavailable,
     FullProfileUnsupported,
+    /// Сервер работал только через локальный прокси (устаревший REALITY с
+    /// ALPN h2 и отдельным ядром); системное подключение его не поддерживает.
+    ServerUnsupportedSystem,
     RoutingLocalVpnSystem,
     RoutingPresetUnavailable,
     RoutingInvalid,
     RoutingRuleUnsupported {
         rule_id: u64,
     },
-    // Существуют, пока остаются ручной Fake DNS и выбор ядра.
-    EngineUnavailable,
-    FakeDnsPolicy,
 }
 
 impl ConnectBlocker {
@@ -56,12 +55,11 @@ impl ConnectBlocker {
             Self::ProfileRequired => "profile_required",
             Self::ProfileUnavailable => "profile_unavailable",
             Self::FullProfileUnsupported => "full_profile_unsupported",
+            Self::ServerUnsupportedSystem => "server_unsupported_system",
             Self::RoutingLocalVpnSystem => "routing_local_vpn_system",
             Self::RoutingPresetUnavailable => "routing_preset_unavailable",
             Self::RoutingInvalid => "routing_invalid",
             Self::RoutingRuleUnsupported { .. } => "routing_rule_unsupported",
-            Self::EngineUnavailable => "engine_unavailable",
-            Self::FakeDnsPolicy => "fake_dns_policy",
         }
     }
 
@@ -72,16 +70,16 @@ impl ConnectBlocker {
             | Self::HelperBusy
             | Self::ReviewRequired
             | Self::RoutingStorage => None,
-            Self::ProfileRequired | Self::ProfileUnavailable | Self::FullProfileUnsupported => {
-                Some(BlockerTarget::Servers)
-            }
+            Self::ProfileRequired
+            | Self::ProfileUnavailable
+            | Self::FullProfileUnsupported
+            | Self::ServerUnsupportedSystem => Some(BlockerTarget::Servers),
             Self::RoutingLocalVpnSystem | Self::RoutingPresetUnavailable => {
                 Some(BlockerTarget::RoutingPresets)
             }
             Self::RoutingInvalid | Self::RoutingRuleUnsupported { .. } => {
                 Some(BlockerTarget::RoutingRules)
             }
-            Self::EngineUnavailable | Self::FakeDnsPolicy => Some(BlockerTarget::Connection),
         }
     }
 
@@ -111,7 +109,7 @@ pub(crate) struct BlockerDto {
 mod tests {
     use super::{BlockerTarget, ConnectBlocker};
 
-    const ALL: [ConnectBlocker; 14] = [
+    const ALL: [ConnectBlocker; 13] = [
         ConnectBlocker::Initializing,
         ConnectBlocker::Busy,
         ConnectBlocker::HelperBusy,
@@ -120,12 +118,11 @@ mod tests {
         ConnectBlocker::ProfileRequired,
         ConnectBlocker::ProfileUnavailable,
         ConnectBlocker::FullProfileUnsupported,
+        ConnectBlocker::ServerUnsupportedSystem,
         ConnectBlocker::RoutingLocalVpnSystem,
         ConnectBlocker::RoutingPresetUnavailable,
         ConnectBlocker::RoutingInvalid,
         ConnectBlocker::RoutingRuleUnsupported { rule_id: 7 },
-        ConnectBlocker::EngineUnavailable,
-        ConnectBlocker::FakeDnsPolicy,
     ];
 
     #[test]
@@ -191,6 +188,10 @@ mod tests {
         assert_eq!(
             ConnectBlocker::RoutingLocalVpnSystem.target(),
             Some(BlockerTarget::RoutingPresets)
+        );
+        assert_eq!(
+            serde_json::to_value(ConnectBlocker::ServerUnsupportedSystem.dto()).expect("dto"),
+            serde_json::json!({"code": "server_unsupported_system", "target": "servers"})
         );
     }
 }

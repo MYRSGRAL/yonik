@@ -57,9 +57,12 @@ impl Session {
             source_sha256: fixture.source_sha256.clone(),
             capture_sha256: fixture.capture_sha256.clone(),
         };
-        session.wait(|v| v["ready"] == true)?;
-        session.send(json!({"command":"set_engine","engine":core.name()}))?;
-        session.wait(|v| v["engine"] == core.name())?;
+        // Desktop подключается только через Xray (ADR-016): выбор ядра снят,
+        // sing-box проверяется на уровне helper, а не через GUI.
+        let ready = session.wait(|v| v["ready"] == true)?;
+        if ready["engine"] != session.core.name() {
+            return Err("ENGINE_UNSUPPORTED");
+        }
         session.send(json!({"command":"select_source","id":fixture.controls().source_id}))?;
         let page = session.wait(|v| v["source_id"] == fixture.controls().source_id)?;
         let revision = page["revision"].as_i64().ok_or("MISSING_REVISION")?;
