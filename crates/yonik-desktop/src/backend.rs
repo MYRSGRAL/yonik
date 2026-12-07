@@ -274,10 +274,6 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 enum Command {
-    PresetValidate {
-        request_id: u64,
-        expected_revision: i64,
-    },
     PresetUpdate {
         metadata: yonik_linux::presets::Metadata,
         route: Route,
@@ -521,7 +517,6 @@ impl Command {
             | Self::PresetCancel { request_id }
             | Self::PresetRollback { request_id }
             | Self::PresetUpdate { request_id, .. }
-            | Self::PresetValidate { request_id, .. }
             | Self::PresetActivate { request_id, .. } => Some(*request_id),
             _ => None,
         }
@@ -1154,7 +1149,6 @@ fn validate(command: &Command) -> Result<()> {
         }
         Command::PresetUpdate { request_id, .. }
         | Command::PresetActivate { request_id, .. }
-        | Command::PresetValidate { request_id, .. }
         | Command::PresetCancel { request_id }
         | Command::MaintenanceCancel { request_id } => {
             *request_id > 0 && *request_id <= 9_007_199_254_740_991
@@ -2161,24 +2155,8 @@ struct Actor {
     network: Option<NetworkWatch>,
 }
 impl Actor {
-    fn preset_scope(&self) -> Option<presets::ValidationScope> {
-        self.state
-            .routing_revision
-            .map(|routing_revision| presets::ValidationScope {
-                routing_revision,
-                profile: self.state.selected_profile,
-                source_revision: self.state.revision,
-                engine: match self.state.connection_engine() {
-                    EngineChoice::Xray => "xray",
-                },
-                port: self.state.port,
-            })
-    }
     fn invalidate_preset(&mut self) {
         self.state.presets.prepared = false;
-        self.state.presets.host_validated = false;
-        self.state.presets.validation_scope = None;
-        self.state.presets.compiler_error = None;
         self.state.presets.decision = None;
     }
     fn preset_policy(&self, draft: &crate::editor::Draft) -> Result<yonik_domain::Policy> {
@@ -2665,12 +2643,6 @@ impl Actor {
         {
             self.state.status = "Stopping";
             self.state.can_stop = true;
-        }
-        if self.state.presets.host_validated
-            && self.state.presets.validation_scope != self.preset_scope()
-        {
-            self.state.presets.host_validated = false;
-            self.state.presets.validation_scope = None;
         }
         let blocker = self.connect_blocker();
         self.state.connect_blocker = blocker.map(ConnectBlocker::dto);
@@ -5334,7 +5306,6 @@ async fn run(
     let mut tcp_running: Option<TcpRunning> = None;
     let mut preset_job: Option<presets::Job> = None;
     let mut preset_stopping = false;
-    let mut preset_validation: Option<presets::ValidationScope> = None;
     let mut tcp_priority = control.tcp_priority.subscribe();
     let mut quitting = false;
     let (system_policy_sender, mut system_policy) = watch::channel(Default::default());
@@ -5893,7 +5864,7 @@ async fn run(
                 }
                 actor.emit();
             }
-            mut ack = async { match preset_job.as_mut() {
+            ack = async { match preset_job.as_mut() {
                 Some(job) => job.complete().await,
                 None => std::future::pending().await,
             } } => {
@@ -5909,11 +5880,6 @@ async fn run(
                 }
                 if let Some(controller) = &actor.presets {
                     actor.state.presets = controller.status();
-                }
-                if let Some(scope) = preset_validation.take() {
-                    if actor.preset_scope() != Some(scope) { ack.error = Some("routing_stale"); }
-                    actor.state.presets.host_validated = ack.error.is_none();
-                    if ack.error.is_none() { actor.state.presets.validation_scope = Some(scope); }
                 }
                 actor.state.presets.ack = Some(ack);
                 actor.emit();
@@ -6375,28 +6341,6 @@ async fn run(
                                 Err(error) => Err(error),
                             }
                         }
-                    }
-                    Command::PresetValidate { request_id, expected_revision } => {
-                        actor.invalidate_preset();
-                        if preset_job.is_some() {
-                            actor.state.presets.ack = Some(presets::Ack { request_id, error: Some("busy") });
-                        } else if actor.state.routing_revision != Some(expected_revision) {
-                            actor.state.presets.ack = Some(presets::Ack { request_id, error: Some("routing_stale") });
-                        } else if let (Some(controller), Some(profile), Some(port), Some(probe)) = (&actor.presets, &actor.selected, NonZeroU16::new(actor.state.port), actor.state.port.checked_add(1).and_then(NonZeroU16::new)) {
-                            match controller.compile(&actor.state.routing, &profile.server, actor.state.connection_engine().engine(), port, probe) {
-                                Ok(compiled) => {
-                                    preset_job = Some(presets::Job::validate(compiled, config.engine_dir.clone(), request_id));
-                                    preset_validation = actor.preset_scope();
-                                    actor.state.presets.busy = true; actor.state.presets.active_request_id = Some(request_id);
-                                    actor.state.presets.ack = None;
-                                },
-                                Err(error) => {
-                                    actor.state.presets.compiler_error = Some(error);
-                                    actor.state.presets.ack = Some(presets::Ack { request_id, error: Some("engine_config") });
-                                },
-                            }
-                        } else { actor.state.presets.ack = Some(presets::Ack { request_id, error: Some("profile_required") }); }
-                        Ok(())
                     }
                     Command::PresetUpdate { metadata, route, local_exception, request_id } => {
                         if preset_job.is_some() {
@@ -7306,17 +7250,16 @@ mod routing_regressions {
             super::presets::Controller::open(&directory).expect("controller"),
         ));
     }
-    #[tokio::test]
-    async fn preset_host_scope_is_invalidated_by_port_change() {
-        let (mut actor, lock, path) = fixture().await;
-        actor.state.presets.host_validated = true;
-        actor.state.presets.validation_scope = actor.preset_scope();
-        actor.state.port = actor.state.port.checked_add(1).expect("port");
-        actor.emit();
-        assert!(!actor.state.presets.host_validated);
-        drop(actor);
-        drop(lock);
-        std::fs::remove_dir_all(path).expect("fixture");
+    #[test]
+    fn проверка_пресета_в_ядре_снята() {
+        // Конфиг проверяет helper при Connect; локальной проверки в ядре нет.
+        let command =
+            serde_json::json!({"command":"preset_validate","request_id":1,"expected_revision":0});
+        assert!(serde_json::from_value::<Command>(command).is_err());
+        let status = serde_json::to_value(super::presets::Status::default()).expect("DTO");
+        for removed in ["host_validated", "validation_scope", "compiler_error"] {
+            assert!(status.get(removed).is_none(), "{removed}");
+        }
     }
     #[test]
     fn preset_ack_identifiers_preserve_javascript_integer_precision() {

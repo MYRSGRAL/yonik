@@ -96,9 +96,11 @@ fn unavailable_presets_keep_matching_ack() {
         let mut state = super::Snapshot::new(true);
         for command in [
             Command::PresetCancel { request_id: 71 },
-            Command::PresetValidate {
-                request_id: 72,
+            Command::PresetActivate {
+                enabled: true,
+                builtin: true,
                 expected_revision: 0,
+                request_id: 72,
             },
             Command::PresetRollback { request_id: 73 },
         ] {
