@@ -917,18 +917,22 @@ fn existing_directory_permissions_are_never_rewritten() {
 }
 
 #[test]
-fn proxy_source_has_explicit_capability_error_and_custom_port_is_reported() {
+fn proxy_source_requires_vpn_without_tunnel() {
+    // Без работающего системного туннеля источник с маршрутом Proxy не
+    // загружается напрямую: явная причина, источник сохранён.
     let directory = Directory::new();
-    let config = directory
-        .config()
-        .with_listen_port(std::num::NonZeroU16::new(18888).expect("порт"));
-    let mut app = Harness::new(config);
-    assert_eq!(app.wait(|value| value["ready"] == true)["port"], 18888);
+    let mut app = Harness::new(directory.config());
+    app.wait(|value| value["ready"] == true);
     app.send(json!({"command":"add_source","name":"Proxy","url":"https://fixture.invalid/invented-secret","local_exception":false,"route":"proxy"}));
     app.wait(|value| value["source_id"].is_i64());
     app.send(json!({"command":"refresh"}));
-    let rejected = app.wait(|value| value["error"] == "unsupported_proxy");
+    let rejected = app.wait(|value| value["error"] == "source_requires_vpn");
+    assert_eq!(rejected["source_error"], "source_requires_vpn");
     assert_eq!(rejected["sources_total"], 1);
+    let contexts = rejected["error_contexts"].as_array().expect("контексты");
+    assert!(contexts.iter().any(|context| {
+        context["reason"] == "source_fetch_requires_vpn" && context["code"] == "SOURCE_REQUIRES_VPN"
+    }));
     app.close();
 }
 

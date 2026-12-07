@@ -1362,6 +1362,16 @@
     ],
     "generation_required": true
   },
+  "scheduler_service_source_requires_vpn": {
+    "code": "SOURCE_REQUIRES_VPN",
+    "message_key": "source_requires_vpn",
+    "stage": "scheduler_service",
+    "slots": [
+      "error",
+      "source"
+    ],
+    "generation_required": true
+  },
   "scheduler_service_fetch_failed": {
     "code": "FETCH",
     "message_key": "fetch",
@@ -1587,9 +1597,9 @@
     ],
     "generation_required": true
   },
-  "source_fetch_unsupported_peer_verification": {
-    "code": "UNSUPPORTED_PROXY",
-    "message_key": "unsupported_proxy",
+  "source_fetch_requires_vpn": {
+    "code": "SOURCE_REQUIRES_VPN",
+    "message_key": "source_requires_vpn",
     "stage": "source_fetch",
     "slots": [
       "error",

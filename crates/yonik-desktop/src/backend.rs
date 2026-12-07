@@ -32,7 +32,7 @@ use source_failure::{FailureContext, SourceFailure, SourceResult};
 use std::{
     fmt,
     fs::{self, DirBuilder, File, OpenOptions},
-    net::{Ipv4Addr, SocketAddr, TcpListener, UdpSocket},
+    net::{Ipv4Addr, TcpListener, UdpSocket},
     num::NonZeroU16,
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
@@ -268,6 +268,8 @@ impl std::error::Error for DesktopError {}
 
 type Result<T> = std::result::Result<T, DesktopError>;
 type Callback = Arc<dyn Fn(String) + Send + Sync>;
+/// Предел одной загрузки подписки или списка пресета.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const DEFAULT_PROBE_URL: &str = "https://www.gstatic.com/generate_204";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -916,13 +918,14 @@ struct DiskTestInput {
         yonik_linux::event_log::DiskLogGuard,
     ),
     #[cfg(test)]
-    proxy: Option<ProxyLeaseFixture>,
+    tunnel: Option<TunnelFixture>,
 }
+/// Тестовый туннель, поднятый до первой итерации цикла: снимается только тем же
+/// приоритетным Stop, что и настоящая сессия.
 #[cfg(test)]
 #[derive(Clone)]
-struct ProxyLeaseFixture {
-    endpoint: SocketAddr,
-    observer: std::sync::mpsc::Sender<(watch::Receiver<ProxyLease>, Arc<DesktopFetch>)>,
+struct TunnelFixture {
+    observer: std::sync::mpsc::Sender<(watch::Receiver<bool>, Arc<DesktopFetch>)>,
 }
 impl DesktopHost {
     pub fn start(
@@ -952,7 +955,7 @@ impl DesktopHost {
             Some(DiskTestInput {
                 sink,
                 #[cfg(test)]
-                proxy: None,
+                tunnel: None,
             }),
         )
     }
@@ -1576,7 +1579,6 @@ struct Snapshot {
     can_stop: bool,
     active_name: Option<String>,
     active_engine: Option<EngineChoice>,
-    proxy_fetch_dns: Option<SocketAddr>,
     probe_custom: bool,
     probe_persistent: bool,
     probe_expected_status: u16,
@@ -1691,7 +1693,6 @@ impl Snapshot {
             can_stop: false,
             active_name: None,
             active_engine: None,
-            proxy_fetch_dns: None,
             probe_custom: false,
             probe_persistent: true,
             probe_expected_status: 204,
@@ -2514,7 +2515,6 @@ impl Actor {
                 self.state.subscription_interval_seconds =
                     self.preferences.subscription_interval_seconds;
                 self.state.subscription_background = self.preferences.subscription_background;
-                self.state.proxy_fetch_dns = self.preferences.proxy_fetch_dns;
                 self.startup_view();
                 return Err(DesktopError("preferences_conflict"));
             }
@@ -3810,7 +3810,8 @@ fn map_subscription(error: SubscriptionError) -> DesktopError {
         SubscriptionError::Fetch(FetchError::HwidLimit) => "hwid_limit",
         SubscriptionError::Fetch(FetchError::HwidRejected) => "hwid_rejected",
         SubscriptionError::Fetch(FetchError::HwidRedirect) => "hwid_redirect",
-        SubscriptionError::Fetch(FetchError::UnsupportedPeerVerification) => "unsupported_proxy",
+        // Маршрут Proxy без работающего туннеля (ADR-016): загрузка не уходит напрямую.
+        SubscriptionError::Fetch(FetchError::UnsupportedPeerVerification) => "source_requires_vpn",
         SubscriptionError::Fetch(_) => "fetch",
         SubscriptionError::Import(_) => "import",
         _ => "storage",
@@ -4535,7 +4536,7 @@ impl ScheduleTrace {
         &mut self,
         config: &HostConfig,
         scheduled: &DesktopSchedule,
-        lease: ProxyLease,
+        tunnel: bool,
         now: Duration,
         phase: &'static str,
     ) {
@@ -4545,7 +4546,7 @@ impl ScheduleTrace {
         if scheduled.window_until.is_none() {
             self.window_origin = None;
         }
-        let row = serde_json::json!({"phase":phase,"window_origin_ns":self.window_origin.map(|d| d.as_nanos()),"window_deadline_ns":scheduled.window_until.map(|d|d.as_nanos()),"scheduled_generation":scheduled.generation,"lease_generation":lease.map(|l|l.0),"drain_id":self.drain_id,"fetching":scheduled.fetching});
+        let row = serde_json::json!({"phase":phase,"window_origin_ns":self.window_origin.map(|d| d.as_nanos()),"window_deadline_ns":scheduled.window_until.map(|d|d.as_nanos()),"scheduled_generation":scheduled.generation,"tunnel":tunnel,"drain_id":self.drain_id,"fetching":scheduled.fetching});
         if self.previous.as_ref() == Some(&row) {
             return;
         }
@@ -4568,47 +4569,32 @@ impl ScheduleTrace {
     }
 }
 
-type ProxyLease = Option<(u64, SocketAddr)>;
-
-/// Снимок подтверждённой сессии на операцию; изменение watch отзывает путь.
+/// Загрузка подписок и списков пресета обычными сокетами GUI. При поднятом
+/// системном TUN они уже идут в туннель, поэтому маршрут Proxy выполняется тем
+/// же прямым путём, но только пока туннель работает: без него — отказ, а смена
+/// состояния туннеля прерывает загрузку, чтобы она не продолжилась мимо VPN.
 struct DesktopFetch {
-    lease: ProxyLease,
-    proxy_fetch_dns: Option<SocketAddr>,
-    current: watch::Receiver<ProxyLease>,
-    proxy_used: AtomicBool,
+    tunnel: watch::Receiver<bool>,
     #[cfg(feature = "test-support")]
     test_fetch: Option<Arc<yonik_linux::FetchHost>>,
 }
 impl DesktopFetch {
-    fn new(current: &watch::Sender<ProxyLease>, proxy_fetch_dns: Option<SocketAddr>) -> Arc<Self> {
+    fn new(tunnel: &watch::Sender<bool>) -> Arc<Self> {
         Self::subscription(
-            current,
-            proxy_fetch_dns,
+            tunnel,
             #[cfg(feature = "test-support")]
             None,
         )
     }
     fn subscription(
-        current: &watch::Sender<ProxyLease>,
-        proxy_fetch_dns: Option<SocketAddr>,
+        tunnel: &watch::Sender<bool>,
         #[cfg(feature = "test-support")] test_fetch: Option<Arc<yonik_linux::FetchHost>>,
     ) -> Arc<Self> {
         Arc::new(Self {
-            lease: *current.borrow(),
-            proxy_fetch_dns,
-            current: current.subscribe(),
-            proxy_used: AtomicBool::new(false),
+            tunnel: tunnel.subscribe(),
             #[cfg(feature = "test-support")]
             test_fetch,
         })
-    }
-    fn stale(&self) -> bool {
-        let revoked = *self.current.borrow() != self.lease;
-        // Stop уведомляет тот же watch даже при None→None: fixture не теряет revoke.
-        #[cfg(feature = "test-support")]
-        let revoked =
-            revoked || (self.test_fetch.is_some() && self.current.has_changed().unwrap_or(true));
-        self.proxy_used.load(Ordering::Acquire) && revoked
     }
 }
 impl yonik_linux::SubscriptionFetch for DesktopFetch {
@@ -4627,52 +4613,38 @@ impl yonik_linux::SubscriptionFetch for DesktopFetch {
         >,
     > {
         Box::pin(async move {
-            #[cfg(feature = "test-support")]
-            if let Some(host) = &self.test_fetch {
-                if route == FetchRoute::Proxy {
-                    self.proxy_used.store(true, Ordering::Release);
-                }
-                if self.stale() {
-                    return Err(FetchError::Cancelled);
-                }
-                let mut current = self.current.clone();
-                return tokio::select! {
-                    biased;
-                    _ = current.changed() => Err(FetchError::Cancelled),
-                    result = host.fetch(source, route, validators, cancel) => {
-                        if self.stale() { Err(FetchError::Cancelled) } else { result }
-                    }
-                };
-            }
-            let mut host = yonik_linux::FetchHost::new(Duration::from_secs(30))?;
-            if route == FetchRoute::Direct {
-                return host.fetch(source, route, validators, cancel).await;
-            }
-            self.proxy_used.store(true, Ordering::Release);
-            if self.stale() {
-                return Err(FetchError::Cancelled);
-            }
-            let Some((_, endpoint)) = self.lease else {
+            let mut tunnel = self.tunnel.clone();
+            // Тот же отказ, что у FetchHost без прокси-пути: desktop показывает его
+            // как `source_requires_vpn`.
+            if route == FetchRoute::Proxy && !*tunnel.borrow_and_update() {
                 return Err(FetchError::UnsupportedPeerVerification);
-            };
-            host = host.with_socks_endpoint(endpoint)?;
-            if let Some(upstream) = self.proxy_fetch_dns {
-                host = host.with_proxy_dns(upstream)?;
             }
-            let mut current = self.current.clone();
+            #[cfg(feature = "test-support")]
+            let owned;
+            #[cfg(feature = "test-support")]
+            let host = match &self.test_fetch {
+                Some(host) => host.as_ref(),
+                None => {
+                    owned = yonik_linux::FetchHost::new(FETCH_TIMEOUT)?;
+                    &owned
+                }
+            };
+            #[cfg(not(feature = "test-support"))]
+            let host = &yonik_linux::FetchHost::new(FETCH_TIMEOUT)?;
+            let request = host.fetch(source, FetchRoute::Direct, validators, cancel);
+            if route == FetchRoute::Direct {
+                return request.await;
+            }
             tokio::select! {
                 biased;
-                _ = current.changed() => Err(FetchError::Cancelled),
-                result = host.fetch(source, route, validators, cancel) => {
-                    if self.stale() { Err(FetchError::Cancelled) } else { result }
-                }
+                _ = tunnel.changed() => Err(FetchError::Cancelled),
+                result = request => result,
             }
         })
     }
 }
 
 struct Running {
-    lease: (u64, SocketAddr),
     cancel: watch::Sender<bool>,
     task: tokio::task::JoinHandle<std::result::Result<(), LocalSession>>,
 }
@@ -5164,7 +5136,6 @@ async fn run(
     state.language = preferences.language.clone();
     state.subscription_interval_seconds = preferences.subscription_interval_seconds;
     state.subscription_background = preferences.subscription_background;
-    state.proxy_fetch_dns = preferences.proxy_fetch_dns;
     state.preferences_warning = warning;
     state.probe_custom = preferences.probe_url != DEFAULT_PROBE_URL;
     state.probe_expected_status = preferences.probe_status;
@@ -5180,9 +5151,9 @@ async fn run(
     let automatic_port = preferences.port.is_none();
     let probe_url = Zeroizing::new(preferences.probe_url.clone());
     #[cfg(test)]
-    let proxy_fixture = disk_fixture
+    let tunnel_fixture = disk_fixture
         .as_ref()
-        .and_then(|fixture| fixture.proxy.clone());
+        .and_then(|fixture| fixture.tunnel.clone());
     #[cfg(any(test, feature = "test-support"))]
     let (event_log, disk_log) = disk_fixture
         .map(|fixture| fixture.sink)
@@ -5365,22 +5336,17 @@ async fn run(
     } else {
         schedule_loaded = true;
     }
-    let (proxy_session, _) = watch::channel::<ProxyLease>(None);
+    // Работает ли системный туннель: разрешает загрузку источников с маршрутом
+    // Proxy и отзывает её при Stop или смене состояния helper.
+    let (tunnel, _) = watch::channel(false);
     #[cfg(test)]
-    if let Some(fixture) = &proxy_fixture {
-        // Тот же канал, который отзывается production priority-веткой Stop.
-        proxy_session.send_replace(Some((17, fixture.endpoint)));
-        let fetch = DesktopFetch::new(&proxy_session, None);
-        let _observed = fixture.observer.send((proxy_session.subscribe(), fetch));
+    if let Some(fixture) = &tunnel_fixture {
+        // Тот же канал, который снимает production priority-ветка Stop.
+        tunnel.send_replace(true);
+        let fetch = DesktopFetch::new(&tunnel);
+        let _observed = fixture.observer.send((tunnel.subscribe(), fetch));
     }
     let mut session_generation = 0_u64;
-    let mut manual_host: Option<Arc<DesktopFetch>> = None;
-    let mut schedule_host = DesktopFetch::subscription(
-        &proxy_session,
-        actor.preferences.proxy_fetch_dns,
-        #[cfg(feature = "test-support")]
-        config.test_subscription_fetch.clone(),
-    );
     let mut maintenance_controller = maintenance::Controller::default();
     #[cfg(feature = "test-support")]
     let mut schedule_trace = ScheduleTrace::default();
@@ -5389,7 +5355,7 @@ async fn run(
         schedule_trace.emit(
             &config,
             &scheduled,
-            *proxy_session.borrow(),
+            *tunnel.borrow(),
             origin.elapsed(),
             "state",
         );
@@ -5417,7 +5383,7 @@ async fn run(
                 schedule_trace.emit(
                     &config,
                     &scheduled,
-                    *proxy_session.borrow(),
+                    *tunnel.borrow(),
                     origin.elapsed(),
                     "window_drain_begin",
                 );
@@ -5427,7 +5393,7 @@ async fn run(
             schedule_trace.emit(
                 &config,
                 &scheduled,
-                *proxy_session.borrow(),
+                *tunnel.borrow(),
                 origin.elapsed(),
                 if closed.is_ok() {
                     "window_closed"
@@ -5444,71 +5410,18 @@ async fn run(
         if let Some(observer) = &config.schedule_observer {
             observer(scheduled.policy(), schedule_loaded);
         }
-        let lease = running
-            .as_ref()
-            .filter(|session| {
-                actor.state.status == "Connected"
-                    && !*session.cancel.borrow()
-                    && !session.task.is_finished()
-            })
-            .map(|session| session.lease);
-        // Без native Running fixture сохраняет только уже опубликованный lease.
-        // Production Stop по-прежнему единственный источник его отзыва.
+        let tunnel_up = system_active && actor.state.system_state == "TunnelStarting";
+        // Без helper fixture сохраняет туннель до приоритетного Stop.
         #[cfg(test)]
-        let lease = lease.or_else(|| proxy_fixture.as_ref().and_then(|_| *proxy_session.borrow()));
-        if proxy_session.send_if_modified(|current| {
-            if *current == lease {
-                false
-            } else {
-                *current = lease;
-                true
-            }
-        }) {
+        let tunnel_up = tunnel_up || (tunnel_fixture.is_some() && *tunnel.borrow());
+        if tunnel.send_if_modified(|current| std::mem::replace(current, tunnel_up) != tunnel_up) {
             #[cfg(feature = "test-support")]
             schedule_trace.emit(
                 &config,
                 &scheduled,
-                *proxy_session.borrow(),
+                tunnel_up,
                 origin.elapsed(),
-                "lease_published",
-            );
-        }
-        if manual_host.as_ref().is_some_and(|host| host.stale()) {
-            actor.pending = None;
-            if scheduled.review.is_none() {
-                actor.state.pending = None;
-            }
-            if let Some((_, cancel, _, _, _)) = &refreshing {
-                cancel.send_replace(true);
-            }
-            manual_host = None;
-        }
-        if schedule_host.stale() {
-            if scheduled.review.is_some() {
-                actor.state.pending = None;
-            }
-            if let Err(error) = scheduled.shutdown(origin.elapsed()).await {
-                actor
-                    .state
-                    .schedule_error(error, Some(scheduled.generation));
-            }
-            if let Some(mut replacement) = actor
-                .state
-                .schedule_replacement(scheduled.replacement(), scheduled.generation)
-            {
-                if let Err(error) = replacement.load(actor.service(), origin.elapsed()).await {
-                    actor
-                        .state
-                        .schedule_error(error, Some(replacement.generation));
-                }
-                actor.state.scheduler_generation = Some(replacement.generation);
-                scheduled = replacement;
-            }
-            schedule_host = DesktopFetch::subscription(
-                &proxy_session,
-                actor.preferences.proxy_fetch_dns,
-                #[cfg(feature = "test-support")]
-                config.test_subscription_fetch.clone(),
+                "tunnel_changed",
             );
         }
         let allowed = !quitting
@@ -5540,7 +5453,7 @@ async fn run(
                     if let Some(flight) = &system_flight { flight.cancel.send_replace(true); }
                 }
                 if let Some(job) = &preset_job { preset_stopping = true; actor.state.presets.stopping = true; job.stop(); }
-                proxy_session.send_replace(None);
+                tunnel.send_replace(false);
                 let action = *priority.borrow_and_update();
                 quitting |= action.shutdown;
                 // Сначала все сигналы отмены, затем любые await: spawned TCP не должен
@@ -5550,10 +5463,10 @@ async fn run(
                 if let Some(batch) = batch_running.as_mut() { batch.stop(); actor.state.batch.cancelled = true; actor.emit(); }
                 if let Some(tcp) = tcp_running.as_ref() { tcp.cancel.send_replace(true); }
                 #[cfg(feature = "test-support")]
-                { schedule_trace.begin_drain(&config); schedule_trace.emit(&config, &scheduled, None, origin.elapsed(), "stop_drain_begin"); }
+                { schedule_trace.begin_drain(&config); schedule_trace.emit(&config, &scheduled, false, origin.elapsed(), "stop_drain_begin"); }
                 let shutdown = scheduled.shutdown(origin.elapsed()).await;
                 #[cfg(feature = "test-support")]
-                schedule_trace.emit(&config, &scheduled, None, origin.elapsed(), if shutdown.is_ok() { "stop_drain_complete" } else { "stop_drain_failed" });
+                schedule_trace.emit(&config, &scheduled, false, origin.elapsed(), if shutdown.is_ok() { "stop_drain_complete" } else { "stop_drain_failed" });
                 if let Err(error) = shutdown { actor.state.schedule_error(error, Some(scheduled.generation)); }
                 scheduled.fetching = false; scheduled.review = None; scheduled.deferred = None;
                 if !quitting {
@@ -5705,8 +5618,7 @@ async fn run(
             } => {
                 // На границе окна сначала closing ACK в начале следующей итерации.
                 if scheduled.window_until.is_none_or(|until| origin.elapsed() < until) {
-                    schedule_host = DesktopFetch::subscription(&proxy_session, actor.preferences.proxy_fetch_dns, #[cfg(feature = "test-support")] config.test_subscription_fetch.clone());
-                    let host = &schedule_host;
+                    let host = DesktopFetch::subscription(&tunnel, #[cfg(feature = "test-support")] config.test_subscription_fetch.clone());
                     let window_now = origin.elapsed();
                     #[cfg(feature = "test-support")]
                     let was_closed = scheduled.window_until.is_none();
@@ -5714,10 +5626,10 @@ async fn run(
                     #[cfg(feature = "test-support")]
                     {
                         if was_closed && scheduled.window_until.is_some() { schedule_trace.window_origin = Some(window_now); }
-                        schedule_trace.emit(&config, &scheduled, *proxy_session.borrow(), origin.elapsed(), "dispatch");
+                        schedule_trace.emit(&config, &scheduled, *tunnel.borrow(), origin.elapsed(), "dispatch");
                     }
                     let policy = scheduled.policy();
-                    match scheduled.runtime.dispatch(origin.elapsed(), policy, actor.service(), host.clone()) {
+                    match scheduled.runtime.dispatch(origin.elapsed(), policy, actor.service(), host) {
                         Ok(()) => scheduled.fetching = true,
                         Err(error) => actor.state.schedule_error(desktop_schedule::ScheduleFailure::runtime(error), Some(scheduled.generation)),
                     }
@@ -6197,11 +6109,10 @@ async fn run(
                                         }).and_then(|plan| actor.probe_target().map(|target| (plan, target))) {
                                             Err(error) => Err(error.into()),
                                             Ok((plan, target)) => {
-                                                let endpoint = SocketAddr::from((Ipv4Addr::LOCALHOST, plan.local_port().get()));
                                                 let (cancel, receiver) = Cancellation::new();
                                                 session_generation = session_generation.saturating_add(1); actor.state.error_generation = session_generation;
                                                 let task = tokio::spawn(session(SessionConfig::FullProfile(Box::new(NativeSessionConfig {intent, plan, image: Some(binary)})), config.engine_dir.clone(), Engine::Xray, target, receiver, (updates.clone(), actor.event_log.clone(), session_generation), network.clone(), #[cfg(feature = "test-support")] config.cleanup_fault.clone()));
-                                                running = Some(Running { lease: (session_generation, endpoint), cancel, task });
+                                                running = Some(Running { cancel, task });
                                                 actor.state.can_stop = true; actor.state.active_name = actor.state.selected_name.clone(); actor.state.active_engine = Some(EngineChoice::Xray);
                                                 actor.state.probe_result = None; actor.state.status = "Preparing"; Ok(())
                                             }
@@ -6321,7 +6232,7 @@ async fn run(
                             match actor.source_command(Command::AddSource { name, url, local_exception, route, hwid_enabled }).await {
                                 Ok(()) => {
                                     actor.state.search.clear(); actor.state.favorites_only = false;
-                                    match actor.refresh(envelope.generation, scheduled.generation, { let host = DesktopFetch::subscription(&proxy_session, actor.preferences.proxy_fetch_dns, #[cfg(feature = "test-support")] config.test_subscription_fetch.clone()); manual_host = Some(host.clone()); host }).await {
+                                    match actor.refresh(envelope.generation, scheduled.generation, DesktopFetch::subscription(&tunnel, #[cfg(feature = "test-support")] config.test_subscription_fetch.clone())).await {
                                         Ok(task) => { refreshing = Some(task); Ok(()) }
                                         Err(error) => Err(error),
                                     }
@@ -6334,7 +6245,7 @@ async fn run(
                         if refreshing.is_some() { Err(DesktopError("busy").into()) }
                         else {
                             match actor.source_command(Command::SetSourceHwid { enabled }).await {
-                                Ok(()) => match actor.refresh(envelope.generation, scheduled.generation, { let host = DesktopFetch::subscription(&proxy_session, actor.preferences.proxy_fetch_dns, #[cfg(feature = "test-support")] config.test_subscription_fetch.clone()); manual_host = Some(host.clone()); host }).await {
+                                Ok(()) => match actor.refresh(envelope.generation, scheduled.generation, DesktopFetch::subscription(&tunnel, #[cfg(feature = "test-support")] config.test_subscription_fetch.clone())).await {
                                     Ok(task) => { refreshing = Some(task); Ok(()) }
                                     Err(error) => Err(error),
                                 },
@@ -6347,7 +6258,7 @@ async fn run(
                             actor.state.presets.ack = Some(presets::Ack { request_id, error: Some("busy") });
                             Ok(())
                         } else if let Some(controller) = &actor.presets {
-                            match presets::Job::start(controller.clone(), DesktopFetch::new(&proxy_session, actor.preferences.proxy_fetch_dns), metadata,
+                            match presets::Job::start(controller.clone(), DesktopFetch::new(&tunnel), metadata,
                                 match route { Route::Direct => FetchRoute::Direct, Route::Proxy => FetchRoute::Proxy }, local_exception, request_id) {
                                 Ok(job) => { actor.invalidate_preset(); preset_job = Some(job); actor.state.presets.busy = true; actor.state.presets.active_request_id = Some(request_id); actor.state.presets.ack = None; Ok(()) },
                                 Err(error) => { actor.state.presets.ack = Some(presets::Ack { request_id, error: Some(error) }); Ok(()) },
@@ -6366,7 +6277,7 @@ async fn run(
                     }
                     Command::Refresh => {
                         if refreshing.is_some() { Err(DesktopError("busy").into()) }
-                        else { match actor.refresh(envelope.generation, scheduled.generation, { let host = DesktopFetch::subscription(&proxy_session, actor.preferences.proxy_fetch_dns, #[cfg(feature = "test-support")] config.test_subscription_fetch.clone()); manual_host = Some(host.clone()); host }).await {
+                        else { match actor.refresh(envelope.generation, scheduled.generation, DesktopFetch::subscription(&tunnel, #[cfg(feature = "test-support")] config.test_subscription_fetch.clone())).await {
                             Ok(task) => { refreshing = Some(task); Ok(()) }
                             Err(error) => Err(error),
                         } }
@@ -6419,14 +6330,13 @@ async fn run(
                             else {
                                 let Some(compiled) = await_current_schedule(actor.local_connect_config(), &control.generation, envelope.generation).await else { continue; };
                                 match (compiled, actor.probe_target()) {
-                                    (Ok((compiled, listen_port)), Ok(target)) => {
+                                    (Ok((compiled, _)), Ok(target)) => {
                                         let (cancel, receiver) = Cancellation::new();
-                                        let endpoint = SocketAddr::from((Ipv4Addr::LOCALHOST, listen_port.get()));
                                         session_generation = session_generation.saturating_add(1); actor.state.error_generation = session_generation;
                                         #[cfg(feature = "test-support")]
                                         let receiver = if let Some(gate) = config.lifecycle_gate.clone() { receiver.with_lifecycle_gate(gate, session_generation) } else { receiver };
                                         let task = tokio::spawn(session(compiled, config.engine_dir.clone(), actor.state.connection_engine().engine(), target, receiver, (updates.clone(), actor.event_log.clone(), session_generation), network.clone(), #[cfg(feature = "test-support")] config.cleanup_fault.clone()));
-                                        running = Some(Running { lease: (session_generation, endpoint), cancel, task }); actor.state.can_stop = true;
+                                        running = Some(Running { cancel, task }); actor.state.can_stop = true;
                                         actor.state.active_name = Some(profile.profile.name.clone()); actor.state.active_engine = Some(actor.state.connection_engine());
                                         actor.state.probe_result = None; actor.state.status = "Preparing"; Ok(())
                                     }
@@ -6740,9 +6650,9 @@ mod routing_regressions {
             assert_eq!(context.reason, Cause::SourceRepositoryStorage);
             assert_eq!(context.generation, Some(91));
         }
-        let (lease, _) = watch::channel(None);
+        let (tunnel, _) = watch::channel(false);
         let failure = actor
-            .refresh(91, 17, DesktopFetch::new(&lease, None))
+            .refresh(91, 17, DesktopFetch::new(&tunnel))
             .await
             .map(|_| ())
             .expect_err("refresh admission");
@@ -8097,74 +8007,106 @@ mod routing_regressions {
 }
 
 #[cfg(test)]
-mod proxy_session_tests {
+mod source_requires_vpn_tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use yonik_linux::{Source, SubscriptionFetch};
 
+    const BODY: &str = "trojan://synthetic@example.invalid:443#fixture";
+
+    /// Отвечает подпиской на первый запрос и сообщает, что запрос дошёл.
+    async fn serve_once(listener: tokio::net::TcpListener) {
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        let mut request = Vec::new();
+        let mut byte = [0];
+        while !request.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut byte).await.expect("request");
+            request.push(byte[0]);
+        }
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{BODY}",
+            BODY.len()
+        );
+        stream
+            .write_all(response.as_bytes())
+            .await
+            .expect("response");
+    }
+
     #[tokio::test]
-    async fn domain_proxy_without_config_fails_before_socks_lookup() {
+    async fn proxy_без_туннеля_отказывает_до_сети() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("listener");
-        let endpoint = listener.local_addr().expect("endpoint");
-        let (session, _) = watch::channel(Some((1, endpoint)));
-        let host = DesktopFetch::new(&session, None);
+        let address = listener.local_addr().expect("address");
+        let (tunnel, _) = watch::channel(false);
+        let host = DesktopFetch::new(&tunnel);
         let (_sender, cancel) = watch::channel(false);
-        let source = Source::local("http://subscription.example/sub").expect("source");
+        let source = Source::local(&format!("http://{address}/sub")).expect("source");
+        let error = host
+            .fetch(&source, FetchRoute::Proxy, None, cancel)
+            .await
+            .expect_err("без туннеля");
+        assert_eq!(error, FetchError::UnsupportedPeerVerification);
         assert_eq!(
-            host.fetch(&source, FetchRoute::Proxy, None, cancel)
-                .await
-                .unwrap_err(),
-            FetchError::ProxyDnsRequired
+            map_subscription(SubscriptionError::Fetch(error)).key(),
+            "source_requires_vpn"
         );
         assert!(
-            tokio::time::timeout(Duration::from_millis(20), listener.accept())
+            tokio::time::timeout(Duration::from_millis(50), listener.accept())
                 .await
-                .is_err()
+                .is_err(),
+            "запрос не должен уйти напрямую"
         );
     }
 
     #[tokio::test]
-    async fn reconnect_same_endpoint_revokes_pinned_generation_before_network() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("listener");
-        let endpoint = listener.local_addr().expect("endpoint");
-        let (session, _) = watch::channel(Some((1, endpoint)));
-        let host = DesktopFetch::new(&session, None);
-        session.send_replace(Some((2, endpoint)));
-        let (_sender, cancel) = watch::channel(false);
-        let source = Source::local("http://127.0.0.1:1/sub").expect("source");
-        assert_eq!(
-            host.fetch(&source, FetchRoute::Proxy, None, cancel)
+    async fn proxy_при_туннеле_и_direct_идут_прямым_путём() {
+        for (route, up) in [
+            (FetchRoute::Proxy, true),
+            (FetchRoute::Direct, true),
+            (FetchRoute::Direct, false),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
                 .await
-                .unwrap_err(),
-            FetchError::Cancelled
-        );
-        assert!(
-            tokio::time::timeout(Duration::from_millis(20), listener.accept())
+                .expect("listener");
+            let address = listener.local_addr().expect("address");
+            let server = tokio::spawn(serve_once(listener));
+            let (tunnel, _) = watch::channel(up);
+            let host = DesktopFetch::new(&tunnel);
+            let (_sender, cancel) = watch::channel(false);
+            let source = Source::local(&format!("http://{address}/sub")).expect("source");
+            let response = host
+                .fetch(&source, route, None, cancel)
                 .await
-                .is_err()
-        );
+                .expect("прямой путь");
+            let yonik_linux::FetchResponse::Modified { body, .. } = response else {
+                panic!("ожидалось тело подписки");
+            };
+            assert_eq!(body.into_bytes(), BODY.as_bytes());
+            server.await.expect("fixture");
+        }
     }
 
     #[tokio::test]
-    async fn stop_cancels_proxy_waiting_for_socks_handshake() {
+    async fn отключение_туннеля_прерывает_загрузку_proxy() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("listener");
-        let endpoint = listener.local_addr().expect("endpoint");
-        let (session, _) = watch::channel(Some((1, endpoint)));
-        let host = DesktopFetch::new(&session, None);
+        let address = listener.local_addr().expect("address");
+        let (tunnel, _) = watch::channel(true);
+        let host = DesktopFetch::new(&tunnel);
         let (_sender, cancel) = watch::channel(false);
-        let source = Source::local("http://127.0.0.1:1/sub").expect("source");
+        let source = Source::local(&format!("http://{address}/sub")).expect("source");
         let revoke = async {
-            let (_stream, _) = listener.accept().await.expect("SOCKS accept");
-            session.send_replace(None);
+            // Запрос принят и ждёт ответа: туннель пропадает посреди загрузки.
+            let (_stream, _) = listener.accept().await.expect("accept");
+            tunnel.send_replace(false);
+            _stream
         };
-        let (result, ()) =
+        let (result, _stream) =
             tokio::join!(host.fetch(&source, FetchRoute::Proxy, None, cancel), revoke);
-        assert_eq!(result.unwrap_err(), FetchError::Cancelled);
+        assert_eq!(result.expect_err("отзыв"), FetchError::Cancelled);
     }
 }
 

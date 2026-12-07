@@ -41,9 +41,8 @@ impl SourceFailure {
             E::Fetch(F::HwidLimit) => Cause::SourceFetchHwidLimit,
             E::Fetch(F::HwidRejected) => Cause::SourceFetchHwidRejected,
             E::Fetch(F::HwidRedirect) => Cause::SourceFetchHwidRedirect,
-            E::Fetch(F::UnsupportedPeerVerification) => {
-                Cause::SourceFetchUnsupportedPeerVerification
-            }
+            // Маршрут Proxy без работающего туннеля (ADR-016).
+            E::Fetch(F::UnsupportedPeerVerification) => Cause::SourceFetchRequiresVpn,
             E::Fetch(_) => Cause::SourceFetchFailed,
             E::Import(_) => Cause::SourceServiceImportFailed,
         };
@@ -138,7 +137,7 @@ mod tests {
             (E::Fetch(F::InvalidTimeout), Cause::SourceFetchFailed),
             (
                 E::Fetch(F::UnsupportedPeerVerification),
-                Cause::SourceFetchUnsupportedPeerVerification,
+                Cause::SourceFetchRequiresVpn,
             ),
             (E::Fetch(F::ProxyDnsRequired), Cause::SourceFetchFailed),
             (E::Fetch(F::Cancelled), Cause::SourceFetchFailed),

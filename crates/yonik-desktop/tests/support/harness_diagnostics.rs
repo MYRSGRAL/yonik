@@ -96,6 +96,7 @@ fn project(value: &Value) -> Value {
                         "stale",
                         "closed",
                         "unsupported_proxy",
+                        "source_requires_vpn",
                         "routing_storage",
                     ]
                     .contains(&s),

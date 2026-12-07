@@ -295,9 +295,12 @@ impl Job {
                 let response = host
                     .fetch(&source, route, None, receiver.clone())
                     .await
-                    .map_err(|_| {
-                        if *receiver.borrow() || receiver.has_changed().is_err() || host.stale() {
+                    .map_err(|error| {
+                        if *receiver.borrow() || receiver.has_changed().is_err() {
                             "cancelled"
+                        } else if error == yonik_linux::FetchError::UnsupportedPeerVerification {
+                            // Маршрут Proxy без работающего туннеля (ADR-016).
+                            "source_requires_vpn"
                         } else {
                             "fetch"
                         }
@@ -309,26 +312,19 @@ impl Job {
                     _ => return Err("fetch"),
                 }
             }
-            if host.stale() || *receiver.borrow() || receiver.has_changed().is_err() {
+            if *receiver.borrow() || receiver.has_changed().is_err() {
                 return Err("cancelled");
             }
             let ips = bodies.pop().ok_or("invalid_input")?;
             let domains = bodies.pop().ok_or("invalid_input")?;
             tokio::task::spawn_blocking(move || {
-                if *receiver.borrow() || receiver.has_changed().is_err() || host.stale() {
+                if *receiver.borrow() || receiver.has_changed().is_err() {
                     return Err("cancelled");
                 }
                 controller
                     .store
                     .install_admitted(metadata, domains, ips, || {
-                        // Read guard сериализует lease revocation с CAS admission;
-                        // guard освобождается до файлового I/O rename/fsync.
-                        let current = host.current.borrow();
-                        let valid = (!host.proxy_used.load(Ordering::Acquire)
-                            || (*current == host.lease && host.current.has_changed().is_ok()))
-                            && !*receiver.borrow()
-                            && receiver.has_changed().is_ok();
-                        admission.admit(valid)
+                        admission.admit(!*receiver.borrow() && receiver.has_changed().is_ok())
                     })
                     .map_err(store_error)
                     .and_then(|outcome| outcome.ok_or("cancelled"))
@@ -419,8 +415,8 @@ mod job_tests {
             }
         });
         let (controller, path) = controller();
-        let (lease, _) = watch::channel(None);
-        let host = super::super::DesktopFetch::new(&lease, None);
+        let (tunnel, _) = watch::channel(false);
+        let host = super::super::DesktopFetch::new(&tunnel);
         let mut job = Job::start(
             controller.clone(),
             host,
@@ -502,10 +498,10 @@ mod job_tests {
             }));
         drop(controller);
         let controller = Arc::new(Controller { store });
-        let (lease, _) = watch::channel(None);
+        let (tunnel, _) = watch::channel(false);
         let mut job = Job::start(
             controller.clone(),
-            super::super::DesktopFetch::new(&lease, None),
+            super::super::DesktopFetch::new(&tunnel),
             metadata,
             yonik_linux::FetchRoute::Direct,
             true,
@@ -560,23 +556,23 @@ mod job_tests {
         std::fs::remove_dir_all(path).expect("fixture");
     }
     #[tokio::test]
-    async fn proxy_without_lease_never_falls_back_to_direct() {
+    async fn proxy_without_tunnel_never_falls_back_to_direct() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("listen");
         let metadata = metadata(listener.local_addr().expect("address"));
         let (controller, path) = controller();
-        let (lease, _) = watch::channel(None);
+        let (tunnel, _) = watch::channel(false);
         let mut job = Job::start(
             controller.clone(),
-            super::super::DesktopFetch::new(&lease, None),
+            super::super::DesktopFetch::new(&tunnel),
             metadata,
             yonik_linux::FetchRoute::Proxy,
             true,
             18,
         )
         .expect("job");
-        assert_eq!(job.complete().await.error, Some("fetch"));
+        assert_eq!(job.complete().await.error, Some("source_requires_vpn"));
         assert!(controller.status().current.is_none());
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(20), listener.accept())

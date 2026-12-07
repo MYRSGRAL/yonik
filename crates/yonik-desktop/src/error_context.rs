@@ -67,7 +67,7 @@ pub enum Cause {
     SourceFetchHwidLimit,
     SourceFetchHwidRejected,
     SourceFetchHwidRedirect,
-    SourceFetchUnsupportedPeerVerification,
+    SourceFetchRequiresVpn,
     SourceFetchFailed,
     SourceSelectionRepositoryFailed,
     SourceServiceImportFailed,
@@ -92,7 +92,10 @@ pub enum Cause {
     SchedulerServiceHwidLimit,
     SchedulerServiceHwidRejected,
     SchedulerServiceHwidRedirect,
+    /// Прежний отказ маршрута Proxy без SOCKS-сессии: больше не создаётся, но
+    /// остаётся в закреплённом контракте V2 для чтения прежних отчётов.
     SchedulerServiceUnsupportedProxy,
+    SchedulerServiceSourceRequiresVpn,
     SchedulerServiceFetchFailed,
     SchedulerServiceImportFailed,
 
@@ -290,9 +293,11 @@ impl Cause {
             Self::SourceFetchHwidLimit => ("HWID_LIMIT", "hwid_limit", Stage::SourceFetch),
             Self::SourceFetchHwidRejected => ("HWID_REJECTED", "hwid_rejected", Stage::SourceFetch),
             Self::SourceFetchHwidRedirect => ("HWID_REDIRECT", "hwid_redirect", Stage::SourceFetch),
-            Self::SourceFetchUnsupportedPeerVerification => {
-                ("UNSUPPORTED_PROXY", "unsupported_proxy", Stage::SourceFetch)
-            }
+            Self::SourceFetchRequiresVpn => (
+                "SOURCE_REQUIRES_VPN",
+                "source_requires_vpn",
+                Stage::SourceFetch,
+            ),
             Self::SourceFetchFailed => ("FETCH", "fetch", Stage::SourceFetch),
             Self::SourceSelectionRepositoryFailed => (
                 "PROFILE_UNAVAILABLE",
@@ -336,6 +341,11 @@ impl Cause {
             Self::SchedulerServiceUnsupportedProxy => (
                 "UNSUPPORTED_PROXY",
                 "unsupported_proxy",
+                Stage::SchedulerService,
+            ),
+            Self::SchedulerServiceSourceRequiresVpn => (
+                "SOURCE_REQUIRES_VPN",
+                "source_requires_vpn",
                 Stage::SchedulerService,
             ),
             Self::SchedulerServiceFetchFailed => ("FETCH", "fetch", Stage::SchedulerService),

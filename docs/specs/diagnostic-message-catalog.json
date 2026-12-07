@@ -107,6 +107,14 @@
       "retryable": false
     },
     {
+      "code": "SOURCE_REQUIRES_VPN",
+      "message_key": "source_requires_vpn",
+      "ru": "Источник обновляется только через VPN — подключитесь.",
+      "en": "This source updates only through the VPN. Connect first.",
+      "stage": "operation",
+      "retryable": false
+    },
+    {
       "code": "HWID_REQUIRED",
       "message_key": "hwid_required",
       "ru": "Провайдер требует ID устройства. Включите его в настройках подписки.",
