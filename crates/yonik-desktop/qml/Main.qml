@@ -588,8 +588,12 @@ ApplicationWindow {
             startup_binding: ["Сервер автоподключения или хранилище недоступны. Если вы заменяли базу или хранилище ключей, перезапустите приложение и подключитесь к серверу вручную.", "The autoconnect server or storage is unavailable. If you replaced the database or the key storage, restart the application and connect to a server manually."],
             startup_target_missing: ["Автоподключению пока не к чему подключаться. Подключитесь к серверу один раз — приложение запомнит его.", "Autoconnect has no server yet. Connect to a server once and the app will remember it."],
             startup_profile_missing: ["Сервера, к которому вы подключались последним, больше нет в подписке. Выберите сервер и подключитесь — он станет новым для автоподключения.", "The server you last connected to is no longer in the subscription. Choose a server and connect; it becomes the new autoconnect server."],
-            startup_timeout: ["Время ожидания startup истекло. Автоподключение не повторяется в этом запуске.", "Startup timed out. Autoconnect will not retry in this run."],
-            startup_admission: ["Автоподключение заблокировано текущим состоянием. Автоматического unlock или другого режима нет.", "Autoconnect blocked by current state. No automatic unlock or alternative mode."],
+            startup_timeout: ["Система слишком долго не отвечала при запуске приложения. Подключитесь вручную.", "The system took too long to respond while the app was starting. Connect manually."],
+            startup_save_timeout: ["Настройки не сохранены: система слишком долго не отвечала. Повторите.", "Settings not saved: the system took too long to respond. Try again."],
+            startup_admission: ["Не удалось проверить состояние сети. Подключитесь вручную.", "Could not check the network state. Connect manually."],
+            startup_network_locked: ["Сеть заблокирована после прошлого сеанса. Разблокируйте сеть или подключитесь вручную.", "The network is blocked after the previous session. Unblock the network or connect manually."],
+            startup_session_active: ["Подключение в этот момент уже было установлено.", "A connection was already active at that moment."],
+            startup_review_pending: ["В этот момент сохранялось обновление подписки. Подключитесь вручную.", "A subscription update was being saved at that moment. Connect manually."],
             startup_xdg: ["Настройки сохранены, но применение записи XDG не подтверждено. Чужие файлы сохранены.", "Settings saved, but XDG entry application is unconfirmed. Foreign files are preserved."],
             startup_xdg_unknown: ["Запись XDG опубликована, надёжность записи неизвестна. Автоподключение в этом запуске заблокировано.", "XDG entry published; durability unknown. Autoconnect blocked in this run."]
         }

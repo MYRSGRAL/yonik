@@ -797,16 +797,48 @@
     {
       "code": "STARTUP_TIMEOUT",
       "message_key": "startup_timeout",
-      "ru": "Время ожидания startup истекло. Автоподключение не повторяется в этом запуске.",
-      "en": "Startup timed out. Autoconnect will not retry in this run.",
+      "ru": "Система слишком долго не отвечала при запуске приложения. Подключитесь вручную.",
+      "en": "The system took too long to respond while the app was starting. Connect manually.",
+      "stage": "operation",
+      "retryable": false
+    },
+    {
+      "code": "STARTUP_SAVE_TIMEOUT",
+      "message_key": "startup_save_timeout",
+      "ru": "Настройки не сохранены: система слишком долго не отвечала. Повторите.",
+      "en": "Settings not saved: the system took too long to respond. Try again.",
       "stage": "operation",
       "retryable": false
     },
     {
       "code": "STARTUP_ADMISSION",
       "message_key": "startup_admission",
-      "ru": "Автоподключение заблокировано текущим состоянием. Автоматического unlock или другого режима нет.",
-      "en": "Autoconnect blocked by current state. No automatic unlock or alternative mode.",
+      "ru": "Не удалось проверить состояние сети. Подключитесь вручную.",
+      "en": "Could not check the network state. Connect manually.",
+      "stage": "operation",
+      "retryable": false
+    },
+    {
+      "code": "STARTUP_NETWORK_LOCKED",
+      "message_key": "startup_network_locked",
+      "ru": "Сеть заблокирована после прошлого сеанса. Разблокируйте сеть или подключитесь вручную.",
+      "en": "The network is blocked after the previous session. Unblock the network or connect manually.",
+      "stage": "operation",
+      "retryable": false
+    },
+    {
+      "code": "STARTUP_SESSION_ACTIVE",
+      "message_key": "startup_session_active",
+      "ru": "Подключение в этот момент уже было установлено.",
+      "en": "A connection was already active at that moment.",
+      "stage": "operation",
+      "retryable": false
+    },
+    {
+      "code": "STARTUP_REVIEW_PENDING",
+      "message_key": "startup_review_pending",
+      "ru": "В этот момент сохранялось обновление подписки. Подключитесь вручную.",
+      "en": "A subscription update was being saved at that moment. Connect manually.",
       "stage": "operation",
       "retryable": false
     },

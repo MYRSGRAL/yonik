@@ -143,8 +143,10 @@ null`. Успех — `NoManagedPolicy`. Неудачный Stop Unlock не в�
 закрывает host (`closed == false`), повторный `shutdown` закрывает его без
 нового Unlock. Внутренние остановки (отмена подключения сменой выбора, сети
 или маршрутизации) и обрыв, обнаруженный State, Unlock не вызывают.
-Автоподключение при старте не меняется: блокировка (`system_recovery_pending`)
-по-прежнему даёт `startup_admission`. `cancel_tcp` относится только к TCP и не
+Автоподключение при старте блокировку не снимает: helper в `TunnelStarting`,
+`VerifiedRules` или `RecoveryRequired` (или `system_recovery_pending`) даёт
+`startup_network_locked`; активная сессия — `startup_session_active`, отчёт
+обновления подписки — `startup_review_pending`, `Unknown` — `startup_admission`. `cancel_tcp` относится только к TCP и не
 отключает туннель.
 Интерфейс не должен называть `stop` безобидной отменой одного обновления, когда
 активна сессия. `Unknown` с доступным `can_stop` нельзя рисовать как безопасное
