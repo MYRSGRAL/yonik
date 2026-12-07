@@ -91,12 +91,46 @@ class ActiveScenarioTests(unittest.TestCase):
         self.assertEqual(close["when"]["status"], "TunnelStarting")
         self.assertEqual(close["when"]["tray_state"], "connected")
 
+    def test_disconnect_is_stop_and_unlock_without_manual_unlock(self) -> None:
+        # ADR-018: после «Отключить» сценарий не ждёт VerifiedRules и не шлёт
+        # system_unlock сам; блокировку снимает только «Отключить» трея.
+        steps = tray.tray_steps("http://127.0.0.1:9/")
+        self.assertFalse(
+            any(
+                step.get("command", {}).get("command") == "system_unlock"
+                for step in steps
+            )
+        )
+        self.assertFalse(
+            any(step["when"].get("status") == "VerifiedRules" for step in steps)
+        )
+        disconnects = [
+            index
+            for index, step in enumerate(steps)
+            if step.get("ui") == {"action": "menuDisconnect"}
+        ]
+        self.assertEqual(len(disconnects), 2)
+        locked = steps[disconnects[1]]["when"]
+        self.assertEqual(locked["network_lock"], "network_unlock_failed")
+        self.assertEqual(locked["can_stop"], False)
+        self.assertEqual(locked["tray_state"], "attention")
+        unlocked = steps[disconnects[1] + 1]["when"]
+        self.assertEqual(unlocked["tray_state"], "disconnected")
+        self.assertIsNone(unlocked["network_lock"])
+
     def test_trace_requires_tray_to_follow_system_status(self) -> None:
         events = [
             {"status": "TunnelStarting", "tray_state": "connected", "step": 5},
-            {"status": "VerifiedRules", "tray_state": "attention", "step": 7},
+            {"status": "Stopping", "tray_state": "pending", "step": 7},
+            {
+                "status": "Unknown",
+                "tray_state": "attention",
+                "network_lock": "network_unlock_failed",
+                "step": 7,
+            },
             {"status": "NoManagedPolicy", "tray_state": "disconnected", "step": 8},
-            {"status": "VerifiedRules", "closed": True, "step": 10},
+            {"status": "TunnelStarting", "tray_state": "connected", "step": 9},
+            {"status": "NoManagedPolicy", "closed": True, "step": 10},
         ]
         tray.check_active_trace(events, 10)
         for broken in (
@@ -104,13 +138,51 @@ class ActiveScenarioTests(unittest.TestCase):
             {"status": "Connected", "tray_state": "connected"},
             {"status": "TunnelStarting", "tray_state": "unknown"},
             {"status": "Unknown", "tray_state": "connected"},
+            # «Отключить» оставил блокировку kill switch без карточки.
+            {"status": "VerifiedRules", "tray_state": "attention"},
         ):
             with self.subTest(broken=broken), self.assertRaises(RuntimeError):
                 tray.check_active_trace([broken, *events], 10)
+        # Без «Отключено» после карточки блокировка не снята.
         with self.assertRaises(RuntimeError):
-            tray.check_active_trace(events[1:], 10)
+            tray.check_active_trace([*events[:3], *events[4:]], 10)
+        # Без сбоя Unlock сценарий не проверил «Отключить» трея без сессии.
+        with self.assertRaises(RuntimeError):
+            tray.check_active_trace([events[0], *events[3:]], 10)
+        # Без «Подключено» сценарий не проверил сессию.
+        with self.assertRaises(RuntimeError):
+            tray.check_active_trace(
+                [event for event in events if event.get("tray_state") != "connected"],
+                10,
+            )
         with self.assertRaises(RuntimeError):
             tray.check_active_trace(events, 11)
+
+    def test_helper_calls_are_stop_and_unlock_per_disconnect(self) -> None:
+        calls = [
+            "State",
+            "Capabilities",
+            "Prepare",
+            "Apply",
+            "State",
+            "Stop",
+            "Unlock",
+            "State",
+            "Unlock",
+            "Prepare",
+            "Apply",
+            "Stop",
+            "Unlock",
+        ]
+        tray.check_helper_calls(calls)
+        for broken in (
+            # Прежнее поведение: «Отключить» оставлял блокировку до ручного Unlock.
+            [m for m in calls if m != "Unlock"] + ["Unlock"],
+            calls[:-1],
+            [*calls[:6], *calls[7:]],
+        ):
+            with self.subTest(broken=broken), self.assertRaises(RuntimeError):
+                tray.check_helper_calls(broken)
 
 
 class ProcessLifetimeTests(unittest.TestCase):

@@ -23,6 +23,8 @@ from desktop_ui_smoke import execute
 SYSTEM_SMOKE = (
     Path(__file__).resolve().parents[1] / "crates/yonik-desktop/tests/system_smoke.py"
 )
+# Сценарий fake helper из system_smoke.py: первый Unlock не удаётся.
+TRAY_SCENARIO = "tray-unlock-retry"
 
 
 def wait_exit(process: subprocess.Popen, timeout: float) -> int:
@@ -92,9 +94,10 @@ def run(binary: Path, output: Path) -> None:
 
 @contextmanager
 def fake_helper(log: Path) -> Iterator[str]:
-    """Частная системная шина с fake helper (сценарий normal).
+    """Частная системная шина с fake helper (сценарий tray-unlock-retry).
 
-    Stop оставляет блокировку `verified_rules`, Unlock снимает её.
+    Stop оставляет блокировку `verified_rules`; первый Unlock не удаётся,
+    следующие снимают её.
     """
     daemon = subprocess.Popen(
         ["dbus-daemon", "--session", "--nofork", "--print-address=1"],
@@ -110,7 +113,7 @@ def fake_helper(log: Path) -> Iterator[str]:
                 str(SYSTEM_SMOKE),
                 "--fixture",
                 address,
-                "normal",
+                TRAY_SCENARIO,
                 str(log),
             ],
             stdout=subprocess.PIPE,
@@ -130,7 +133,11 @@ def fake_helper(log: Path) -> Iterator[str]:
 
 
 def tray_steps(subscription: str) -> list[dict[str, object]]:
-    """Сценарий трея: подключение, скрытие, отключение, снятие блокировки, выход."""
+    """Сценарий трея: подключение, скрытие, «Отключить» = Stop + Unlock, выход.
+
+    Первый Unlock fake helper не удаётся: трей показывает «Сеть заблокирована»,
+    а его «Отключить» без сессии снимает блокировку (ADR-018).
+    """
     connected = {"can_stop": True, "status": "TunnelStarting"}
     return [
         step(
@@ -154,27 +161,30 @@ def tray_steps(subscription: str) -> list[dict[str, object]]:
             "ui_when": {"window": {"visible": True}},
             "ui": {"action": "close"},
         },
+        # «Отключить»: backend сам отправляет Stop, затем Unlock.
         {
             "when": {"can_stop": True},
             "ui_when": {"window": {"visible": True}},
             "ui": {"action": "menuDisconnect"},
         },
-        # Блокировка kill switch после Stop не выглядит ни подключением,
-        # ни отключением.
+        # Unlock не удался: «Сеть заблокирована», окно показано, «Отключить»
+        # в трее доступно и без сессии.
         {
             "when": {
-                "status": "VerifiedRules",
+                "network_lock": "network_unlock_failed",
                 "can_stop": False,
                 "system_busy": False,
                 "tray_state": "attention",
             },
-            "command": {"command": "system_unlock"},
+            "ui_when": {"window": {"visible": True}},
+            "ui": {"action": "menuDisconnect"},
         },
         {
             "when": {
                 "system_state": "NoManagedPolicy",
                 "system_busy": False,
                 "can_connect": True,
+                "network_lock": None,
                 "tray_state": "disconnected",
             },
             "ui": {"action": "menuConnect"},
@@ -329,8 +339,7 @@ def active(binary: Path, output: Path) -> None:
                             json.loads(line)["method"]
                             for line in (output / "rpc.jsonl").read_text().splitlines()
                         ]
-                        if calls.count("Apply") != 2 or "Unlock" not in calls:
-                            raise RuntimeError("Fake helper не подтвердил две сессии")
+                        check_helper_calls(calls)
                         (output / "result.json").write_text(
                             json.dumps(
                                 {
@@ -371,7 +380,13 @@ def active(binary: Path, output: Path) -> None:
 
 
 def check_active_trace(events: list[dict], steps: int) -> None:
-    """Все шаги пройдены, а «Подключено» в трее бывает только при TunnelStarting."""
+    """Трей следует статусу сессии и ADR-018.
+
+    «Подключено» — только при TunnelStarting. «Внимание» — только с карточкой
+    «Сеть заблокирована» после неудачного Unlock: «Отключить» не оставляет
+    блокировку kill switch (VerifiedRules без карточки), а после «Отключить»
+    трея без сессии сеть снова «Отключено».
+    """
     if not events or not events[-1].get("closed") or events[-1].get("step") != steps:
         raise RuntimeError("Quit не подтвердил завершение всех шагов")
     if any(
@@ -380,10 +395,34 @@ def check_active_trace(events: list[dict], steps: int) -> None:
         for event in events
     ):
         raise RuntimeError("Трей и статус системной сессии расходятся")
-    if not {"connected", "attention", "disconnected"} <= {
-        event.get("tray_state") for event in events
-    }:
-        raise RuntimeError("Trace не прошёл подключение, блокировку и отключение")
+    if any(
+        event.get("tray_state") == "attention"
+        and event.get("network_lock") != "network_unlock_failed"
+        for event in events
+    ):
+        raise RuntimeError("Блокировка без карточки: «Отключить» не снял её")
+    attention = [
+        index
+        for index, event in enumerate(events)
+        if event.get("tray_state") == "attention"
+    ]
+    if not attention:
+        raise RuntimeError("Trace не прошёл карточку блокировки после сбоя Unlock")
+    if not any(
+        event.get("tray_state") == "disconnected"
+        for event in events[attention[-1] + 1 :]
+    ):
+        raise RuntimeError("«Отключить» трея не снял блокировку")
+    if not any(event.get("tray_state") == "connected" for event in events):
+        raise RuntimeError("Trace не прошёл подключение")
+
+
+def check_helper_calls(calls: list[str]) -> None:
+    """Каждое «Отключить» и выход — Stop и Unlock; без сессии — только Unlock."""
+    effects = [method for method in calls if method in ("Apply", "Stop", "Unlock")]
+    expected = ["Apply", "Stop", "Unlock", "Unlock", "Apply", "Stop", "Unlock"]
+    if effects != expected:
+        raise RuntimeError(f"Fake helper: {effects} вместо {expected}")
 
 
 def main() -> int:
