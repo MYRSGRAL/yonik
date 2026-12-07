@@ -184,8 +184,8 @@ void captureWindow(QWindow* window, const QString& path, std::function<void(bool
 
 class CloseHandler final : public QObject {
 public:
-    CloseHandler(QWindow& window, DesktopBridge& bridge, const bool& cleanupConfirmed)
-        : window_(window), bridge_(bridge), cleanupConfirmed_(cleanupConfirmed) {}
+    CloseHandler(QWindow& window, DesktopBridge& bridge, const bool& cleanupConfirmed, bool& traySeen)
+        : window_(window), bridge_(bridge), cleanupConfirmed_(cleanupConfirmed), traySeen_(traySeen) {}
 
 protected:
     bool eventFilter(QObject* object, QEvent* event) override
@@ -198,12 +198,23 @@ protected:
         if (object == &window_ && event->type() == QEvent::Close) {
             static_cast<QCloseEvent*>(event)->ignore();
             if (QSystemTrayIcon::isSystemTrayAvailable()) {
+                traySeen_ = true;
                 window_.hide();
-            } else {
-                // Без трея окно остаётся единственным доступным управлением сессией.
+            } else if (traySeen_) {
+                // Трей был в этом сеансе и пропал временно (перезапуск plasmashell):
+                // закрытие задумано как сворачивание, а не отключение. Снимать
+                // блокировку по транзиентному состоянию оболочки нельзя: окно
+                // остаётся открытым до возвращения трея, выход — в настройках (T20).
                 window_.show();
                 window_.raise();
                 window_.requestActivate();
+            } else {
+                // Трея не было с запуска (GNOME без AppIndicator): скрытое окно
+                // нельзя вернуть, а игнорировать закрытие нельзя — закрытие окна
+                // — «Выйти и отключиться» (Stop, затем Unlock, ADR-018). Окно
+                // остаётся видимым до closed: несостоявшийся выход показывает
+                // причину в нём же.
+                bridge_.shutdown();
             }
             return true;
         }
@@ -214,6 +225,9 @@ private:
     QWindow& window_;
     DesktopBridge& bridge_;
     const bool& cleanupConfirmed_;
+    // Трей был доступен хотя бы раз за сеанс: отличает временную потерю
+    // tray-host от рабочего стола без трея.
+    bool& traySeen_;
 };
 
 int run_application(const QString& dataDir, bool smokeTest, const QString& screenshot,
@@ -342,12 +356,16 @@ int run_application(const QString& dataDir, bool smokeTest, const QString& scree
         window->raise();
         window->requestActivate();
     });
+    // Трей появлялся в этом сеансе (CloseHandler): закрытие без трея — выход,
+    // только если трея не было с запуска.
+    bool traySeen = false;
     QDBusServiceWatcher trayWatcher(QStringLiteral("org.kde.StatusNotifierWatcher"),
         QDBusConnection::sessionBus(), QDBusServiceWatcher::WatchForUnregistration | QDBusServiceWatcher::WatchForOwnerChange);
     QObject::connect(&trayWatcher, &QDBusServiceWatcher::serviceUnregistered, window,
         [showAction](const QString&) { showAction->trigger(); });
     QObject::connect(&trayWatcher, &QDBusServiceWatcher::serviceOwnerChanged, window,
-        [showAction](const QString&, const QString& oldOwner, const QString& newOwner) {
+        [showAction, &traySeen](const QString&, const QString& oldOwner, const QString& newOwner) {
+            if (!newOwner.isEmpty()) traySeen = true;
             if (!oldOwner.isEmpty() && oldOwner != newOwner) showAction->trigger();
         });
     QObject::connect(&server, &QLocalServer::newConnection, window, [&server, showAction] {
@@ -496,7 +514,7 @@ int run_application(const QString& dataDir, bool smokeTest, const QString& scree
                 showAction->trigger();
             }
             QJsonObject metadata;
-            for (const auto* key : {"status", "ready", "busy", "error", "revision", "selected_profile", "closed", "tcp_busy", "can_stop", "network_lock", "system_busy", "connectivity", "display_status"}) {
+            for (const auto* key : {"status", "ready", "busy", "error", "revision", "selected_profile", "closed", "tcp_busy", "can_stop", "network_lock", "system_busy", "connectivity", "display_status", "quit_failed"}) {
                 metadata.insert(QLatin1String(key), snapshot.value(QLatin1String(key)));
             }
             const auto sources = snapshot.value(QStringLiteral("sources")).toArray().size();
@@ -550,11 +568,12 @@ int run_application(const QString& dataDir, bool smokeTest, const QString& scree
             Q_EMIT bridge->snapshot_jsonChanged();
         });
     }
-    CloseHandler closeHandler(*window, *bridge, cleanupConfirmed);
+    CloseHandler closeHandler(*window, *bridge, cleanupConfirmed, traySeen);
     window->installEventFilter(&closeHandler);
     application.installEventFilter(&closeHandler);
     // Qt автоматически регистрирует иконку при последующем появлении tray-сервиса.
     tray.show();
+    traySeen = traySeen || QSystemTrayIcon::isSystemTrayAvailable();
     // Hint не скрывает окно до подтверждённой регистрации собственной SNI-иконки.
     // После первого решения поздние tray/network события не скрывают окно снова.
     QTimer startupTrayTimer;

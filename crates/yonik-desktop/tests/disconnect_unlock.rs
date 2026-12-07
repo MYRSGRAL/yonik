@@ -147,6 +147,96 @@ fn трей_отключает_и_разблокирует_по_правилу_b
     assert!(locked.contains("TrayIcon::Attention"), "{locked}");
 }
 
+/// Без трея (GNOME без AppIndicator) выход доступен из окна: закрытие окна —
+/// «Выйти и отключиться», как пункт трея, а не игнорируемое действие; в
+/// настройках есть та же кнопка. Временная потеря трея (перезапуск
+/// tray-host) выходом не считается. Несостоявшийся выход — сбой Stop
+/// (`quit_failed`, шаги 17 и 18 сценария) или сбой Unlock
+/// (`network_unlock_failed`) — объясняется на главном экране, куда окно
+/// переключается само (T20). Поведение сквозь Qt проверяют сценарии
+/// `close-quit`, `stop-failed-*` и `unlock-failed-*` в `system_smoke.py`;
+/// этот тест — только сверка порядка веток обработчика.
+#[test]
+fn выход_доступен_без_трея() {
+    let source = include_str!("../src/application.cpp");
+    let close = source
+        .split("event->type() == QEvent::Close")
+        .nth(1)
+        .and_then(|rest| rest.split("return true;").next())
+        .expect("обработчик закрытия окна");
+    let position = |needle: &str| {
+        let found: Vec<_> = close.match_indices(needle).map(|(at, _)| at).collect();
+        assert_eq!(found.len(), 1, "{needle} ровно один раз: {close}");
+        found[0]
+    };
+    // Трей есть — сворачивание; трей был в сеансе — окно остаётся; трея не
+    // было с запуска — выход. Окно без трея не прячется ни в одной ветке.
+    let tray = position("QSystemTrayIcon::isSystemTrayAvailable()");
+    let hide = position("window_.hide();");
+    let seen = position("else if (traySeen_)");
+    let keep = position("window_.show();");
+    let shutdown = position("bridge_.shutdown();");
+    assert!(
+        tray < hide && hide < seen && seen < keep && keep < shutdown,
+        "{close}"
+    );
+    for watched in [
+        "traySeen = true;",
+        "traySeen = traySeen || QSystemTrayIcon::isSystemTrayAvailable();",
+    ] {
+        assert!(source.contains(watched), "{watched}");
+    }
+    let quit = source
+        .split("QObject::connect(quitAction, &QAction::triggered")
+        .nth(1)
+        .and_then(|rest| rest.split("});").next())
+        .expect("пункт трея «Выйти и отключиться»");
+    assert!(quit.contains("bridge->shutdown();"), "{quit}");
+
+    let qml = include_str!("../qml/Main.qml");
+    let button = qml
+        .split(r#"objectName: "settingsQuitButton""#)
+        .nth(1)
+        .and_then(|rest| rest.split('}').next())
+        .expect("кнопка выхода в настройках");
+    assert!(button.contains("backend.shutdown()"), "{button}");
+    assert!(
+        button.contains(r#"window.tr("Выйти и отключиться", "Quit and Disconnect")"#),
+        "{button}"
+    );
+    let hint = qml
+        .split(r#"objectName: "mainQuitFailedLabel""#)
+        .nth(1)
+        .and_then(|rest| rest.split("SmallLabel {").next())
+        .expect("подсказка несостоявшегося выхода");
+    assert!(hint.contains("window.state.quit_failed"), "{hint}");
+    // Сбой Stop и сбой Unlock при выходе одинаково переводят окно на главный
+    // экран, где видны `mainQuitFailedLabel` и карточка блокировки.
+    let unlock_failed = qml
+        .split("const unlockFailed = ")
+        .nth(1)
+        .and_then(|rest| rest.split("\n            if (").next())
+        .expect("переход сбоя Unlock");
+    assert!(
+        unlock_failed.contains(r#"next.network_lock === "network_unlock_failed""#)
+            && unlock_failed.contains(r#"state.network_lock !== "network_unlock_failed""#),
+        "{unlock_failed}"
+    );
+    let switch = qml
+        .split("if (!next.closed && ((next.quit_failed && !state.quit_failed) || unlockFailed)) {")
+        .nth(1)
+        .and_then(|rest| rest.split('}').next())
+        .expect("переход на главный экран при несостоявшемся выходе");
+    assert!(switch.contains("page = 0"), "{switch}");
+    assert!(switch.contains(r#"settingsSection = """#), "{switch}");
+    let lock = qml
+        .split(r#"objectName: "mainNetworkLockLabel""#)
+        .nth(1)
+        .and_then(|rest| rest.split("SmallLabel {").next())
+        .expect("карточка блокировки на главном экране");
+    assert!(lock.contains("window.state.network_lock"), "{lock}");
+}
+
 /// «Переподключиться» останавливает сессию `stop` с `reconnect` (Stop без
 /// Unlock): явный `stop` снял бы блокировку kill switch и до новой сессии
 /// трафик шёл бы мимо VPN. Сценарий с fake helper — шаг 5 ниже.
@@ -905,6 +995,7 @@ fn явное_отключение_снимает_блокировку_в_доч
     });
     assert_eq!(failed["closed"], false, "{failed}");
     assert_eq!(failed["can_stop"], true, "{failed}");
+    assert_eq!(failed["quit_failed"], true, "{failed}");
     assert!(failed["scheduler_generation"].is_u64(), "{failed}");
     assert_ne!(failed["scheduler_generation"], scheduler, "{failed}");
     assert_eq!(effects(&helper, calls), ["Stop"], "Unlock без Stop нет");
@@ -912,8 +1003,10 @@ fn явное_отключение_снимает_блокировку_в_доч
     assert_eq!(probe.last()["closed"], false, "{}", probe.last());
     let calls = helper.calls().len();
     probe.send(json!({"command":"stop"}));
-    probe.wait("отключено после cleanup_failed", &disconnected);
+    let stopped = probe.wait("отключено после cleanup_failed", &disconnected);
     assert_eq!(effects(&helper, calls), ["Stop", "Unlock"]);
+    // `stop` возвращает обычный выход: шаг 16 выходит со Stop и Unlock.
+    assert_eq!(stopped["quit_failed"], false, "{stopped}");
     probe.drain(Duration::from_millis(500));
     assert_eq!(probe.last()["closed"], false, "{}", probe.last());
 
@@ -936,10 +1029,117 @@ fn явное_отключение_снимает_блокировку_в_доч
     assert_eq!(effects(&helper, calls), ["Stop", "Unlock"]);
     drop(probe);
 
+    // 17. Выход с неудачным Stop (helper упал или недоступен), затем повторный
+    // выход: приложение закрывается без нового Stop и без Unlock — сессия
+    // брошена, как при потере controller, блокировка остаётся (ADR-018, T20).
+    let probe = Probe::start(&directory);
+    probe.wait(
+        "State запуска перед выходом со сбоем Stop",
+        &|v| v["status"] == "NoManagedPolicy",
+    );
+    probe.select_saved_profile();
+    probe.connect();
+    helper.fail_next_stop("unavailable");
+    let calls = helper.calls().len();
+    probe.host.shutdown();
+    let failed = probe.wait("выход с неудачным Stop", &|v| {
+        v["error"] == "cleanup_failed" && v["system_busy"] == false
+    });
+    assert_eq!(failed["quit_failed"], true, "{failed}");
+    assert_eq!(failed["closed"], false, "{failed}");
+    assert_eq!(failed["can_stop"], true, "{failed}");
+    // Дольше интервала опроса: State активной сессии идёт, а выход не залип.
+    probe.drain(Duration::from_millis(2500));
+    assert_eq!(probe.last()["closed"], false, "{}", probe.last());
+    assert_eq!(probe.last()["quit_failed"], true, "{}", probe.last());
+    probe.host.shutdown();
+    probe.wait("закрыто повторным выходом", &|v| {
+        v["closed"] == true
+    });
+    assert!(probe.host.wait_closed(Duration::from_secs(2)));
+    assert_eq!(
+        effects(&helper, calls),
+        ["Stop"],
+        "повторный выход без Stop и Unlock"
+    );
+    drop(probe);
+
+    // 18. То же для SIGTERM. Helper обнаружил потерю controller: TUN
+    // остановлен, блокировка kill switch осталась и видна при запуске.
+    helper.set_state(Some(State::RecoveryRequired));
+    let probe = Probe::start(&directory);
+    let previous = probe.wait(
+        "блокировка после брошенной сессии",
+        &|v| v["status"] == "RecoveryRequired" && v["system_busy"] == false,
+    );
+    assert_eq!(previous["network_lock"], "network_locked", "{previous}");
+    assert_eq!(previous["quit_failed"], false, "{previous}");
+    probe.select_saved_profile();
+    probe.connect();
+    helper.fail_next_stop("unavailable");
+    let calls = helper.calls().len();
+    terminate();
+    let failed = probe.wait("SIGTERM с неудачным Stop", &|v| {
+        v["error"] == "cleanup_failed" && v["system_busy"] == false
+    });
+    assert_eq!(failed["quit_failed"], true, "{failed}");
+    assert_eq!(failed["closed"], false, "{failed}");
+    probe.drain(Duration::from_millis(500));
+    assert_eq!(probe.last()["closed"], false, "{}", probe.last());
+    terminate();
+    probe.wait("закрыто вторым SIGTERM", &|v| {
+        v["closed"] == true
+    });
+    assert!(probe.host.wait_closed(Duration::from_secs(2)));
+    assert_eq!(
+        effects(&helper, calls),
+        ["Stop"],
+        "второй SIGTERM без Stop и Unlock"
+    );
+    drop(probe);
+
+    // 19. Повторный выход, пока Stop выхода или «Отключить» ещё в полёте
+    // (helper медлит, крестик без трея нажат дважды): идущий Stop не
+    // отменяется и не перезапускается с новым дедлайном — один Stop, затем
+    // Unlock, приложение закрыто (T20).
+    helper.set_state(Some(State::NoManagedPolicy));
+    for first in ["shutdown", "stop"] {
+        let probe = Probe::start(&directory);
+        probe.wait(
+            "State запуска перед повторным выходом",
+            &|v| v["status"] == "NoManagedPolicy",
+        );
+        probe.select_saved_profile();
+        probe.connect();
+        helper.delay_next_stop(Duration::from_millis(1500));
+        let calls = helper.calls().len();
+        if first == "shutdown" {
+            probe.host.shutdown();
+        } else {
+            probe.send(json!({"command":"stop"}));
+        }
+        probe.wait("Stop в полёте", &|v| {
+            v["status"] == "Stopping" && v["system_busy"] == true
+        });
+        wait_call(&helper, calls, "Stop");
+        probe.host.shutdown();
+        let closed = probe.wait("закрыто после одного Stop", &|v| {
+            v["closed"] == true
+        });
+        assert_eq!(closed["quit_failed"], false, "{closed}");
+        assert!(probe.host.wait_closed(Duration::from_secs(2)));
+        assert_eq!(
+            effects(&helper, calls),
+            ["Stop", "Unlock"],
+            "{first}, затем выход: Stop не перезапускается"
+        );
+        drop(probe);
+    }
+
     drop(stop_helper);
     helper_thread.join().expect("поток fake helper");
 
-    // 17. Helper не установлен (сервис на шине неизвестен): State запуска —
+    // 20. Helper не установлен (сервис на шине неизвестен): State запуска —
     // «Отключено» без ошибки и без «Разблокировать сеть» (T18-1, T18-5).
     let probe = Probe::start(&directory);
     let absent = probe.wait("State запуска без helper", &|v| {

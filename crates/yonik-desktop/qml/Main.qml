@@ -383,6 +383,18 @@ ApplicationWindow {
                 desiredProfileId = null
             }
             if (next.language) language = next.language
+            // Выход не состоялся (сбой Stop — quit_failed, сбой Unlock —
+            // network_unlock_failed): причина и последствия повторного выхода —
+            // на главном экране, а выход мог прийти из Настроек или закрытием
+            // окна на любой странице. Один раз на сбой, как показ окна в
+            // application.cpp; так же и при сбое Unlock после «Отключить» из
+            // трея — окно показано ради карточки блокировки (ADR-018, T20).
+            const unlockFailed = next.network_lock === "network_unlock_failed"
+                && state.network_lock !== "network_unlock_failed"
+            if (!next.closed && ((next.quit_failed && !state.quit_failed) || unlockFailed)) {
+                page = 0
+                settingsSection = ""
+            }
             state = next
             if (next.startup && next.startup.request_id === startupPending && next.startup.save !== "pending") startupPending = ""
             completeRouting(next.routing_ack)
@@ -1046,6 +1058,17 @@ ApplicationWindow {
                             : window.state.sources.length > 0 ? window.tr("Выберите сервер", "Choose a server")
                             : window.tr("Добавьте подписку и выберите сервер", "Add a subscription and choose a server"))
                     }
+                    SmallLabel {
+                        // Выход не состоялся: helper не подтвердил Stop. Следующий выход
+                        // закрывает приложение без Stop и Unlock (ADR-018).
+                        objectName: "mainQuitFailedLabel"
+                        visible: !!window.state.quit_failed && !window.state.closed
+                        maximumLineCount: 4; elide: Text.ElideRight
+                        Layout.fillWidth: true; Layout.topMargin: visible ? (window.height < 720 ? 8 : 10) : 0
+                        horizontalAlignment: Text.AlignHCenter
+                        color: window.warning
+                        text: window.tr("Выход не выполнен: помощник не подтвердил остановку. Повторите «Отключить» или выйдите ещё раз — приложение закроется без отключения, а сеть останется заблокированной.", "Quit did not finish: the helper did not confirm the stop. Retry Disconnect, or quit again — the app will close without disconnecting and the network will stay blocked.")
+                    }
                     ActionButton {
                         objectName: "mainConnectBlockerAction"
                         readonly property var blocker: window.state.connect_blocker || null
@@ -1332,6 +1355,15 @@ ApplicationWindow {
                         SettingsRow { objectName: "settingsScheduleButton"; text: window.tr("Запуск", "Startup"); description: window.tr("Запуск при входе и автоподключение", "Start at login and autoconnect"); symbol: "↻"; onClicked: window.settingsSection = "schedule" }
                         SettingsRow { objectName: "settingsAppearanceButton"; text: window.tr("Интерфейс", "Appearance"); description: window.tr("Язык приложения", "Application language"); symbol: "Aa"; onClicked: window.settingsSection = "appearance" }
                         SettingsRow { objectName: "settingsAboutButton"; text: window.tr("О приложении", "About"); description: window.tr("Сборка и поведение окна", "Build and window behavior"); symbol: "i"; onClicked: window.settingsSection = "about" }
+                        // Выход доступен и без трея (GNOME без AppIndicator): то же действие,
+                        // что пункт трея, — Stop, затем Unlock (ADR-018).
+                        ActionButton {
+                            objectName: "settingsQuitButton"
+                            Layout.fillWidth: true; Layout.topMargin: 10
+                            text: window.tr("Выйти и отключиться", "Quit and Disconnect")
+                            enabled: !window.state.closed
+                            onClicked: backend.shutdown()
+                        }
                     }
                 }
                 Loader {
@@ -1906,7 +1938,7 @@ ApplicationWindow {
                 }
                 RowLayout {
                     PlainLabel { Layout.fillWidth: true; text: window.tr("Закрытие и трей", "Window and tray") }
-                    HelpButton { explanation: window.tr("С доступным треем закрытие скрывает окно; выход — в меню трея. Без трея окно остаётся открытым для управления.", "With a tray, closing hides the window; quit from the tray menu. Without a tray, the window stays open for control.") }
+                    HelpButton { explanation: window.tr("С доступным треем закрытие скрывает окно, подключение сохраняется. Если трея нет с запуска, закрытие окна — выход с отключением; если трей пропал на время, окно остаётся открытым. «Выйти и отключиться» есть в меню трея и в настройках.", "With a tray, closing hides the window and keeps the connection. If there is no tray since launch, closing the window quits and disconnects; if the tray is gone temporarily, the window stays open. Quit and Disconnect is in the tray menu and in Settings.") }
                 }
                 ActionButton { objectName: "openNoticesButton"; Layout.fillWidth: true; text: window.tr("Лицензии компонентов", "Component licenses"); onClicked: noticesDialog.open() }
                 ActionButton { text: window.tr("Перечитать состояние", "Reload state"); enabled: window.state.ready && !window.state.busy; onClicked: window.send({command: "reload"}) }

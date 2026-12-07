@@ -249,6 +249,41 @@ class ActiveScenarioTests(unittest.TestCase):
                 tray.check_helper_calls(broken)
 
 
+class NoTrayScenarioTests(unittest.TestCase):
+    def test_close_without_tray_is_quit(self) -> None:
+        # Без трея закрытие окна — «Выйти и отключиться» (ADR-018, T20):
+        # сценарий не нажимает выход отдельно.
+        steps = tray.no_tray_steps()
+        self.assertEqual([step["ui"]["action"] for step in steps["close"]], ["close"])
+        quit_steps = steps["settings-quit"]
+        self.assertEqual(quit_steps[-1]["ui"]["object"], "settingsQuitButton")
+        self.assertFalse(
+            any(
+                step["ui"]["action"] == "quit"
+                for scenario in steps.values()
+                for step in scenario
+            ),
+            "выход без трея не использует пункт меню трея",
+        )
+
+    def test_trace_requires_exit_without_hidden_window(self) -> None:
+        events = [
+            {"tray_available": False, "window_visible": True, "closed": False},
+            {"tray_available": False, "window_visible": True, "closed": True},
+        ]
+        tray.check_no_tray_trace(events)
+        for broken in (
+            # Прежнее поведение: закрытие игнорировалось, приложение не вышло.
+            events[:1],
+            # Окно спрятано без трея: вернуть его нечем.
+            [{**events[0], "window_visible": False}, events[1]],
+            # Трей был доступен: сценарий проверил не то.
+            [{**events[0], "tray_available": True}, events[1]],
+        ):
+            with self.subTest(broken=broken), self.assertRaises(RuntimeError):
+                tray.check_no_tray_trace(broken)
+
+
 class ProcessLifetimeTests(unittest.TestCase):
     def test_exited_leader_remains_reserved_until_group_cleanup(self) -> None:
         import os

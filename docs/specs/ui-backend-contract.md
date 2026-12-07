@@ -19,6 +19,7 @@ helper ([ADR-011](decisions.md#adr-011-только-системный-tun)); в
 | Условие snapshot | Кнопка и карточка |
 | --- | --- |
 | `closed=true` | Команды больше не отправляются; действуют правила завершения host |
+| `quit_failed` | Выход не состоялся: helper не подтвердил Stop. При переходе в `quit_failed` окно переключается на главный экран (выход мог прийти из Настроек или закрытием окна на любой странице), где `mainQuitFailedLabel` объясняет, что повторный выход закроет приложение без отключения и сеть останется заблокированной. Так же при переходе `network_lock` в `network_unlock_failed` (сбой Unlock при выходе или отключении): главный экран показывает карточку блокировки и `connection_error` |
 | `ready=false` | Подключение недоступно, показывается инициализация или ошибка старта |
 | `ready && can_stop` | Основное действие отправляет `stop`; карточка показывает `active_name`, а не новый выбор |
 | `ready && network_lock` | Статус «Сеть заблокирована», текст причины `network_lock`, кнопка `mainUnlockButton` («Разблокировать сеть», `system_unlock`); основная кнопка остаётся «Подключить» по `can_connect` |
@@ -233,14 +234,32 @@ SIGINT/SIGTERM) — явное отключение: backend отправляе�
 `status` — `Stopping`, `system_busy == true`, `system_state == "Unknown"`, а
 `can_stop` остаётся `true`: до ответа helper сессия может быть активна. UI
 показывает «Отключение…» и не предлагает повторное «Отключить» (главная кнопка
-и пункт трея недоступны при `Stopping` и `system_busy`). Пока идёт Unlock,
+и пункт трея недоступны при `Stopping` и `system_busy`). Повторный `shutdown`
+или `stop` без `reconnect`, пока Stop или Unlock явного отключения в полёте,
+присоединяется к нему: backend не отменяет операцию и не перезапускает Stop
+с новым дедлайном, а выход завершается по её итогу. Поэтому «Выйти и
+отключиться» (кнопка настроек, пункт трея, закрытие окна без трея) остаётся
+доступным и при `Stopping`. Пока идёт Unlock,
 `status` — `Stopping`, `system_busy == true`, `can_stop == false`, а
 `network_lock == null`. Успех — `NoManagedPolicy`. Неудачный Stop Unlock не вызывает:
-`can_stop` остаётся, `shutdown` даёт `cleanup_failed`. Неудачный Unlock
+`can_stop` остаётся, `shutdown` даёт `cleanup_failed` и `quit_failed == true`
+(host не закрыт). Пока `quit_failed`, следующий `shutdown` (или SIGINT/SIGTERM)
+закрывает host без нового Stop и без Unlock: сессия брошена, как при потере
+controller, helper останавливает TUN и сохраняет блокировку kill switch.
+`quit_failed` сбрасывает любой `stop` (выход снова обычный, со Stop и Unlock)
+и окончание сессии (`can_stop == false`). При переходе в `quit_failed` окно
+переключается на главный экран, который показывает `mainQuitFailedLabel`:
+повторный выход закроет приложение без отключения, сеть останется
+заблокированной. Неудачный Unlock
 оставляет `can_unlock`, `connection_error` с ошибкой helper и
 `network_lock == "network_unlock_failed"`; `shutdown` в этом случае не
 закрывает host (`closed == false`), повторный `shutdown` (или следующий
-SIGINT/SIGTERM) закрывает его без нового Unlock, блокировка остаётся. Host после
+SIGINT/SIGTERM) закрывает его без нового Unlock, блокировка остаётся. При
+переходе `network_lock` в `network_unlock_failed` окно, как и при
+`quit_failed`, показывается и переключается на главный экран — один раз на
+сбой, с какой бы страницы ни пришёл выход или отключение: карточка «Сеть
+заблокирована» (`mainNetworkLockLabel`, `mainUnlockButton`) и
+`connection_error` есть только там. Host после
 несостоявшегося выхода работает как обычно: следующий `stop` — не выход, а
 планировщик подписок, остановленный выходом, возобновлён. То же после
 `cleanup_failed`.
