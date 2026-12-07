@@ -106,8 +106,9 @@ polkit относит к графической сессии того же UID: 
 Почему `yes`, а не `auth_admin`. С `auth_admin` один цикл Connect → Stop →
 Unlock давал до четырёх диалогов (Prepare, Apply, Stop, Unlock): `auth_admin`
 не сохраняет авторизацию. GUI всегда включает kill switch, поэтому вернуть
-интернет после Stop можно только через Unlock, и пароль на unlock-network
-запрашивался бы при каждом отключении. Ориентир — NetworkManager: его
+интернет после Stop можно только через Unlock: «Отключить» и выход отправляют
+Stop и Unlock подряд ([ADR-018](decisions.md#adr-018-отключить-и-выход-снимают-блокировку-сети)),
+и пароль на unlock-network запрашивался бы при каждом отключении. Ориентир — NetworkManager: его
 `network-control` и `settings.modify.own` разрешены активной сессии без пароля.
 Yonik строже по `allow_inactive` и `allow_any`.
 

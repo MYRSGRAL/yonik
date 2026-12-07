@@ -21,6 +21,7 @@ helper ([ADR-011](decisions.md#adr-011-только-системный-tun)); в
 | `closed=true` | Команды больше не отправляются; действуют правила завершения host |
 | `ready=false` | Подключение недоступно, показывается инициализация или ошибка старта |
 | `ready && can_stop` | Основное действие отправляет `stop`; карточка показывает `active_name`, а не новый выбор |
+| `ready && network_lock` | Статус «Сеть заблокирована», текст причины `network_lock`, кнопка `mainUnlockButton` («Разблокировать сеть», `system_unlock`); основная кнопка остаётся «Подключить» по `can_connect` |
 | `ready && !can_stop && can_connect` | Действие `connect`, карточка показывает `selected_name` |
 | Нет активной сессии и выбранного профиля | Карточка предлагает открыть выбор сервера; подключение недоступно |
 | Остальные случаи | Подключение недоступно, причина — `connect_blocker`; недоступность не означает успешное соединение |
@@ -54,6 +55,18 @@ ID правила маршрутизации, `target` — раздел, где 
 пользовательские правила его не блокируют. Блокировка сети после прошлой
 сессии (`can_unlock`) Connect не блокирует: допустимость решает helper, снять
 блокировку можно отдельной командой.
+
+`network_lock` — причина карточки «Сеть заблокирована» или `null`
+([ADR-018](decisions.md#adr-018-отключить-и-выход-снимают-блокировку-сети)).
+Не `null` ровно тогда, когда `can_unlock && !can_stop` и явное отключение не
+снимает блокировку прямо сейчас. Значения — `message_key` каталога:
+`network_unlock_failed` (Unlock после «Отключить» или выхода не подтверждён),
+`network_lock_connection_lost` (непредвиденный обрыв: State вернул
+`RecoveryRequired` при активной сессии, либо подключение отменено сменой выбора
+или сети) и `network_locked` (причина неизвестна: блокировка прошлого запуска).
+`status` при этом — `RecoveryRequired`, `VerifiedRules` или `Unknown`; UI не
+показывает его как «Отключено». Главный экран показывает `NoManagedPolicy` как «Отключено»: правил
+helper нет, сеть обычная.
 
 Строка маршрутизации (`mainRoutingChip`) под статусом показывает
 `routing_mode`: «Маршрутизация: По правилам · РФ напрямую» (`routing_ru_direct`),
@@ -107,9 +120,9 @@ plain text, без HTML/разметки, исполнения ссылок и �
 | `TunnelStarting` | Туннель запускается; доступ не подтверждён |
 | `VerifiedRules` | Правила сессии helper подтверждены; доступ в интернет не проверяется |
 | `NoManagedPolicy` | Управляемых правил helper нет: сеть в обычном состоянии |
-| `RecoveryRequired` | Осталась блокировка сети; снимается `system_unlock` |
+| `RecoveryRequired` | Осталась блокировка сети; снимается `system_unlock`. Без сессии сопровождается `network_lock` |
 | `Unknown` | Исход операции helper неизвестен; при доступном `can_stop` повторяется `stop` |
-| `Stopping` | Идёт остановка; наличие действия определяется `can_stop` |
+| `Stopping` | Идёт остановка, включая Unlock явного отключения (`system_busy`); наличие действия определяется `can_stop` |
 | Неизвестная строка | Нейтральное неизвестное состояние, без зелёного успеха и выдуманной capability |
 
 Строки `Starting`, `Checking`, `Connected`, `Limited`, `Error` и `CleanupError`
@@ -118,7 +131,21 @@ plain text, без HTML/разметки, исполнения ссылок и �
 подключение в полёте и инвалидирует результаты TCP-проверок.
 
 `stop` — приоритетная отмена сессии, refresh и TCP; отдельной универсальной
-команды `cancel` нет. `cancel_tcp` относится только к TCP и не отключает туннель.
+команды `cancel` нет. `stop` и `shutdown` (выход, а также SIGINT/SIGTERM) —
+явное отключение: backend отправляет helper Stop, а если Stop подтвердил
+остановку и оставил публичную блокировку kill switch (`VerifiedRules` или
+`RecoveryRequired`), сразу отправляет Unlock. Пока идёт Unlock, `status` —
+`Stopping`, `system_busy == true`, `can_stop == false`, а `network_lock ==
+null`. Успех — `NoManagedPolicy`. Неудачный Stop Unlock не вызывает:
+`can_stop` остаётся, `shutdown` даёт `cleanup_failed`. Неудачный Unlock
+оставляет `can_unlock`, `connection_error` с ошибкой helper и
+`network_lock == "network_unlock_failed"`; `shutdown` в этом случае не
+закрывает host (`closed == false`), повторный `shutdown` закрывает его без
+нового Unlock. Внутренние остановки (отмена подключения сменой выбора, сети
+или маршрутизации) и обрыв, обнаруженный State, Unlock не вызывают.
+Автоподключение при старте не меняется: блокировка (`system_recovery_pending`)
+по-прежнему даёт `startup_admission`. `cancel_tcp` относится только к TCP и не
+отключает туннель.
 Интерфейс не должен называть `stop` безобидной отменой одного обновления, когда
 активна сессия. `Unknown` с доступным `can_stop` нельзя рисовать как безопасное
 отключение.
@@ -151,7 +178,9 @@ HTTPS-доступа. Полная диагностика доступна в н
 
 - Подключение: способ подключения (системный TUN, Xray) только для чтения,
   состояние системного помощника (`system_state`) и снятие блокировки сети
-  (`system_unlock`). Команды `set_connection_mode`, `set_listen_port`,
+  (`system_unlock`, «Разблокировать сеть»; та же команда на главном экране при
+  `network_lock` и в «Отключить» трея без сессии). Команды
+  `set_connection_mode`, `set_listen_port`,
   `reset_listen_port`, `set_engine`, `set_probe_target`, `reset_probe_target`,
   `set_proxy_fetch_dns`, `set_system_fake_dns`, `set_system_fake_dns_resolver` и
   `preset_validate` сняты: разбор отклоняет их синхронно как `invalid_input`.

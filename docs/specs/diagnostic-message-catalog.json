@@ -451,6 +451,30 @@
       "retryable": false
     },
     {
+      "code": "NETWORK_LOCKED",
+      "message_key": "network_locked",
+      "ru": "Сеть заблокирована после прошлого подключения, чтобы трафик не ушёл мимо VPN. Подключитесь или разблокируйте сеть.",
+      "en": "The network is blocked after the previous connection so that traffic does not bypass the VPN. Connect or unblock the network.",
+      "stage": "operation",
+      "retryable": false
+    },
+    {
+      "code": "NETWORK_LOCK_CONNECTION_LOST",
+      "message_key": "network_lock_connection_lost",
+      "ru": "Подключение прервалось. Сеть заблокирована, чтобы трафик не ушёл мимо VPN. Подключитесь снова или разблокируйте сеть.",
+      "en": "The connection was interrupted. The network is blocked so that traffic does not bypass the VPN. Connect again or unblock the network.",
+      "stage": "operation",
+      "retryable": false
+    },
+    {
+      "code": "NETWORK_UNLOCK_FAILED",
+      "message_key": "network_unlock_failed",
+      "ru": "Не удалось снять блокировку сети: интернет недоступен. Повторите «Разблокировать сеть» или подключитесь.",
+      "en": "Could not remove the network block: the internet is unavailable. Retry “Unblock network” or connect.",
+      "stage": "operation",
+      "retryable": false
+    },
+    {
       "code": "ROUTING_STALE",
       "message_key": "routing_stale",
       "ru": "Черновик изменился. Ввод сохранён в форме; откройте актуальное правило заново или явно создайте новое.",

@@ -188,11 +188,21 @@ binary there. Normal launches stay visible; hidden launch requires a registered
 tray, otherwise the window appears.
 
 Closing the window with a working tray can hide it and leave the session running.
-Choose **Quit** in the tray for full exit and wait for shutdown. Relaunching with
+Choose **Quit and Disconnect** in the tray for full exit and wait for shutdown. Relaunching with
 the same data-dir restores the existing instance. If the outcome of Stop is
 unknown, repeat Stop if offered and retain a sanitized error description.
-"Network recovery required" means the network lock remains: remove it in
-**Settings → Connection**. Do not flush network state manually.
+
+**Disconnect** (in the window and the tray) and **Quit and Disconnect** stop the
+tunnel and remove the network block: afterwards the internet works as without the
+VPN. If the connection drops on its own (the engine crashed, the network changed,
+the helper restarted, the computer slept), the network stays blocked so that
+traffic does not bypass the VPN. The main screen then shows "Network blocked"
+with the reason: press **Connect** or **Unblock network** (the same action is in
+**Settings → Connection** and in the tray **Disconnect** item). If the block
+cannot be removed on quit, the application stays open and shows its window;
+quitting again leaves the network blocked: remove the block after the next
+launch. Do not flush
+network state manually.
 
 Diagnostics offers a sanitized export and bounded rotating disk logs. Check
 the exported contents before sharing; software checks do not establish physical

@@ -1446,6 +1446,14 @@ struct Snapshot {
     system_state: &'static str,
     can_unlock: bool,
     system_recovery_pending: bool,
+    /// Причина последней блокировки сети для карточки «Сеть заблокирована»;
+    /// в снимок попадает только через `network_lock()`.
+    #[serde(skip)]
+    network_lock_reason: Option<&'static str>,
+    /// Явное отключение подтвердило Stop и ждёт Unlock (ADR-018): блокировка
+    /// ещё снимается, карточку «Сеть заблокирована» не показываем.
+    #[serde(skip)]
+    disconnecting: bool,
     system_busy: bool,
     system_tun_available: bool,
     status: &'static str,
@@ -1570,6 +1578,8 @@ impl Snapshot {
             system_state: "Unknown",
             can_unlock: false,
             system_recovery_pending: false,
+            network_lock_reason: None,
+            disconnecting: false,
             system_busy: false,
             system_tun_available: false,
             status: "Disconnected",
@@ -1744,15 +1754,23 @@ impl Snapshot {
             }
         }
     }
+    /// Сеть заблокирована, а останавливать нечего: карточка с причиной,
+    /// действиями «Разблокировать сеть» и «Подключить» (ADR-018).
+    fn network_lock(&self) -> Option<&'static str> {
+        (self.can_unlock && !self.can_stop && !self.disconnecting)
+            .then(|| self.network_lock_reason.unwrap_or(NETWORK_LOCKED))
+    }
     fn emit(&self, callback: &Callback) {
         #[derive(Serialize)]
         struct View<'a> {
             #[serde(flatten)]
             snapshot: &'a Snapshot,
+            network_lock: Option<&'static str>,
             error_contexts: Vec<crate::diagnostics::context::ErrorContext>,
         }
         let view = View {
             snapshot: self,
+            network_lock: self.network_lock(),
             error_contexts: [
                 self.error_contexts.matching(Slot::Error, self.error, None),
                 self.error_contexts
@@ -4528,6 +4546,12 @@ async fn run(
     let mut system_flight: Option<Flight> = None;
     let mut system_stop = false;
     let mut system_active = false;
+    // ADR-018: явные «Отключить» и выход ждут результата своего Stop, а при
+    // оставшейся блокировке kill switch затем выполняют Unlock. Внутренние
+    // остановки (смена выбора или сети во время подключения) блокировку
+    // сохраняют.
+    let mut disconnect_requested = false;
+    let mut disconnect_unlock = false;
     let mut system_poll = tokio::time::interval(Duration::from_secs(2));
     let mut refreshing: Option<RefreshTask> = None;
     type LocalTask = (
@@ -4714,6 +4738,8 @@ async fn run(
                 if changed.is_err() { quitting = true; }
                 if system_active || system_flight.is_some() {
                     system_stop |= system_active || system_flight.as_ref().is_some_and(|flight| flight.mutating);
+                    // Приоритетный канал получают только Stop и Shutdown пользователя.
+                    disconnect_requested |= system_stop;
                     actor.state.system_busy = true;
                     actor.state.system_state = "Unknown";
                     actor.state.status = "Unknown";
@@ -4756,6 +4782,7 @@ async fn run(
                 if let Some(flight) = system_flight.take() {
                     // После долгого State recovery-действия получают окно до следующего poll.
                     system_poll.reset();
+                    if flight.unlocking { actor.state.disconnecting = false; }
                     if let Some(request_id) = flight.request_id {
                         actor.state.routing_ack = Some(RoutingAck { request_id, saved_id: None, error: Some("cancelled") });
                     }
@@ -4786,10 +4813,18 @@ async fn run(
                                 actor.state.system_state = "Unknown";
                                 actor.state.status = "Unknown";
                             } else {
-                                if flight.connecting || (flight.mutating && result.is_err()) { system_active = flight_may_be_active(flight.connecting, reached_helper, &result); }
+                                let was_active = system_active;
+                                let unlocked = matches!(result, Ok(SystemState::NoManagedPolicy));
+                                if flight.connecting || (flight.mutating && !flight.unlocking && result.is_err()) { system_active = flight_may_be_active(flight.connecting, reached_helper, &result); }
+                                let mut retained_after_stop = false;
                                 if flight.stopping {
                                     system_active = !matches!(result, Ok(SystemState::NoManagedPolicy | SystemState::VerifiedRules | SystemState::RecoveryRequired));
                                     system_stop = false;
+                                    retained_after_stop = stop_retained_block(&result);
+                                    // ADR-018: Unlock только после подтверждённого Stop явного
+                                    // отключения; неудачный Stop оставляет «Отключить» доступным.
+                                    disconnect_unlock = disconnect_requested && retained_after_stop;
+                                    disconnect_requested = false;
                                 }
                                 match result {
                                     Ok(state) => {
@@ -4798,10 +4833,27 @@ async fn run(
                                             SystemState::TunnelStarting | SystemState::Unknown => system_active = true,
                                             // После State остаётся публичная блокировка, а worker
                                             // и ресурсы сессии уже завершены самим helper.
-                                            SystemState::RecoveryRequired if !flight.mutating => system_active = false,
+                                            SystemState::RecoveryRequired if !flight.mutating => {
+                                                // Непредвиденный обрыв (worker, сеть, helper, сон):
+                                                // kill switch держит блокировку, Unlock не выполняется.
+                                                if was_active { actor.state.network_lock_reason = Some(NETWORK_LOCK_CONNECTION_LOST); }
+                                                system_active = false;
+                                            }
                                             _ => {}
                                         }
-                                        record_system(&mut actor.state, state)
+                                        record_system(&mut actor.state, state);
+                                        if flight.connecting && matches!(state, SystemState::TunnelStarting | SystemState::VerifiedRules) {
+                                            actor.state.network_lock_reason = None;
+                                        }
+                                        if disconnect_unlock {
+                                            // Блокировку снимает следующий Unlock: это ещё отключение.
+                                            actor.state.status = "Stopping";
+                                            actor.state.disconnecting = true;
+                                        } else if retained_after_stop {
+                                            // Внутренняя остановка (подключение отменено сменой
+                                            // выбора или сети) сохраняет блокировку kill switch.
+                                            actor.state.network_lock_reason = Some(NETWORK_LOCK_CONNECTION_LOST);
+                                        }
                                     },
                                     Err(error) => {
                                         record_system(&mut actor.state, SystemState::Unknown);
@@ -4813,11 +4865,19 @@ async fn run(
                                         actor.state.error_contexts.set_generation(Slot::Connection, helper_cause(error), Some(flight.generation));
                                     }
                                 }
+                                if flight.unlocking && !unlocked {
+                                    // Не «Отключено»: сеть заблокирована, доступны
+                                    // «Разблокировать сеть» и «Подключить» (ADR-018).
+                                    actor.state.network_lock_reason = Some(NETWORK_UNLOCK_FAILED);
+                                    // Выход не скрывает оставшуюся блокировку: приложение
+                                    // остаётся открытым с карточкой, повторный выход её сохраняет.
+                                    if quitting && flight.disconnecting && !system_active { quitting = false; }
+                                }
                             }
                         }
                         Err(_) => { record_system(&mut actor.state, SystemState::Unknown); system_active = true; }
                     }
-                    actor.state.system_busy = false;
+                    actor.state.system_busy = disconnect_unlock;
                     actor.state.can_stop = system_active || system_stop;
                     if !actor.state.can_stop { actor.state.active_name = None; actor.state.active_engine = None; actor.state.active_routing_revision = None; actor.state.active_routing_fingerprint = None; }
                     actor.emit();
@@ -5643,6 +5703,11 @@ async fn run(
             }
             system_stop = true;
         }
+        if !system_stop {
+            // Остановки не будет (например, подключение отменено до клиента
+            // шины): намерение не переносится на следующий внутренний Stop.
+            disconnect_requested = false;
+        }
         if system_stop && system_flight.is_none() {
             let generation = control.generation.load(Ordering::SeqCst);
             system_flight = Some(Flight::start(
@@ -5654,12 +5719,27 @@ async fn run(
             ));
             actor.state.system_busy = true;
             actor.emit();
+        } else if disconnect_unlock && system_flight.is_none() {
+            disconnect_unlock = false;
+            let generation = control.generation.load(Ordering::SeqCst);
+            let mut flight = Flight::start(
+                system_session.take(),
+                Operation::Unlock,
+                system_revision(&actor),
+                generation,
+                actor.event_log.clone(),
+            );
+            flight.disconnecting = true;
+            system_flight = Some(flight);
+            actor.state.system_busy = true;
+            actor.emit();
         }
         if quitting
             && preset_job.is_none()
             && !actor.logs_save.active()
             && system_flight.is_none()
             && !system_stop
+            && !disconnect_unlock
             && batch_running.is_none()
             && refreshing.is_none()
             && tcp_running.is_none()
@@ -7514,6 +7594,20 @@ fn system_revision(actor: &Actor) -> ProfileRevision {
         generation: actor.state.revision as u64,
     }
 }
+/// Ключи каталога для карточки «Сеть заблокирована» (ADR-018): причина
+/// неизвестна (старт, прежний запуск), непредвиденный обрыв, сбой Unlock.
+const NETWORK_LOCKED: &str = "network_locked";
+const NETWORK_LOCK_CONNECTION_LOST: &str = "network_lock_connection_lost";
+const NETWORK_UNLOCK_FAILED: &str = "network_unlock_failed";
+
+/// Stop подтвердил остановку захвата, а публичная блокировка kill switch
+/// осталась: явное отключение продолжает Unlock (ADR-018).
+fn stop_retained_block(result: &std::result::Result<SystemState, ClientError>) -> bool {
+    matches!(
+        result,
+        Ok(SystemState::VerifiedRules | SystemState::RecoveryRequired)
+    )
+}
 fn record_system(snapshot: &mut Snapshot, state: SystemState) {
     let label = match state {
         SystemState::Unknown => "Unknown",
@@ -7526,7 +7620,10 @@ fn record_system(snapshot: &mut Snapshot, state: SystemState) {
     snapshot.status = label;
     // Unknown — потеря доказательства, а не доказательство отсутствия ресурсов.
     match state {
-        SystemState::NoManagedPolicy => snapshot.system_recovery_pending = false,
+        SystemState::NoManagedPolicy => {
+            snapshot.system_recovery_pending = false;
+            snapshot.network_lock_reason = None;
+        }
         SystemState::TunnelStarting
         | SystemState::VerifiedRules
         | SystemState::RecoveryRequired => {
@@ -7704,6 +7801,10 @@ pub(crate) struct Flight {
     pub source_generation: Option<i64>,
     pub connecting: bool,
     stopping: bool,
+    /// Unlock не запускает захват: его сбой не делает сессию активной.
+    unlocking: bool,
+    /// Unlock — продолжение явного «Отключить» или выхода (ADR-018).
+    disconnecting: bool,
     pub mutating: bool,
 }
 impl Flight {
@@ -7723,6 +7824,7 @@ impl Flight {
             _ => None,
         };
         let stopping = matches!(operation, Operation::Stop);
+        let unlocking = matches!(operation, Operation::Unlock);
         let mutating = !matches!(operation, Operation::State);
         let (cancel, cancellation) = Cancellation::new();
         let task = tokio::spawn(async move {
@@ -7792,6 +7894,8 @@ impl Flight {
             source_generation: None,
             connecting,
             stopping,
+            unlocking,
+            disconnecting: false,
             mutating,
         }
     }
@@ -7864,6 +7968,85 @@ mod system_recovery_tests {
         assert!(!snapshot.can_unlock);
         record_system(&mut snapshot, SystemState::Unknown);
         assert!(!snapshot.system_recovery_pending);
+    }
+
+    #[test]
+    fn unlock_следует_только_за_подтверждённым_stop_с_блокировкой() {
+        for retained in [SystemState::VerifiedRules, SystemState::RecoveryRequired] {
+            assert!(stop_retained_block(&Ok(retained)));
+        }
+        // Блокировки нет или остановка не подтверждена: Unlock не нужен либо
+        // недопустим, «Отключить» остаётся доступным для повтора.
+        for state in [
+            SystemState::NoManagedPolicy,
+            SystemState::TunnelStarting,
+            SystemState::Unknown,
+        ] {
+            assert!(!stop_retained_block(&Ok(state)));
+        }
+        for error in [
+            ClientError::Timeout,
+            ClientError::Unavailable,
+            ClientError::OwnerLost,
+            ClientError::Denied,
+        ] {
+            assert!(!stop_retained_block(&Err(error)));
+        }
+    }
+
+    #[test]
+    fn карточка_блокировки_только_без_сессии_и_вне_отключения() {
+        let mut snapshot = Snapshot::new(true);
+        assert_eq!(snapshot.network_lock(), None);
+        record_system(&mut snapshot, SystemState::RecoveryRequired);
+        assert_eq!(snapshot.network_lock(), Some(NETWORK_LOCKED));
+        // Активная сессия: действие — «Отключить», а не разблокирование.
+        snapshot.can_stop = true;
+        assert_eq!(snapshot.network_lock(), None);
+        snapshot.can_stop = false;
+        // Stop подтверждён, Unlock ещё идёт: это «Отключение…».
+        snapshot.disconnecting = true;
+        assert_eq!(snapshot.network_lock(), None);
+        snapshot.disconnecting = false;
+        snapshot.network_lock_reason = Some(NETWORK_UNLOCK_FAILED);
+        // Неизвестный исход Unlock не выдаётся за «Отключено».
+        record_system(&mut snapshot, SystemState::Unknown);
+        assert_eq!(snapshot.network_lock(), Some(NETWORK_UNLOCK_FAILED));
+        record_system(&mut snapshot, SystemState::NoManagedPolicy);
+        assert_eq!(snapshot.network_lock(), None);
+        assert_eq!(snapshot.network_lock_reason, None);
+    }
+
+    #[test]
+    fn ключи_карточки_блокировки_есть_в_каталоге_и_error_text() {
+        let catalog: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../docs/specs/diagnostic-message-catalog.json"
+        ))
+        .expect("каталог");
+        let qml = include_str!("../qml/Main.qml");
+        let error_text = qml
+            .split("function errorText(key)")
+            .nth(1)
+            .and_then(|rest| rest.split("\n    DesktopBridge").next())
+            .expect("errorText");
+        for key in [
+            NETWORK_LOCKED,
+            NETWORK_LOCK_CONNECTION_LOST,
+            NETWORK_UNLOCK_FAILED,
+        ] {
+            assert!(
+                catalog["messages"]
+                    .as_array()
+                    .expect("messages")
+                    .iter()
+                    .any(|item| item["message_key"] == key),
+                "{key} нет в каталоге"
+            );
+            assert!(
+                error_text.contains(&format!("{key}: [")),
+                "{key} нет в errorText"
+            );
+        }
     }
 }
 
