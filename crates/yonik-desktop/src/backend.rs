@@ -471,6 +471,10 @@ enum Command {
     SystemUnlock,
     Connect,
     Stop,
+    /// Stop для «Переподключиться»: та же внутренняя остановка, что при смене
+    /// выбора во время подключения, — без Unlock (ADR-018). Блокировка kill
+    /// switch держится до нового подключения, окна без защиты нет.
+    StopKeepLock,
     Shutdown,
 }
 impl Command {
@@ -938,6 +942,7 @@ impl DesktopHost {
                 | Command::SystemUnlock
                 | Command::Connect
                 | Command::Stop
+                | Command::StopKeepLock
                 | Command::Shutdown
                 | Command::CheckTcp
                 | Command::CheckBatch
@@ -4583,6 +4588,9 @@ async fn run(
     // сохраняют.
     let mut disconnect_requested = false;
     let mut disconnect_unlock = false;
+    // Stop без Unlock для «Переподключиться» (`stop_keep_lock`): оставшаяся
+    // блокировка — следствие действия пользователя, а не обрыва.
+    let mut reconnect_stop = false;
     let mut system_poll = tokio::time::interval(Duration::from_secs(2));
     let mut refreshing: Option<RefreshTask> = None;
     type LocalTask = (
@@ -4848,7 +4856,9 @@ async fn run(
                                 let unlocked = matches!(result, Ok(SystemState::NoManagedPolicy));
                                 if flight.connecting || (flight.mutating && !flight.unlocking && result.is_err()) { system_active = flight_may_be_active(flight.connecting, reached_helper, &result); }
                                 let mut retained_after_stop = false;
+                                let mut reconnect_lock = false;
                                 if flight.stopping {
+                                    reconnect_lock = std::mem::take(&mut reconnect_stop);
                                     system_active = !matches!(result, Ok(SystemState::NoManagedPolicy | SystemState::VerifiedRules | SystemState::RecoveryRequired));
                                     system_stop = false;
                                     retained_after_stop = stop_retained_block(&result);
@@ -4882,8 +4892,9 @@ async fn run(
                                             actor.state.disconnecting = true;
                                         } else if retained_after_stop {
                                             // Внутренняя остановка (подключение отменено сменой
-                                            // выбора или сети) сохраняет блокировку kill switch.
-                                            actor.state.network_lock_reason = Some(NETWORK_LOCK_CONNECTION_LOST);
+                                            // выбора или сети, «Переподключиться») сохраняет
+                                            // блокировку kill switch.
+                                            actor.state.network_lock_reason = Some(if reconnect_lock { NETWORK_LOCKED } else { NETWORK_LOCK_CONNECTION_LOST });
                                         }
                                     },
                                     Err(error) => {
@@ -5610,12 +5621,29 @@ async fn run(
                             actor.state.status = "Unknown"; Ok(())
                         }
                     }
+                    // Остановка или Unlock уже идут: второй Stop не нужен.
+                    Command::StopKeepLock if system_flight.as_ref().is_some_and(|flight| flight.stopping || flight.unlocking) || system_stop => Err(DesktopError("busy").into()),
+                    Command::StopKeepLock => {
+                        // Подключение в полёте отменяется так же, как сменой выбора;
+                        // State (фоновый или ручной) дожидается своего итога.
+                        if let Some(flight) = system_flight.as_ref().filter(|flight| flight.connecting) { flight.cancel.send_replace(true); }
+                        if system_active || system_flight.as_ref().is_some_and(|flight| flight.mutating) {
+                            system_stop = true;
+                            reconnect_stop = true;
+                            actor.state.system_busy = true;
+                            actor.state.system_state = "Unknown";
+                            actor.state.status = "Unknown";
+                        }
+                        Ok(())
+                    }
                     Command::Connect if actor.routing_revision.is_none() => Err(DesktopError("routing_storage").into()),
                     command @ (Command::Connect | Command::RoutingApply { .. }) => {
                         let request_id = if let Command::RoutingApply { request_id, .. } = &command { Some(*request_id) } else { None };
                         if let Err(error) = actor.check_routing_apply(&command).await { Err(error.into()) }
                         else if let Some(blocker) = actor.connect_blocker() { Err(DesktopError(blocker.key()).into()) }
-                        else if actor.state.can_stop || (request_id.is_some() && actor.state.system_recovery_pending) || system_flight.is_some() || refreshing.is_some() || system_stop { Err(DesktopError("busy").into()) }
+                        // Блокировка сети после `stop_keep_lock` не превращается в «занято», как и
+                        // для Connect: допустимость решает helper (ADR-018).
+                        else if actor.state.can_stop || system_flight.is_some() || refreshing.is_some() || system_stop { Err(DesktopError("busy").into()) }
                         else if actor.pending.is_some() || scheduled.review.is_some() { Err(DesktopError("review_required").into()) }
                         else if let Err(error) = actor.refresh_full_profile_server(&control, envelope.generation).await { Err(error) }
                         else if let Some(profile) = actor.selected.as_ref() {
@@ -5750,6 +5778,7 @@ async fn run(
             // Остановки не будет (например, подключение отменено до клиента
             // шины): намерение не переносится на следующий внутренний Stop.
             disconnect_requested = false;
+            reconnect_stop = false;
         }
         if system_stop && system_flight.is_none() {
             let generation = control.generation.load(Ordering::SeqCst);

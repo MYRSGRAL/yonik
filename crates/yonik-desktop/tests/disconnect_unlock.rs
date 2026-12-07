@@ -125,6 +125,30 @@ fn трей_отключает_и_разблокирует_той_же_кома�
     assert!(tray.contains("Сеть заблокирована"));
 }
 
+/// «Переподключиться» останавливает сессию без Unlock: явный `stop` снял бы
+/// блокировку kill switch и до новой сессии трафик шёл бы мимо VPN.
+#[test]
+fn переподключение_останавливает_без_снятия_блокировки() {
+    let source = include_str!("../qml/Main.qml");
+    let reconnect = source
+        .split("function reconnectRouting() {")
+        .nth(1)
+        .and_then(|rest| rest.split("\n    }\n").next())
+        .expect("reconnectRouting");
+    assert!(
+        reconnect.contains(r#"JSON.stringify({command: "stop_keep_lock"})"#),
+        "{reconnect}"
+    );
+    assert!(!reconnect.contains(r#"command: "stop"}"#), "{reconnect}");
+    let continuation = source
+        .split("function continueReconnect(next) {")
+        .nth(1)
+        .and_then(|rest| rest.split("\n    }\n").next())
+        .expect("continueReconnect");
+    assert!(continuation.contains(r#"command: "routing_apply""#));
+    assert!(!continuation.contains("system_unlock"), "{continuation}");
+}
+
 /// Снимки одного host: ожидание с полным журналом для проверки переходов.
 struct Probe {
     host: DesktopHost,
@@ -314,6 +338,48 @@ fn явное_отключение_снимает_блокировку_в_доч
             "во время отключения нет карточки блокировки: {snapshot}"
         );
     }
+
+    // 1a. «Переподключиться»: Stop без Unlock, блокировка kill switch держится
+    // до новой сессии, затем routing_apply подключает из заблокированного
+    // состояния. Окна с обычной сетью между сессиями нет.
+    probe.connect();
+    let calls = helper.calls().len();
+    let snapshots = probe.mark();
+    probe.send(json!({"command":"stop_keep_lock"}));
+    let kept = probe.wait("остановлено без Unlock", &|v| {
+        v["can_stop"] == false && v["system_busy"] == false && v["can_unlock"] == true
+    });
+    assert_eq!(effects(&helper, calls), ["Stop"], "Unlock не вызывается");
+    assert_eq!(kept["network_lock"], "network_locked", "{kept}");
+    assert!(kept["connection_error"].is_null(), "{kept}");
+    for snapshot in probe.since(snapshots) {
+        assert!(
+            !matches!(snapshot["status"].as_str(), Some("NoManagedPolicy")),
+            "блокировка не снималась: {snapshot}"
+        );
+    }
+    probe.send(json!({
+        "command": "routing_apply",
+        "expected_revision": kept["routing_revision"],
+        "request_id": 7001,
+        "source_generation": kept["source_generation"],
+        "snapshot_revision": kept["revision"],
+        "selected_profile_id": kept["selected_profile"],
+    }));
+    let reconnected = probe.wait("переподключено", &|v| {
+        v["status"] == "TunnelStarting" && v["system_busy"] == false
+    });
+    assert_eq!(reconnected["can_stop"], true, "{reconnected}");
+    assert!(reconnected["network_lock"].is_null(), "{reconnected}");
+    assert!(
+        reconnected["routing_ack"]["error"].is_null(),
+        "{reconnected}"
+    );
+    assert_eq!(effects(&helper, calls), ["Stop"], "Unlock не вызывается");
+    let calls = helper.calls().len();
+    probe.send(json!({"command":"stop"}));
+    probe.wait("отключено после переподключения", &disconnected);
+    assert_eq!(effects(&helper, calls), ["Stop", "Unlock"]);
 
     // 2. Сбой Unlock: не «Отключено», а «Сеть заблокирована» с повтором и Connect.
     probe.connect();

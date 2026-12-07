@@ -171,7 +171,8 @@ custom Russian list and the route check live in the collapsed **Custom rules**
 block. Per-application rules can’t be combined with the local network and other
 VPN exceptions yet: turn one of them off. Changes apply when connecting; while a
 session runs and the changes affect routing, the section offers **Reconnect to
-apply**. If the new settings would prevent connecting (for example, an
+apply**. The network stays blocked while reconnecting, so traffic does not
+bypass the VPN. If the new settings would prevent connecting (for example, an
 application rule together with the exceptions), the section names the reason and
 the current connection keeps running. A full Xray profile sets its own routing.
 

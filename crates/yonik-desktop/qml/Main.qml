@@ -260,7 +260,9 @@ ApplicationWindow {
     // Отказ «Переподключиться» виден и после отключения, до следующей команды.
     readonly property bool routingReconnectFailed: routingCommand === "routing_apply" && !routingPending
         && !!(routingFeedback && routingFeedback.error)
-    // «Переподключиться»: Stop, затем routing_apply с проверкой текущей ревизии и выбора.
+    // «Переподключиться»: Stop без Unlock (`stop_keep_lock`), затем routing_apply с
+    // проверкой текущей ревизии и выбора. Блокировка kill switch держится до новой
+    // сессии: окна, когда трафик идёт мимо VPN, нет (ADR-018).
     property bool routingReconnectPending: false
     function reconnectRouting() {
         // Причину отказа новой сессии backend называет до Stop: сессию, которую
@@ -269,7 +271,7 @@ ApplicationWindow {
         // Флаг ставится до dispatch: синхронный отказ передачи успевает его снять.
         routingReconnectPending = true
         commandContext = "connection"
-        backend.dispatch(JSON.stringify({command: "stop"}))
+        backend.dispatch(JSON.stringify({command: "stop_keep_lock"}))
     }
     function continueReconnect(next) {
         if (!routingReconnectPending) return
