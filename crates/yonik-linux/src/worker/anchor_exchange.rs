@@ -87,6 +87,7 @@ impl Challenge {
         self.exchange_marker(stream, pid, uid, OFFER)
     }
     /// Отдельное ожидаемое v3 состояние: legacy fallback здесь невозможен.
+    #[cfg(test)]
     pub(crate) fn exchange_kernel(
         mut self,
         stream: &UnixStream,
