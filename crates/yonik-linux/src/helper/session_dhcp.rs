@@ -1,6 +1,6 @@
 use super::{
     ARPHRD_ETHER, Backend, IFF_LOOPBACK, IFF_UP, Journal, LinuxTopology, PublicBlockPolicy,
-    PublicPolicyPhase, SafetyTask, diagnostic_result, fresh_cancel,
+    PublicPolicyPhase, SafetyTask, diagnostic_probe, fresh_cancel,
 };
 use crate::{
     Cancellation,
@@ -43,7 +43,7 @@ async fn capture_leases(
         .map(|index| {
             let mut token = cancel.clone();
             async move {
-                diagnostic_result(
+                diagnostic_probe(
                     "dhcp_capture_lease",
                     tokio::time::timeout(timeout, async {
                         let result = DhcpNetworkdLease::capture_managed(index, &mut token).await;
@@ -114,7 +114,7 @@ pub(super) async fn select_policy(
 }
 
 pub(super) async fn check_policy(nft: &mut NftExecutor, policy: &PublicBlockPolicy) -> bool {
-    diagnostic_result(
+    diagnostic_probe(
         "dhcp_nft_preflight",
         tokio::time::timeout(ADMISSION_TIMEOUT, nft.check_public_policy(policy))
             .await
@@ -244,7 +244,7 @@ impl Backend {
         )
         .await;
         if let Ok(mut nft) = self.executor(journal.ownership()) {
-            let _refresh = diagnostic_result(
+            let _refresh = diagnostic_probe(
                 "dhcp_refresh",
                 nft.refresh_dhcp_renewals(
                     journal,
@@ -275,7 +275,7 @@ impl Backend {
         // При восстановлении также пробуем отозвать его сразу.
         if let Some((journal, revision, _)) = self.dhcp_policy() {
             if let Ok(mut nft) = self.executor(journal.ownership()) {
-                let _revoke = diagnostic_result(
+                let _revoke = diagnostic_probe(
                     "dhcp_revoke",
                     tokio::time::timeout(REVOKE_BUDGET, nft.revoke_dhcp_renewal(journal, revision))
                         .await

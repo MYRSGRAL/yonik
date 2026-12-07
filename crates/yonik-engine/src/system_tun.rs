@@ -1,7 +1,12 @@
 //! Системный TUN inbound; сетью и проверкой применённого состояния владеет host.
 use crate::{CompileError, CompiledConfig, Engine, PolicyCompileError, compile};
 use serde_json::{Value, json};
-use std::{fmt, net::IpAddr, num::NonZeroU16, str::FromStr};
+use std::{
+    fmt,
+    net::{IpAddr, Ipv4Addr, SocketAddrV4},
+    num::NonZeroU16,
+    str::FromStr,
+};
 use yonik_domain::Policy;
 use yonik_import::{ParsedServer, Protocol};
 
@@ -94,7 +99,198 @@ impl fmt::Debug for SystemTun {
     }
 }
 
+/// Встроенные резолверы DNS внутри туннеля в порядке опроса.
+const TUNNEL_DNS_PRIMARY: Ipv4Addr = Ipv4Addr::new(1, 1, 1, 1);
+const TUNNEL_DNS_FALLBACK: Ipv4Addr = Ipv4Addr::new(8, 8, 8, 8);
+const DNS_PORT: u16 = 53;
+/// Тег DNS-модуля Xray (по нему правило отправляет запросы модуля к
+/// резолверам в proxy) и DNS-сервера sing-box.
+const TUNNEL_DNS_TAG: &str = "tunnel-dns";
+const XRAY_DNS_OUTBOUND_TAG: &str = "dns-out";
+/// Входы и выходы, с которыми перехват DNS несовместим: собственные теги и
+/// stub/reinject Fake DNS, где DNS приложений принимает stub helper.
+const TUNNEL_DNS_CONFLICTING_TAGS: [&str; 4] = [
+    TUNNEL_DNS_TAG,
+    XRAY_DNS_OUTBOUND_TAG,
+    "fake-dns-stub",
+    "fake-ip-reinject",
+];
+/// Типы записей A и AAAA (RFC 1035, RFC 3596) в формате списка Xray.
+const XRAY_ADDRESS_QUERY_TYPES: &str = "1,28";
+
+/// DNS приложений внутри системного TUN: встроенные публичные резолверы,
+/// запросы к ним идут по TCP через proxy (работает и при прокси без UDP),
+/// ответы только IPv4. Прямой DNS к провайдеру в РФ подменяется, поэтому
+/// достоверен только DNS, выходящий в интернет на стороне прокси-сервера.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TunnelDns {
+    resolvers: [SocketAddrV4; 2],
+}
+impl TunnelDns {
+    /// Cloudflare, затем Google; порт 53, транспорт TCP, стратегия IPv4-only.
+    pub const fn builtin() -> Self {
+        Self {
+            resolvers: [
+                SocketAddrV4::new(TUNNEL_DNS_PRIMARY, DNS_PORT),
+                SocketAddrV4::new(TUNNEL_DNS_FALLBACK, DNS_PORT),
+            ],
+        }
+    }
+    /// Резолверы в порядке опроса.
+    pub fn resolvers(&self) -> &[SocketAddrV4] {
+        &self.resolvers
+    }
+    fn primary(&self) -> SocketAddrV4 {
+        self.resolvers[0]
+    }
+}
+
+/// Что `with_tunnel_dns` добавляет в конфиг выбранного ядра.
+struct TunnelDnsParts {
+    /// Секция `dns` верхнего уровня.
+    dns: Value,
+    /// Отдельный DNS outbound (только Xray).
+    outbound: Option<Value>,
+    /// Правила, которые встают в начало списка маршрутизации.
+    rules: Vec<Value>,
+}
+impl TunnelDnsParts {
+    fn new(engine: Engine, dns: &TunnelDns) -> Self {
+        let primary = dns.primary();
+        match engine {
+            // A/AAAA отвечает DNS-модуль (queryStrategy отдаёт на AAAA пустой
+            // ответ), остальные типы пересылаются основному резолверу как
+            // есть: по умолчанию Xray отвечал бы на них пустым NOERROR.
+            // Пересылка идёт через dialerProxy, а не напрямую провайдеру.
+            Engine::Xray => Self {
+                dns: json!({
+                    "servers": dns.resolvers.iter().map(|r| format!("tcp://{r}")).collect::<Vec<_>>(),
+                    "queryStrategy": "UseIPv4",
+                    "tag": TUNNEL_DNS_TAG,
+                }),
+                outbound: Some(json!({
+                    "tag": XRAY_DNS_OUTBOUND_TAG,
+                    "protocol": "dns",
+                    "settings": {
+                        "rewriteNetwork": "tcp",
+                        "rewriteAddress": primary.ip().to_string(),
+                        "rewritePort": primary.port(),
+                        "rules": [
+                            {"action": "hijack", "qType": XRAY_ADDRESS_QUERY_TYPES},
+                            {"action": "direct"},
+                        ],
+                    },
+                    "streamSettings": {"sockopt": {"dialerProxy": "proxy"}},
+                })),
+                rules: vec![
+                    json!({"type":"field","inboundTag":["system-tun"],"port":DNS_PORT.to_string(),
+                        "network":"tcp,udp","outboundTag":XRAY_DNS_OUTBOUND_TAG}),
+                    json!({"type":"field","inboundTag":[TUNNEL_DNS_TAG],"outboundTag":"proxy"}),
+                ],
+            },
+            // DNS-модуль sing-box пересылает любые типы запросов сам; на AAAA
+            // при ipv4_only отвечает пустым ответом. Неявного перехода на
+            // следующий сервер у sing-box нет, поэтому задан только основной
+            // резолвер; продуктовое ядро — Xray.
+            Engine::SingBox => Self {
+                dns: json!({
+                    "servers": [{"type":"tcp","tag":TUNNEL_DNS_TAG,"server":primary.ip().to_string(),
+                        "server_port":primary.port(),"detour":"proxy"}],
+                    "final": TUNNEL_DNS_TAG,
+                    "strategy": "ipv4_only",
+                }),
+                outbound: None,
+                rules: vec![
+                    json!({"inbound":["system-tun"],"port":[DNS_PORT],"action":"hijack-dns"}),
+                ],
+            },
+        }
+    }
+}
+
+/// Число элементов `section` (inbounds/outbounds) с тегом `tag`.
+fn tagged(value: &Value, section: &str, tag: &str) -> Result<usize, CompileError> {
+    Ok(value[section]
+        .as_array()
+        .ok_or(CompileError::InvalidParameter)?
+        .iter()
+        .filter(|item| item["tag"] == tag)
+        .count())
+}
+
 impl CompiledConfig {
+    /// DNS приложений из system-tun обслуживает ядро: порт 53 (TCP и UDP) с
+    /// входа system-tun уходит в DNS-модуль ядра, а тот обращается к
+    /// встроенным резолверам по TCP через proxy. Хост (`resolv.conf`,
+    /// resolved) не меняется, поэтому способ не зависит от менеджера DNS.
+    ///
+    /// Правила перехвата встают первыми: выше LAN, приватных сетей, правил
+    /// пользователя, пресета и действия по умолчанию. Служебные правила
+    /// probe, guard и sniff не относятся ни к порту 53 system-tun, ни к
+    /// DNS-модулю, поэтому их порядок не важен. Число `policy_rules`
+    /// отсчитывается с конца и не меняется.
+    ///
+    /// Повторный вызов с теми же резолверами не меняет конфиг; сочетается с
+    /// `route_tun_dns_via_proxy` в любом порядке. Конфиг Fake DNS или с
+    /// собственной секцией DNS отклоняется: там DNS принимает другой модуль.
+    /// Адаптер TUN sing-box остаётся с `dns_mode: disabled`:
+    /// сетью владеет helper.
+    pub fn with_tunnel_dns(mut self, dns: &TunnelDns) -> Result<Self, CompileError> {
+        let invalid = CompileError::InvalidParameter;
+        let parts = TunnelDnsParts::new(self.engine, dns);
+        let routing = match self.engine {
+            Engine::Xray => "routing",
+            Engine::SingBox => "route",
+        };
+        if let Some(existing) = self.value.get("dns") {
+            let outbound_applied = parts.outbound.as_ref().is_none_or(|outbound| {
+                self.value["outbounds"]
+                    .as_array()
+                    .is_some_and(|outbounds| outbounds.contains(outbound))
+            });
+            let rules_applied = self.value[routing]["rules"]
+                .as_array()
+                .is_some_and(|rules| parts.rules.iter().all(|rule| rules.contains(rule)));
+            return if *existing == parts.dns && outbound_applied && rules_applied {
+                Ok(self)
+            } else {
+                Err(invalid)
+            };
+        }
+        if tagged(&self.value, "inbounds", "system-tun")? != 1
+            || tagged(&self.value, "outbounds", "proxy")? != 1
+            || self.value.get("fakedns").is_some()
+        {
+            return Err(invalid);
+        }
+        for section in ["inbounds", "outbounds"] {
+            for tag in TUNNEL_DNS_CONFLICTING_TAGS {
+                if tagged(&self.value, section, tag)? != 0 {
+                    return Err(invalid);
+                }
+            }
+        }
+        let root = self.value.as_object_mut().ok_or(invalid)?;
+        let rules = root
+            .entry(routing)
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .ok_or(invalid)?
+            .entry("rules")
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .ok_or(invalid)?;
+        rules.splice(0..0, parts.rules);
+        if let Some(outbound) = parts.outbound {
+            root.get_mut("outbounds")
+                .and_then(Value::as_array_mut)
+                .ok_or(invalid)?
+                .push(outbound);
+        }
+        root.insert("dns".into(), parts.dns);
+        Ok(self)
+    }
+
     /// DNS приложений (53, а также DoT/DoQ на 853), который политика отправила
     /// бы в Direct, идёт через прокси. Нужно при публичном Direct worker:
     /// прямой выход на эти порты закрыт nft, и запрос к resolver из

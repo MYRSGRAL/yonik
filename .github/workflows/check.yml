@@ -94,7 +94,7 @@ jobs:
           python3 tools/check_translations.py
   native_adapter:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
@@ -149,6 +149,15 @@ jobs:
           install --mode=0755 "$yonik_ci_stage/target/release/yonik-worker" "$yonik_ci_stage/yonik-worker"
           sudo flock -s "$RUNNER_TEMP/yonik-native-adapter" /usr/bin/python3 "$yonik_ci_stage/tools/managed_network_smoke.py" "$yonik_ci_stage/yonik-linux-tests" --case compiled-tun --engine sing-box --engine-binary "$yonik_ci_stage/sing-box"
           sudo flock -s "$RUNNER_TEMP/yonik-native-adapter" /usr/bin/python3 "$yonik_ci_stage/tools/managed_network_smoke.py" "$yonik_ci_stage/yonik-linux-tests" --case worker-tun --engine sing-box --engine-binary "$yonik_ci_stage/sing-box" --worker-binary "$yonik_ci_stage/yonik-worker"
+      - name: Проверить конфиги DNS через туннель закреплёнными sing-box и Xray
+        shell: bash
+        run: |
+          set -euo pipefail
+          yonik_xray_root="$RUNNER_TEMP/yonik-native-xray"
+          python3 tools/build_native_adapter.py --engine xray --build-root "$yonik_xray_root" --output-dir "$RUNNER_TEMP/yonik-xray-artifact"
+          yonik_compile_target="$RUNNER_TEMP/yonik-compile-target"
+          CARGO_TARGET_DIR="$yonik_compile_target" CARGO_BUILD_JOBS=2 cargo +1.85.1 build -p yonik-engine --bin yonik-compile --locked
+          python3 tools/check_tunnel_dns_configs.py --compiler "$yonik_compile_target/debug/yonik-compile" --sing-box "$RUNNER_TEMP/yonik-native-artifact/sing-box" --xray "$RUNNER_TEMP/yonik-xray-artifact/xray" --xray-source "$yonik_xray_root/build-source-xray"
   desktop:
     runs-on: ubuntu-latest
     env:

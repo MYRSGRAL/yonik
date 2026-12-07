@@ -133,6 +133,8 @@ pub enum WorkerError {
     Engine,
     Timeout,
     Check,
+    /// Ядро прокси завершило проверку конфига отказом; только Check.
+    Rejected,
     Exec,
 }
 impl std::fmt::Display for WorkerError {
@@ -145,6 +147,7 @@ impl std::fmt::Display for WorkerError {
             Self::Engine => "Несовместимое ядро worker",
             Self::Timeout => "Истёк срок worker",
             Self::Check => "Ядро отклонило проверку worker",
+            Self::Rejected => "Ядро прокси отвергло конфигурацию",
             Self::Exec => "Не удалось запустить worker",
         })
     }
@@ -609,8 +612,9 @@ impl WorkerPayload {
         }
         let pid = u32::from_be_bytes(ack[4..8].try_into().map_err(|_| WorkerError::Protocol)?);
         let status = match (ack[8], mode) {
-            (1, WorkerMode::Check) => WorkerStatus::Checked,
-            (2, WorkerMode::Run) => WorkerStatus::Accepted,
+            (ACK_CHECKED, WorkerMode::Check) => WorkerStatus::Checked,
+            (ACK_ACCEPTED, WorkerMode::Run) => WorkerStatus::Accepted,
+            (ACK_REJECTED, WorkerMode::Check) => return Err(WorkerError::Rejected),
             _ => return Err(WorkerError::Protocol),
         };
         if pid == 0 {
@@ -1211,19 +1215,31 @@ async fn check_assets(
         let mut check =
             tokio::process::Command::from(configured_assets(binary, config, true, assets)?);
         check.kill_on_drop(true);
-        if !check
-            .status()
-            .await
-            .map_err(|_| WorkerError::Check)?
-            .success()
-        {
-            return Err(WorkerError::Check);
-        }
-        Ok(())
+        check_verdict(check.status().await.map_err(|_| WorkerError::Check)?)
     };
     tokio::time::timeout(CONFIG_CHECK_TIMEOUT, operation)
         .await
         .map_err(|_| WorkerError::Timeout)?
+}
+/// Только обычный выход с ненулевым кодом — отказ ядра на конфиге. Завершение
+/// сигналом (OOM-kill по MemoryMax, SIGSYS sandbox, SIGKILL при остановке
+/// cgroup) — сбой инфраструктуры, а не несовместимость профиля.
+fn check_verdict(status: std::process::ExitStatus) -> Result<(), WorkerError> {
+    match status.code() {
+        Some(0) => Ok(()),
+        Some(_) => Err(WorkerError::Rejected),
+        None => Err(WorkerError::Check),
+    }
+}
+const ACK_CHECKED: u8 = 1;
+const ACK_ACCEPTED: u8 = 2;
+const ACK_REJECTED: u8 = 3;
+fn write_ack(stream: &mut UnixStream, status: u8) -> Result<(), WorkerError> {
+    let mut ack = [0; 9];
+    ack[..4].copy_from_slice(b"YNKA");
+    ack[4..8].copy_from_slice(&std::process::id().to_be_bytes());
+    ack[8] = status;
+    stream.write_all(&ack).map_err(|_| WorkerError::Io)
 }
 /// stdin должен быть listening socket, установленным StandardInput=socket.
 pub async fn serve(mode: WorkerMode) -> Result<(), WorkerError> {
@@ -1276,21 +1292,27 @@ async fn serve_stream(mut stream: UnixStream, mode: WorkerMode) -> Result<(), Wo
         assets.issued();
     }
     if mode == WorkerMode::Check {
-        check_assets(&binary, &config.file, assets.as_ref()).await?;
+        if let Err(error) = check_assets(&binary, &config.file, assets.as_ref()).await {
+            // Отдельный ACK отличает отказ ядра от сбоя канала; stderr ядра
+            // не передаётся, чтобы не вынести фрагменты конфига.
+            if error == WorkerError::Rejected {
+                write_ack(&mut stream, ACK_REJECTED)?;
+            }
+            return Err(error);
+        }
         // Check мог породить потомков: assets остаются issued до unit/cgroup-empty.
         // Drop удерживает их budget в quarantine; private mount убирает только PID1.
         for resource in &resources {
             resource.inherit(false)?;
         }
     }
-    let mut ack = [0; 9];
-    ack[..4].copy_from_slice(b"YNKA");
-    ack[4..8].copy_from_slice(&std::process::id().to_be_bytes());
-    ack[8] = match mode {
-        WorkerMode::Check => 1,
-        WorkerMode::Run => 2,
-    };
-    stream.write_all(&ack).map_err(|_| WorkerError::Io)?;
+    write_ack(
+        &mut stream,
+        match mode {
+            WorkerMode::Check => ACK_CHECKED,
+            WorkerMode::Run => ACK_ACCEPTED,
+        },
+    )?;
     if mode == WorkerMode::Run {
         // Authenticated role handoff уже удержан отдельным CLOEXEC duplicate;
         // payload stream не является каналом consuming exec-delivery ACK.
