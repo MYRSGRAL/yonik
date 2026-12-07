@@ -116,8 +116,9 @@ struct StateReply {
     version: u32,
     state: State,
 }
+/// Без `deny_unknown_fields` (ADR-017): новое поле в ответе об ошибке от более
+/// свежего helper не должно превращать известный отказ в ошибку протокола.
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ErrorReply {
     version: u32,
     error: String,
@@ -844,3 +845,45 @@ pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(60);
 pub mod output;
 
 pub use output::PreparedOutput;
+
+#[cfg(test)]
+mod error_reply_tests {
+    use super::*;
+
+    #[test]
+    fn extra_error_fields_keep_the_same_classification() {
+        for (plain, expected) in [
+            (
+                r#"{"version":1,"error":"unsupported","reason":"vpn_conflict""#,
+                ClientError::Unsupported(Some(UnsupportedReason::VpnConflict)),
+            ),
+            (
+                r#"{"version":1,"error":"unsupported""#,
+                ClientError::Unsupported(None),
+            ),
+            (r#"{"version":1,"error":"busy""#, ClientError::Busy),
+            (r#"{"version":1,"error":"future""#, ClientError::Protocol),
+        ] {
+            assert_eq!(helper_error(&format!("{plain}}}")), expected, "{plain}");
+            let extended = format!(r#"{plain},"stage":"route_check","hint":{{"n":1}}}}"#);
+            assert_eq!(helper_error(&extended), expected, "{extended}");
+        }
+    }
+
+    #[test]
+    fn error_reply_still_requires_version_and_code() {
+        for json in [
+            r#"{"error":"busy","stage":"route_check"}"#,
+            r#"{"version":1,"stage":"route_check"}"#,
+            r#"{"version":2,"error":"busy","stage":"route_check"}"#,
+            r#"{"version":1,"error":"busy","version":1}"#,
+        ] {
+            assert_eq!(helper_error(json), ClientError::Protocol, "{json}");
+        }
+        let oversized = format!(
+            r#"{{"version":1,"error":"busy","stage":"{}"}}"#,
+            "x".repeat(MAX_JSON)
+        );
+        assert_eq!(helper_error(&oversized), ClientError::Protocol);
+    }
+}
