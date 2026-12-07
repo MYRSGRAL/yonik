@@ -127,3 +127,41 @@ uninstall. Raw key, keyring password и содержимое keyring не экс
 evidence содержит metadata, hashes, encrypted SQLite snapshots и screenshots.
 VM-only пакеты стенда не добавляются в зависимости дистрибутивного пакета.
 Подробности: `docs/validation/2026-11-11-arch-production-custody.md`.
+
+## Сборка из main для тестировщиков (`yonik-git`)
+
+`yonik-git/PKGBUILD` — VCS-пакет по правилам Arch для `-git` пакетов:
+исходники клонируются из ветки `main` при каждой сборке, поэтому ревизию и
+checksum вручную обновлять не нужно (`sha256sums=('SKIP')`). Пакет объявляет
+`provides=('yonik')` и `conflicts=('yonik')`: при установке он заменяет
+релизный пакет, и наоборот. В AUR рецепт не публикуется. Целостность
+исходников здесь держится только на TLS GitHub и защите ветки `main`, а не на
+закреплённом checksum, поэтому рецепт предназначен для тестовых сборок, а не
+для распространения.
+
+Нужны `base-devel` и `git`; остальные зависимости сборки `makepkg -s`
+поставит сам. Собирать в отдельном каталоге, а не внутри checkout: makepkg
+переписывает `pkgver`/`pkgrel` в PKGBUILD и создаёт рядом клон, `src/` и `pkg/`.
+
+```sh
+mkdir -p ~/build/yonik-git && cd ~/build/yonik-git
+curl -fLO https://raw.githubusercontent.com/MYRSGRAL/yonik/main/packaging/arch/yonik-git/PKGBUILD
+makepkg -si
+```
+
+Для обновления повторить те же команды в том же каталоге: свежий PKGBUILD
+подхватит изменения рецепта, а makepkg догрузит новые коммиты в
+существующий клон. Версия пакета — `0.1.0.r<YYYYMMDD>.<N>.g<SHA>`: дата
+коммита в UTC, число коммитов и короткий SHA. Дата стоит на месте
+`r<YYYYMMDD>` релизного пакета, поэтому `vercmp` упорядочивает обе схемы по
+дате. В приложении build ID — `0.1.0+<полный SHA>`.
+
+Функции `build()` и `package()` совпадают с релизным рецептом, кроме каталога
+исходников и способа получить ревизию; это и одинаковые `depends`/`options`
+проверяет `tools/tests/test_arch_git_recipe.py`. У VCS-рецепта свой seal
+(`validate_git_recipe`): вне hash только `pkgver` и `pkgrel`, которые
+переписывает makepkg, любая иная правка требует нового seal.
+`python tools/check_arch_package.py` без аргументов проверяет seal обоих
+рецептов. Валидатор архива сверяет `.PKGINFO` с релизным рецептом, поэтому
+архив `yonik-git` он не принимает. Требования к engine те же, что у `yonik`
+(см. выше).
