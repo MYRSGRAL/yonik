@@ -129,7 +129,9 @@ Subscriptions and routing lists are downloaded directly (Direct); while
 connected, the application's traffic goes through the tunnel. A source saved by
 an earlier version with the "through proxy" route updates only while connected;
 otherwise the error says "This source updates only through the VPN. Connect
-first." The DNS setting for updates through the proxy is gone.
+first." While connected, such a request follows your routing rules: Russian
+sites and the local network directly, other-VPN exclusions and application
+rules can still send it directly, bypassing the proxy. The DNS setting for updates through the proxy is gone.
 Scheduled refresh requires confirmed power/network/visibility conditions;
 unknown conditions block background work (fail closed). Do not rely on refresh
 while hidden; refresh manually in the open GUI when needed.
