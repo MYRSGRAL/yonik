@@ -474,16 +474,22 @@ fn parse_resolv_conf(
                     nameservers.push(address);
                 }
             }
-            "search" => {
-                search_domains = validate_search_domains(&values)?;
-                search_configured = true;
-            }
-            "domain" => {
-                if values.len() != 1 {
-                    return Err(ResolverError::Malformed);
+            "search" | "domain" => {
+                let parsed = if directive == "domain" && values.len() != 1 {
+                    Err(ResolverError::Malformed)
+                } else {
+                    validate_search_domains(&values)
+                };
+                match parsed {
+                    Ok(domains) => {
+                        search_domains = domains;
+                        search_configured = true;
+                    }
+                    // Bootstrap спрашивает полное имя прокси без search list,
+                    // а glibc с 2.26 не ограничивает число доменов поиска.
+                    Err(_) if host => {}
+                    Err(error) => return Err(error),
                 }
-                search_domains = validate_search_domains(&values)?;
-                search_configured = true;
             }
             "options" if !values.is_empty() => {
                 for option in values {
@@ -825,6 +831,14 @@ nameserver 8.8.8.8
         assert!(snapshot.bootstrap_tcp_only());
         assert_eq!(snapshot.options.timeout, None);
         assert_eq!(exact(input), Err(ResolverError::Unsupported));
+
+        // NetworkManager пишет все домены поиска VPN и LAN одной строкой.
+        let search =
+            b"search a.test b.test c.test d.test e.test f.test g.test\nnameserver 192.0.2.1\n";
+        let snapshot = host(search).unwrap();
+        assert_eq!(snapshot.nameservers(), addresses(&["192.0.2.1"]));
+        assert!(snapshot.search_domains().is_empty());
+        assert_eq!(exact(search), Err(ResolverError::Limit));
     }
 
     #[test]
