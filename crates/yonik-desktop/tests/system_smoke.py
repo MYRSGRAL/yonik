@@ -35,7 +35,10 @@ def fixture(address: str, scenario: str, log: Path) -> None:
     # трея (tools/desktop_tray_smoke.py) он не удаётся, и блокировка остаётся
     # для проверки State и ручного разблокирования.
     unlock_failures = (
-        1 if scenario.startswith("retained-") or scenario == "tray-unlock-retry" else 0
+        1
+        if scenario.startswith(("retained-", "unlock-failed-"))
+        or scenario == "tray-unlock-retry"
+        else 0
     )
     # Helper не подтверждает Stop при выходе: повторный выход закрывает GUI
     # без нового Stop и без Unlock (ADR-018, T20).
@@ -509,6 +512,54 @@ def run(binary: Path, output: Path, scenario: str) -> None:
                         "ui": {"action": "close"},
                     },
                 ]
+            elif scenario.startswith("unlock-failed-"):
+                active = {
+                    "status": "TunnelStarting",
+                    "system_busy": False,
+                    "tray_available": False,
+                }
+                if scenario == "unlock-failed-quit":
+                    # Выход из окна без трея: кнопка в настройках.
+                    steps += [
+                        ui("click", "settingsButton", when=active),
+                        ui(
+                            "click",
+                            "settingsQuitButton",
+                            expect={"window": {"page": 2}},
+                        ),
+                    ]
+                else:
+                    # Закрытие окна без трея, пока открыт раздел «Серверы».
+                    steps += [
+                        ui("click", "serverPickerButton", when=active),
+                        {
+                            "when": active,
+                            "ui_when": {"window": {"page": 1}},
+                            "ui": {"action": "close"},
+                        },
+                    ]
+                steps += [
+                    # Stop подтверждён, Unlock нет: окно открыто и само перешло
+                    # на главный экран с карточкой «Сеть заблокирована» и
+                    # ошибкой helper. Повторное закрытие окна закрывает его,
+                    # блокировка остаётся.
+                    {
+                        "when": {
+                            "network_lock": "network_unlock_failed",
+                            "connection_error": "system_denied",
+                            "can_stop": False,
+                            "system_busy": False,
+                            "closed": False,
+                            "tray_available": False,
+                        },
+                        "ui_when": {
+                            "window": {"page": 0},
+                            "mainNetworkLockLabel": {"visible": True},
+                            "mainUnlockButton": {"visible": True},
+                        },
+                        "ui": {"action": "close"},
+                    },
+                ]
             elif scenario == "close-quit":
                 steps += [
                     # Без трея закрытие окна — «Выйти и отключиться».
@@ -699,6 +750,15 @@ def run(binary: Path, output: Path, scenario: str) -> None:
                 assert effects == ["Stop"], effects
                 assert any(e.get("quit_failed") is True for e in events)
                 assert events[-1]["closed"] is True, events[-1]
+            if scenario.startswith("unlock-failed-"):
+                # Повторный выход не повторяет Unlock: блокировка остаётся.
+                effects = [m for m in calls if m in ("Stop", "Unlock")]
+                assert effects == ["Stop", "Unlock"], effects
+                assert any(
+                    e.get("network_lock") == "network_unlock_failed" for e in events
+                )
+                assert all(e.get("quit_failed") is not True for e in events)
+                assert events[-1]["closed"] is True, events[-1]
             if scenario == "close-quit":
                 # Закрытие окна без трея — Stop, затем Unlock; второе закрытие
                 # во время Stop не добавляет вызовов.
@@ -744,6 +804,8 @@ if __name__ == "__main__":
             "stopunknown",
             "stop-failed-quit",
             "stop-failed-close",
+            "unlock-failed-quit",
+            "unlock-failed-close",
             "close-quit",
             "timeout",
             "retained-error-unlock",

@@ -383,10 +383,15 @@ ApplicationWindow {
                 desiredProfileId = null
             }
             if (next.language) language = next.language
-            // Выход не состоялся: причина и последствия повторного выхода — на
-            // главном экране, а выход мог прийти из Настроек или закрытием окна
-            // на любой странице (ADR-018, T20).
-            if (next.quit_failed && !state.quit_failed && !next.closed) {
+            // Выход не состоялся (сбой Stop — quit_failed, сбой Unlock —
+            // network_unlock_failed): причина и последствия повторного выхода —
+            // на главном экране, а выход мог прийти из Настроек или закрытием
+            // окна на любой странице. Один раз на сбой, как показ окна в
+            // application.cpp; так же и при сбое Unlock после «Отключить» из
+            // трея — окно показано ради карточки блокировки (ADR-018, T20).
+            const unlockFailed = next.network_lock === "network_unlock_failed"
+                && state.network_lock !== "network_unlock_failed"
+            if (!next.closed && ((next.quit_failed && !state.quit_failed) || unlockFailed)) {
                 page = 0
                 settingsSection = ""
             }

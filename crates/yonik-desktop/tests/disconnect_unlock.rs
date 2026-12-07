@@ -150,11 +150,12 @@ fn трей_отключает_и_разблокирует_по_правилу_b
 /// Без трея (GNOME без AppIndicator) выход доступен из окна: закрытие окна —
 /// «Выйти и отключиться», как пункт трея, а не игнорируемое действие; в
 /// настройках есть та же кнопка. Временная потеря трея (перезапуск
-/// tray-host) выходом не считается. Несостоявшийся выход (`quit_failed`,
-/// шаги 17 и 18 сценария) объясняется на главном экране, куда окно
+/// tray-host) выходом не считается. Несостоявшийся выход — сбой Stop
+/// (`quit_failed`, шаги 17 и 18 сценария) или сбой Unlock
+/// (`network_unlock_failed`) — объясняется на главном экране, куда окно
 /// переключается само (T20). Поведение сквозь Qt проверяют сценарии
-/// `close-quit` и `stop-failed-*` в `system_smoke.py`; этот тест — только
-/// сверка порядка веток обработчика.
+/// `close-quit`, `stop-failed-*` и `unlock-failed-*` в `system_smoke.py`;
+/// этот тест — только сверка порядка веток обработчика.
 #[test]
 fn выход_доступен_без_трея() {
     let source = include_str!("../src/application.cpp");
@@ -209,13 +210,31 @@ fn выход_доступен_без_трея() {
         .and_then(|rest| rest.split("SmallLabel {").next())
         .expect("подсказка несостоявшегося выхода");
     assert!(hint.contains("window.state.quit_failed"), "{hint}");
+    // Сбой Stop и сбой Unlock при выходе одинаково переводят окно на главный
+    // экран, где видны `mainQuitFailedLabel` и карточка блокировки.
+    let unlock_failed = qml
+        .split("const unlockFailed = ")
+        .nth(1)
+        .and_then(|rest| rest.split("\n            if (").next())
+        .expect("переход сбоя Unlock");
+    assert!(
+        unlock_failed.contains(r#"next.network_lock === "network_unlock_failed""#)
+            && unlock_failed.contains(r#"state.network_lock !== "network_unlock_failed""#),
+        "{unlock_failed}"
+    );
     let switch = qml
-        .split("if (next.quit_failed && !state.quit_failed && !next.closed) {")
+        .split("if (!next.closed && ((next.quit_failed && !state.quit_failed) || unlockFailed)) {")
         .nth(1)
         .and_then(|rest| rest.split('}').next())
         .expect("переход на главный экран при несостоявшемся выходе");
     assert!(switch.contains("page = 0"), "{switch}");
     assert!(switch.contains(r#"settingsSection = """#), "{switch}");
+    let lock = qml
+        .split(r#"objectName: "mainNetworkLockLabel""#)
+        .nth(1)
+        .and_then(|rest| rest.split("SmallLabel {").next())
+        .expect("карточка блокировки на главном экране");
+    assert!(lock.contains("window.state.network_lock"), "{lock}");
 }
 
 /// «Переподключиться» останавливает сессию `stop` с `reconnect` (Stop без
