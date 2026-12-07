@@ -207,7 +207,7 @@ ApplicationWindow {
     property string parseError: ""
     property var state: ({ready: false, busy: true, error: null, pending: null,
         sources: [], sources_total: 0, sources_offset: 0, source_id: null, profiles: [], total: 0, offset: 0,
-        revision: 0, status: "Disconnected", selected_profile: null,
+        revision: 0, status: "Disconnected", display_status: "initializing", selected_profile: null,
         tcp_busy: false, tcp_name: null, tcp_result: null,
         tcp_invalidated: false, network_observed: false,
         network_routes: false, network_resolver: false, network_manager: false,
@@ -432,25 +432,36 @@ ApplicationWindow {
             parseError = tr("Не удалось прочитать состояние приложения.", "Could not read application state.")
         }
     }
-    function statusText(status) {
-        const values = {
-            Unknown: ["Состояние сети неизвестно", "Network state unknown"],
-            NoManagedPolicy: ["Управляемых правил нет", "No managed policy"],
-            TunnelStarting: ["Туннель запускается; доступ не подтверждён", "Tunnel starting; connectivity unverified"],
-            VerifiedRules: ["Правила подтверждены; доступ не подтверждён", "Rules verified; connectivity unverified"],
-            RecoveryRequired: ["Требуется восстановление сети", "Network recovery required"],
-            Disconnected: ["Отключено", "Disconnected"], Preparing: ["Подготовка…", "Preparing…"],
-            Stopping: ["Отключение…", "Stopping…"]
+    // Ключ `display_status` вычисляет backend (ADR-021): окно и трей показывают
+    // один статус, тексты совпадают с trayState() в application.cpp (тест
+    // `окно_и_трей_показывают_одинаковый_статус`). «Подключено» — только после
+    // успешной проверки связности туннеля; блокировка без сессии — «Сеть
+    // заблокирована» (ADR-018).
+    function statusText(key) {
+        const statuses = {
+            initializing: ["Инициализация…", "Initializing…"],
+            network_blocked: ["Сеть заблокирована", "Network blocked"],
+            checking: ["Проверка соединения…", "Checking connection…"],
+            connected: ["Подключено", "Connected"],
+            no_internet: ["Подключено, но сайты не открываются", "Connected, but websites do not open"],
+            rules_verified: ["Правила подтверждены; доступ не подтверждён", "Rules verified; connectivity unverified"],
+            recovery_required: ["Требуется восстановление сети", "Network recovery required"],
+            preparing: ["Подготовка…", "Preparing…"],
+            stopping: ["Отключение…", "Stopping…"],
+            unknown: ["Состояние сети неизвестно", "Network state unknown"],
+            error: ["Ошибка подключения", "Connection error"],
+            disconnected: ["Отключено", "Disconnected"],
+            unavailable: ["Состояние недоступно", "State unavailable"]
         }
-        const pair = values[status]
-        return pair ? tr(pair[0], pair[1]) : tr("Состояние недоступно", "State unavailable")
+        const pair = statuses[key] || statuses.unavailable
+        return tr(pair[0], pair[1])
     }
-    // Главный экран говорит языком пользователя: блокировка без сессии —
-    // «Сеть заблокирована», а отсутствие правил helper — «Отключено» (ADR-018).
+    // Без ключа (снимка backend ещё нет) — как пустой ключ в trayState().
+    readonly property string displayStatus: state.display_status || "initializing"
+    // Предупреждающий цвет точки и строки статуса.
+    readonly property bool statusWarning: ["network_blocked", "recovery_required", "no_internet"].indexOf(displayStatus) >= 0
     function mainStatusText() {
-        if (!state.ready) return tr("Инициализация…", "Initializing…")
-        if (state.network_lock) return tr("Сеть заблокирована", "Network blocked")
-        return statusText(state.status === "NoManagedPolicy" ? "Disconnected" : state.status)
+        return statusText(displayStatus)
     }
     function tcpStatusText(status) {
         const values = {
@@ -584,7 +595,8 @@ ApplicationWindow {
             cleanup_failed: ["Не удалось завершить отключение. Повторите остановку перед выходом.", "Cleanup failed. Retry stopping before quitting."],
             network_locked: ["Сеть заблокирована после прошлого подключения, чтобы трафик не ушёл мимо VPN. Подключитесь или разблокируйте сеть.", "The network is blocked after the previous connection so that traffic does not bypass the VPN. Connect or unblock the network."],
             network_lock_connection_lost: ["Подключение прервалось. Сеть заблокирована, чтобы трафик не ушёл мимо VPN. Подключитесь снова или разблокируйте сеть.", "The connection was interrupted. The network is blocked so that traffic does not bypass the VPN. Connect again or unblock the network."],
-            network_unlock_failed: ["Не удалось снять блокировку сети: интернет недоступен. Повторите «Разблокировать сеть» или подключитесь.", "Could not remove the network block: the internet is unavailable. Retry “Unblock network” or connect."]
+            network_unlock_failed: ["Не удалось снять блокировку сети: интернет недоступен. Повторите «Разблокировать сеть» или подключитесь.", "Could not remove the network block: the internet is unavailable. Retry “Unblock network” or connect."],
+            connectivity_failed: ["Сервер подключён, но сайты через него не открываются. Выберите другой сервер; проверка повторится автоматически.", "The server is connected, but websites do not open through it. Choose another server; the check repeats automatically."]
         }
         const startupMessages = {
             preferences_conflict: ["Настройки изменены другим writer. Показаны актуальные значения; проверьте их и повторите действие явно.", "Settings changed by another writer. Current values are shown; review them and explicitly retry."],
@@ -987,14 +999,14 @@ ApplicationWindow {
                         Layout.alignment: Qt.AlignHCenter; Layout.maximumWidth: homeScroll.availableWidth; Layout.topMargin: window.height < 720 ? 20 : 26; spacing: 9
                         Rectangle {
                             implicitWidth: 7; implicitHeight: 7; radius: 4
-                            color: window.state.status === "RecoveryRequired" || !!window.state.network_lock ? window.warning : window.accent
+                            color: window.statusWarning ? window.warning : window.accent
                         }
                         PlainLabel {
                             objectName: "mainStatusLabel"
                             Layout.fillWidth: true; horizontalAlignment: Text.AlignHCenter
                             font.pixelSize: 22; font.weight: Font.Medium
                             text: window.mainStatusText()
-                            color: window.state.status === "RecoveryRequired" || !!window.state.network_lock ? window.warning : window.ink
+                            color: window.statusWarning ? window.warning : window.ink
                             Accessible.role: Accessible.StaticText
                         }
                     }
@@ -1024,6 +1036,8 @@ ApplicationWindow {
                         Layout.fillWidth: true; Layout.topMargin: window.height < 720 ? 8 : 10
                         horizontalAlignment: Text.AlignHCenter
                         text: window.parseError || (window.connectionError ? window.errorText(window.connectionError)
+                            // Туннель работает, а проверка связности не прошла: совет сменить сервер.
+                            : window.displayStatus === "no_internet" ? window.errorText("connectivity_failed")
                             : window.state.can_stop ? (window.disconnecting ? "" : window.actionText)
                             : window.state.selected_name ? (!window.selectionConfirmed ? window.tr("Применяем выбор сервера…", "Applying server selection…")
                                 : window.state.connect_blocker ? window.blockerText(window.state.connect_blocker)
@@ -1796,7 +1810,7 @@ ApplicationWindow {
                 SettingsGroup {
                     SmallLabel {
                         Layout.fillWidth: true
-                        text: window.statusText(window.state.system_state || "Unknown")
+                        text: window.mainStatusText()
                     }
                     ActionButton { objectName: "systemStateButton"; enabled: !window.state.system_busy; text: window.tr("Проверить состояние", "Check state"); onClicked: window.send({command: "system_state"}) }
                     ActionButton { objectName: "systemUnlockButton"; enabled: !!window.state.can_unlock && !window.state.system_busy && !window.state.can_stop; visible: !!window.state.can_unlock; Layout.fillWidth: true; text: window.tr("Разблокировать сеть", "Unblock network"); onClicked: window.send({command: "system_unlock"}) }

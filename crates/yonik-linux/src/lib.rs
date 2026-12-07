@@ -34,6 +34,10 @@ mod subscriptions;
 #[cfg(target_os = "linux")]
 pub use subscriptions::*;
 #[cfg(target_os = "linux")]
+mod connectivity;
+#[cfg(target_os = "linux")]
+pub use connectivity::{CONNECTIVITY_TARGETS, check_internet};
+#[cfg(target_os = "linux")]
 mod tcp_batch;
 #[cfg(target_os = "linux")]
 mod tcp_probe;

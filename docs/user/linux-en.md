@@ -149,8 +149,16 @@ closed). You can refresh a subscription manually at any time.
 
 ## Status, settings and exit
 
-"Tunnel starting" and "Rules verified" mean the helper brought up the tunnel
-and verified its rules; internet access is not checked separately. TCP in
+After connecting, the app checks on its own whether websites open through the
+tunnel: while the check runs, the status is "Checking connection…", then
+"Connected". If the server connected but traffic does not pass through it, the
+status is "Connected, but websites do not open": choose another server. The
+check repeats on its own (every 30 seconds while websites do not open, and when
+the network changes), and the window and the tray icon always show the same
+status. The check is a short HTTPS request through the tunnel to
+`www.gstatic.com` and `cp.cloudflare.com`; it does not run without a
+connection. "Rules verified" means the helper holds its rules without a running
+tunnel; internet access is not checked in this state. TCP in
 **Diagnostics** measures the server endpoint, not VPN speed.
 
 Language, login startup and the autoconnect target persist in preferences.

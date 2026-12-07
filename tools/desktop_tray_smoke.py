@@ -25,6 +25,10 @@ SYSTEM_SMOKE = (
 )
 # Сценарий fake helper из system_smoke.py: первый Unlock не удаётся.
 TRAY_SCENARIO = "tray-unlock-retry"
+# Статус трея активной сессии по итогу проверки связности (ADR-021):
+# «Подключено» или «Подключено, но сайты не открываются».
+SESSION_TRAY = {True: "connected", False: "attention"}
+SESSION_DISPLAY = {True: "connected", False: "no_internet"}
 
 
 def wait_exit(process: subprocess.Popen, timeout: float) -> int:
@@ -132,13 +136,18 @@ def fake_helper(log: Path) -> Iterator[str]:
         daemon.wait(timeout=5)
 
 
-def tray_steps(subscription: str) -> list[dict[str, object]]:
+def tray_steps(subscription: str, online: bool = True) -> list[dict[str, object]]:
     """Сценарий трея: подключение, скрытие, «Отключить» = Stop + Unlock, выход.
 
     Первый Unlock fake helper не удаётся: трей показывает «Сеть заблокирована»,
-    а его «Отключить» без сессии снимает блокировку (ADR-018).
+    а его «Отключить» без сессии снимает блокировку (ADR-018). Сессия ждёт
+    итога проверки связности (`--smoke-connectivity`, ADR-021).
     """
-    connected = {"can_stop": True, "status": "TunnelStarting"}
+    connected = {
+        "can_stop": True,
+        "status": "TunnelStarting",
+        "display_status": SESSION_DISPLAY[online],
+    }
     return [
         step(
             {"ready": True},
@@ -154,8 +163,12 @@ def tray_steps(subscription: str) -> list[dict[str, object]]:
             "when": {"selected_profile": 1, "can_connect": True},
             "ui": {"action": "menuConnect"},
         },
-        # Активная системная сессия: трей «Подключено» с галочкой.
-        {"when": {**connected, "tray_state": "connected"}, "ui": {"action": "close"}},
+        # Активная системная сессия после проверки связности: «Подключено» с
+        # галочкой или предупреждение «сайты не открываются».
+        {
+            "when": {**connected, "tray_state": SESSION_TRAY[online]},
+            "ui": {"action": "close"},
+        },
         {
             "when": {"can_stop": True, "tray_available": True},
             "ui_when": {"window": {"visible": True}},
@@ -189,7 +202,10 @@ def tray_steps(subscription: str) -> list[dict[str, object]]:
             },
             "ui": {"action": "menuConnect"},
         },
-        {"when": {**connected, "tray_state": "connected"}, "ui": {"action": "quit"}},
+        {
+            "when": {**connected, "tray_state": SESSION_TRAY[online]},
+            "ui": {"action": "quit"},
+        },
     ]
 
 
@@ -197,8 +213,12 @@ def tray_steps(subscription: str) -> list[dict[str, object]]:
 HIDDEN_STEP = 5
 
 
-def active(binary: Path, output: Path) -> None:
-    """Настоящие Qt SNI, IPC relaunch и системная сессия с fake helper."""
+def active(binary: Path, output: Path, online: bool = True) -> None:
+    """Настоящие Qt SNI, IPC relaunch и системная сессия с fake helper.
+
+    Проверка связности не обращается к внешней сети: её итог задаёт
+    `--smoke-connectivity` (ADR-021).
+    """
     output.mkdir(parents=True, exist_ok=False)
     import dbus
     import dbus.service
@@ -249,7 +269,7 @@ def active(binary: Path, output: Path) -> None:
             server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
             http = threading.Thread(target=server.serve_forever)
             http.start()
-            steps = tray_steps(f"http://127.0.0.1:{server.server_port}/")
+            steps = tray_steps(f"http://127.0.0.1:{server.server_port}/", online)
             script = root / "script.json"
             script.write_text(json.dumps({"steps": steps}, ensure_ascii=False))
             trace = output / "trace.jsonl"
@@ -266,7 +286,14 @@ def active(binary: Path, output: Path) -> None:
                     os.environ["DBUS_SYSTEM_BUS_ADDRESS"] = address
                     process = subprocess.Popen(
                         command
-                        + ["--smoke-script", str(script), "--smoke-trace", str(trace)],
+                        + [
+                            "--smoke-script",
+                            str(script),
+                            "--smoke-trace",
+                            str(trace),
+                            "--smoke-connectivity",
+                            "online" if online else "offline",
+                        ],
                         stderr=(output / "stderr.log").open("wb"),
                         start_new_session=True,
                         stdin=subprocess.DEVNULL,
@@ -287,7 +314,7 @@ def active(binary: Path, output: Path) -> None:
                                 e.get("step") == HIDDEN_STEP
                                 and e.get("window_visible") is False
                                 and e.get("status") == "TunnelStarting"
-                                and e.get("tray_state") == "connected"
+                                and e.get("tray_state") == SESSION_TRAY[online]
                                 for e in events
                             ):
                                 hidden = True
@@ -334,7 +361,7 @@ def active(binary: Path, output: Path) -> None:
                         events = [
                             json.loads(line) for line in trace.read_text().splitlines()
                         ]
-                        check_active_trace(events, len(steps))
+                        check_active_trace(events, len(steps), online)
                         calls = [
                             json.loads(line)["method"]
                             for line in (output / "rpc.jsonl").read_text().splitlines()
@@ -345,6 +372,7 @@ def active(binary: Path, output: Path) -> None:
                                 {
                                     "hidden_session": True,
                                     "relaunch": True,
+                                    "online": online,
                                     "watcher_restart": True,
                                     "menu_connect_disconnect": True,
                                     "tray_states": sorted(
@@ -379,25 +407,41 @@ def active(binary: Path, output: Path) -> None:
                     raise RuntimeError("GLib thread не завершился за 3 секунды")
 
 
-def check_active_trace(events: list[dict], steps: int) -> None:
-    """Трей следует статусу сессии и ADR-018.
+def session_checked(event: dict, online: bool) -> bool:
+    """Туннель работает, и проверка связности дала ожидаемый итог."""
+    return event.get("status") == "TunnelStarting" and event.get("connectivity") == (
+        "online" if online else "offline"
+    )
 
-    «Подключено» — только при TunnelStarting. «Внимание» — только с карточкой
-    «Сеть заблокирована» после неудачного Unlock: «Отключить» не оставляет
+
+def check_active_trace(events: list[dict], steps: int, online: bool = True) -> None:
+    """Трей следует статусу сессии, проверке связности (ADR-021) и ADR-018.
+
+    «Подключено» — только при TunnelStarting с успешной проверкой связности;
+    до итога проверки — «Проверка соединения…» (pending). «Внимание» — только
+    «сайты не открываются» после неудачной проверки или карточка «Сеть
+    заблокирована» после неудачного Unlock: «Отключить» не оставляет
     блокировку kill switch (VerifiedRules без карточки), а после «Отключить»
     трея без сессии сеть снова «Отключено».
     """
     if not events or not events[-1].get("closed") or events[-1].get("step") != steps:
         raise RuntimeError("Quit не подтвердил завершение всех шагов")
     if any(
-        (event.get("tray_state") == "connected")
-        != (event.get("status") == "TunnelStarting")
+        (event.get("tray_state") == "connected") != session_checked(event, True)
         for event in events
     ):
         raise RuntimeError("Трей и статус системной сессии расходятся")
     if any(
+        event.get("status") == "TunnelStarting"
+        and event.get("connectivity") in (None, "checking")
+        and event.get("tray_state") != "pending"
+        for event in events
+    ):
+        raise RuntimeError("Туннель без итога проверки показан не проверкой")
+    if any(
         event.get("tray_state") == "attention"
         and event.get("network_lock") != "network_unlock_failed"
+        and not session_checked(event, False)
         for event in events
     ):
         raise RuntimeError("Блокировка без карточки: «Отключить» не снял её")
@@ -405,6 +449,7 @@ def check_active_trace(events: list[dict], steps: int) -> None:
         index
         for index, event in enumerate(events)
         if event.get("tray_state") == "attention"
+        and event.get("network_lock") == "network_unlock_failed"
     ]
     if not attention:
         raise RuntimeError("Trace не прошёл карточку блокировки после сбоя Unlock")
@@ -413,8 +458,8 @@ def check_active_trace(events: list[dict], steps: int) -> None:
         for event in events[attention[-1] + 1 :]
     ):
         raise RuntimeError("«Отключить» трея не снял блокировку")
-    if not any(event.get("tray_state") == "connected" for event in events):
-        raise RuntimeError("Trace не прошёл подключение")
+    if not any(session_checked(event, online) for event in events):
+        raise RuntimeError("Trace не прошёл подключение с итогом проверки связности")
 
 
 def check_helper_calls(calls: list[str]) -> None:
@@ -435,6 +480,11 @@ def main() -> int:
         action="store_true",
         help="SNI-трей и системная сессия с fake helper на частной шине",
     )
+    parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="с --active: проверка связности не проходит (ADR-021)",
+    )
     parser.add_argument("--isolated", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not args.isolated:
@@ -449,11 +499,16 @@ def main() -> int:
                 str(args.output.resolve()),
                 "--isolated",
                 *(["--active"] if args.active else []),
+                *(["--offline"] if args.offline else []),
             ],
             check=False,
         ).returncode
+    if args.offline and not args.active:
+        parser.error("--offline требует --active")
     if args.active:
-        active(args.binary.resolve(strict=True), args.output.resolve())
+        active(
+            args.binary.resolve(strict=True), args.output.resolve(), not args.offline
+        )
     else:
         run(args.binary.resolve(strict=True), args.output.resolve())
     return 0

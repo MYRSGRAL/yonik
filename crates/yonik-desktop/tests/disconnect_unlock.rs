@@ -136,15 +136,15 @@ fn трей_отключает_и_разблокирует_по_правилу_b
         .nth(1)
         .and_then(|rest| rest.split("\n}\n").next())
         .expect("trayState");
+    // Порядок «блокировка раньше «Отключено»» задаёт backend в
+    // `display_status` (ADR-021); трей только переводит ключ в текст.
     let locked = tray
-        .find("network_lock")
+        .split("if (status == QStringLiteral(\"network_blocked\"))")
+        .nth(1)
+        .and_then(|rest| rest.split("if (status ==").next())
         .expect("блокировка в статусе трея");
-    let disconnected = tray.find("\"Отключено\"").expect("«Отключено» в трее");
-    assert!(
-        locked < disconnected,
-        "блокировка проверяется раньше «Отключено»"
-    );
-    assert!(tray.contains("Сеть заблокирована"));
+    assert!(locked.contains("Сеть заблокирована"), "{locked}");
+    assert!(locked.contains("TrayIcon::Attention"), "{locked}");
 }
 
 /// «Переподключиться» останавливает сессию `stop` с `reconnect` (Stop без
@@ -211,8 +211,10 @@ struct Probe {
 }
 impl Probe {
     fn start(directory: &Directory) -> Self {
+        // Проверка связности туннеля (ADR-021) без внешней сети.
         let config = HostConfig::new(directory.0.clone(), directory.0.join("engines"))
-            .with_ephemeral_key(KEY);
+            .with_ephemeral_key(KEY)
+            .with_connectivity_probe(|| std::future::ready(true));
         let (sender, receiver) = mpsc::channel();
         let host = DesktopHost::start(config, move |value| {
             let _ = sender.send(value.clone());
@@ -301,8 +303,12 @@ impl Probe {
             v["can_connect"] == true
         });
         self.send(json!({"command":"connect"}));
+        // До итога проверки связности (ADR-021) приходят ещё снимки: сценарии
+        // ниже считают переходы уже после «Подключено».
         let active = self.wait("туннель", &|v| {
-            v["status"] == "TunnelStarting" && v["system_busy"] == false
+            v["status"] == "TunnelStarting"
+                && v["system_busy"] == false
+                && v["display_status"] == "connected"
         });
         assert_eq!(active["can_stop"], true);
         assert!(active["network_lock"].is_null(), "{active}");

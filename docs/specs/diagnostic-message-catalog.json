@@ -443,6 +443,14 @@
       "retryable": false
     },
     {
+      "code": "CONNECTIVITY_FAILED",
+      "message_key": "connectivity_failed",
+      "ru": "Сервер подключён, но сайты через него не открываются. Выберите другой сервер; проверка повторится автоматически.",
+      "en": "The server is connected, but websites do not open through it. Choose another server; the check repeats automatically.",
+      "stage": "operation",
+      "retryable": false
+    },
+    {
       "code": "ROUTING_STALE",
       "message_key": "routing_stale",
       "ru": "Черновик изменился. Ввод сохранён в форме; откройте актуальное правило заново или явно создайте новое.",

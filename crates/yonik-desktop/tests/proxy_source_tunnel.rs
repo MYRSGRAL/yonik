@@ -171,8 +171,10 @@ fn proxy_источник_следует_за_сессией_helper_в_доче�
     let url = |path: &str| format!("http://{http}{path}");
 
     let directory = Directory::new("child");
+    // Проверка связности туннеля (ADR-021) без внешней сети.
     let config = HostConfig::new(directory.0.clone(), directory.0.join("engines"))
-        .with_ephemeral_key([79; 32]);
+        .with_ephemeral_key([79; 32])
+        .with_connectivity_probe(|| std::future::ready(true));
     let (sender, receiver) = mpsc::channel();
     let host = DesktopHost::start(config, move |value| {
         let _ = sender.send(value.clone());
