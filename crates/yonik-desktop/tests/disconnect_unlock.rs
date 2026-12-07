@@ -348,6 +348,8 @@ fn явное_отключение_снимает_блокировку_в_доч
                 let helper = FakeHelper::new(&address).await.expect("fake helper");
                 helper_tx.send(helper.clone()).expect("handle helper");
                 let _ = helper_stopped.await;
+                // Дальше сервис на шине неизвестен, как без установленного helper.
+                helper.release().await.expect("имя helper освобождено");
             });
     });
     let helper = helper_rx.recv_timeout(DEADLINE).expect("fake helper готов");
@@ -781,6 +783,134 @@ fn явное_отключение_снимает_блокировку_в_доч
     assert!(probe.host.wait_closed(DEADLINE));
     drop(probe);
 
+    // 13. Избранное во время подключения не меняет политику (T18-3): подключение
+    // не отменяется, ни Stop, ни Unlock.
+    let probe = Probe::start(&directory);
+    probe.wait("State запуска перед избранным", &|v| {
+        v["status"] == "NoManagedPolicy"
+    });
+    probe.select_saved_profile();
+    helper.delay_next_prepare(Duration::from_secs(1));
+    let calls = helper.calls().len();
+    probe.send(json!({"command":"connect"}));
+    wait_call(&helper, calls, "Prepare");
+    let preparing = probe.wait("подключение в полёте", &|v| {
+        v["status"] == "Preparing"
+    });
+    let row = &preparing["profiles"][0];
+    probe.send(json!({
+        "command":"catalog_favorite", "kind":row["kind"], "id":row["id"],
+        "page":preparing["catalog_page"], "value":true,
+    }));
+    let active = probe.wait(
+        "подключено вместе с избранным",
+        &|v| v["status"] == "TunnelStarting" && v["system_busy"] == false,
+    );
+    assert_eq!(active["can_stop"], true, "{active}");
+    assert!(active["network_lock"].is_null(), "{active}");
+    assert!(helper.calls()[calls..].contains(&"Apply"));
+    assert!(effects(&helper, calls).is_empty(), "избранное не отключает");
+    probe.wait("избранное сохранено", &|v| {
+        v["profiles"][0]["favorite"] == true
+    });
+    let calls = helper.calls().len();
+    probe.send(json!({"command":"stop"}));
+    probe.wait("отключено после избранного", &disconnected);
+    assert_eq!(effects(&helper, calls), ["Stop", "Unlock"]);
+
+    // 14. Отмена подключения не действием отключения (обновление данных
+    // источника, как смена ревизии подписки или сети) — Stop без Unlock:
+    // блокировка держится (`network_lock_connection_lost`), сеть не открыта.
+    probe.wait("можно подключиться", &|v| {
+        v["can_connect"] == true
+    });
+    helper.delay_next_prepare(Duration::from_secs(2));
+    let calls = helper.calls().len();
+    let snapshots = probe.mark();
+    probe.send(json!({"command":"connect"}));
+    wait_call(&helper, calls, "Prepare");
+    probe.wait("подключение в полёте", &|v| {
+        v["status"] == "Preparing"
+    });
+    probe.send(json!({"command":"reload"}));
+    let kept = probe.wait(
+        "блокировка после автоматической отмены",
+        &|v| v["network_lock"] == "network_lock_connection_lost" && v["system_busy"] == false,
+    );
+    assert_eq!(effects(&helper, calls), ["Stop"], "без Unlock");
+    assert_eq!(kept["can_unlock"], true, "{kept}");
+    assert_eq!(kept["can_stop"], false, "{kept}");
+    assert!(!helper.calls()[calls..].contains(&"Apply"));
+    assert!(
+        probe
+            .since(snapshots)
+            .iter()
+            .all(|snapshot| snapshot["status"] != "Stopping"),
+        "отмена не показывается отключением"
+    );
+    let calls = helper.calls().len();
+    tray_disconnect(&probe);
+    probe.wait("разблокировано после автоматической отмены", &disconnected);
+    assert_eq!(effects(&helper, calls), ["Unlock"]);
+
+    // 15. Выход с неудачным Stop: `cleanup_failed`, приложение открыто,
+    // планировщик возобновлён, а следующий `stop` — не выход.
+    probe.select_saved_profile();
+    probe.connect();
+    helper.fail_next_stop("unavailable");
+    let calls = helper.calls().len();
+    let scheduler = probe.last()["scheduler_generation"].clone();
+    probe.host.shutdown();
+    let failed = probe.wait("выход с неудачным Stop", &|v| {
+        v["error"] == "cleanup_failed" && v["system_busy"] == false
+    });
+    assert_eq!(failed["closed"], false, "{failed}");
+    assert_eq!(failed["can_stop"], true, "{failed}");
+    assert!(failed["scheduler_generation"].is_u64(), "{failed}");
+    assert_ne!(failed["scheduler_generation"], scheduler, "{failed}");
+    assert_eq!(effects(&helper, calls), ["Stop"], "Unlock без Stop нет");
+    probe.drain(Duration::from_millis(500));
+    assert_eq!(probe.last()["closed"], false, "{}", probe.last());
+    let calls = helper.calls().len();
+    probe.send(json!({"command":"stop"}));
+    probe.wait("отключено после cleanup_failed", &disconnected);
+    assert_eq!(effects(&helper, calls), ["Stop", "Unlock"]);
+    probe.drain(Duration::from_millis(500));
+    assert_eq!(probe.last()["closed"], false, "{}", probe.last());
+
+    // 16. Выход в окне `reconnect` (новое подключение не ушло) — явное
+    // отключение (T18-4): Unlock до закрытия.
+    probe.connect();
+    let calls = helper.calls().len();
+    probe.send(json!({"command":"stop", "reconnect":true}));
+    let held = probe.wait(
+        "переподключение держит блокировку",
+        &|v| v["status"] == "RecoveryRequired" && v["system_busy"] == false,
+    );
+    assert_eq!(held["network_lock"], "network_locked", "{held}");
+    probe.host.shutdown();
+    probe.wait(
+        "закрыто после выхода в окне переподключения",
+        &|v| v["closed"] == true,
+    );
+    assert!(probe.host.wait_closed(Duration::from_secs(2)));
+    assert_eq!(effects(&helper, calls), ["Stop", "Unlock"]);
+    drop(probe);
+
     drop(stop_helper);
     helper_thread.join().expect("поток fake helper");
+
+    // 17. Helper не установлен (сервис на шине неизвестен): State запуска —
+    // «Отключено» без ошибки и без «Разблокировать сеть» (T18-1, T18-5).
+    let probe = Probe::start(&directory);
+    let absent = probe.wait("State запуска без helper", &|v| {
+        v["ready"] == true && v["status"] == "Disconnected"
+    });
+    assert_eq!(absent["system_state"], "Unknown", "{absent}");
+    assert!(absent["error"].is_null(), "{absent}");
+    assert!(absent["connection_error"].is_null(), "{absent}");
+    assert_eq!(absent["can_unlock"], false, "{absent}");
+    assert!(absent["network_lock"].is_null(), "{absent}");
+    probe.host.shutdown();
+    assert!(probe.host.wait_closed(DEADLINE));
 }

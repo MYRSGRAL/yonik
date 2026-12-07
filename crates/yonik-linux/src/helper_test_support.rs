@@ -58,6 +58,8 @@ struct Shared {
     state_delay: Option<Duration>,
     /// Задержка ответа следующего Stop: остановка «в полёте».
     stop_delay: Option<Duration>,
+    /// Коды ошибок следующих вызовов Stop, по одному на вызов.
+    stop_failures: Vec<&'static str>,
 }
 
 struct Helper {
@@ -115,19 +117,29 @@ impl Helper {
     }
     async fn stop(&self, _request: &str) -> Result<String, WireError> {
         // Без сессии и блокировки Stop ничего не оставляет; иначе kill switch
-        // сохраняет публичную блокировку до Unlock.
+        // сохраняет публичную блокировку до Unlock. Неудачный Stop сессию не
+        // меняет.
         let (state, delay) = self.with("Stop", |shared| {
+            if !shared.stop_failures.is_empty() {
+                return (
+                    Err(shared.stop_failures.remove(0)),
+                    shared.stop_delay.take(),
+                );
+            }
             let state = match shared.state {
                 Some(State::NoManagedPolicy) => State::NoManagedPolicy,
                 _ => State::RecoveryRequired,
             };
             shared.state = Some(state);
-            (state, shared.stop_delay.take())
+            (Ok(state), shared.stop_delay.take())
         });
         if let Some(delay) = delay {
             tokio::time::sleep(delay).await;
         }
-        reply(Some(state))
+        match state {
+            Ok(state) => reply(Some(state)),
+            Err(error) => Err(failure(error)),
+        }
     }
     async fn unlock(&self, _request: &str) -> Result<String, WireError> {
         let failed = self.with("Unlock", |shared| {
@@ -148,7 +160,7 @@ impl Helper {
 /// Владеет именем `Network1` на переданной шине до Drop последней копии.
 #[derive(Clone)]
 pub struct FakeHelper {
-    _connection: Connection,
+    connection: Connection,
     shared: Arc<Mutex<Shared>>,
 }
 impl FakeHelper {
@@ -167,10 +179,12 @@ impl FakeHelper {
             )?
             .build()
             .await?;
-        Ok(Self {
-            _connection: connection,
-            shared,
-        })
+        Ok(Self { connection, shared })
+    }
+    /// Освобождает имя `Network1`: после ответа шины сервис на ней неизвестен,
+    /// как без установленного helper.
+    pub async fn release(&self) -> zbus::Result<()> {
+        self.connection.release_name(SERVICE_NAME).await.map(drop)
     }
     fn shared(&self) -> MutexGuard<'_, Shared> {
         self.shared.lock().unwrap_or_else(PoisonError::into_inner)
@@ -197,6 +211,10 @@ impl FakeHelper {
     /// Следующий State отвечает только через `delay`.
     pub fn delay_next_state(&self, delay: Duration) {
         self.shared().state_delay = Some(delay);
+    }
+    /// Следующий Stop отвечает ошибкой helper с этим кодом; сессия остаётся.
+    pub fn fail_next_stop(&self, error: &'static str) {
+        self.shared().stop_failures.push(error);
     }
     /// Следующий Stop отвечает только через `delay`: остановка в полёте.
     pub fn delay_next_stop(&self, delay: Duration) {
