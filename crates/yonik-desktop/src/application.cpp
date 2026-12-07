@@ -59,44 +59,56 @@ struct TrayState {
     QString text;
 };
 
-// Трей отражает только статусы системной сессии (ui-backend-contract.md);
-// строки снятого локального прокси (Connected, Limited, CleanupError) не публикуются.
+// Трей показывает тот же статус, что главный экран: ключ `display_status`
+// вычисляет backend (connectivity.rs, ADR-021), тексты совпадают со
+// statusText() в Main.qml (тест `окно_и_трей_показывают_одинаковый_статус`).
+// «Подключено» — только после успешной проверки связности туннеля.
 TrayState trayState(const QJsonObject& snapshot, bool english)
 {
-    const auto status = snapshot.value(QStringLiteral("status")).toString();
-    if (status == QStringLiteral("TunnelStarting"))
+    const auto status = snapshot.value(QStringLiteral("display_status")).toString();
+    if (status == QStringLiteral("connected"))
         return {"connected", TrayIcon::Connected,
             english ? QStringLiteral("Connected") : QStringLiteral("Подключено")};
+    if (status == QStringLiteral("checking"))
+        return {"pending", TrayIcon::Pending,
+            english ? QStringLiteral("Checking connection…") : QStringLiteral("Проверка соединения…")};
+    if (status == QStringLiteral("no_internet"))
+        return {"attention", TrayIcon::Attention,
+            english ? QStringLiteral("Connected, but websites do not open") : QStringLiteral("Подключено, но сайты не открываются")};
     // Блокировка kill switch без сессии (обрыв, сбой Unlock, прошлый запуск):
     // сеть закрыта, это не подключение и не отключение (ADR-018).
-    if (!snapshot.value(QStringLiteral("network_lock")).toString().isEmpty())
+    if (status == QStringLiteral("network_blocked"))
         return {"attention", TrayIcon::Attention,
             english ? QStringLiteral("Network blocked") : QStringLiteral("Сеть заблокирована")};
-    if (status == QStringLiteral("RecoveryRequired"))
+    if (status == QStringLiteral("recovery_required"))
         return {"attention", TrayIcon::Attention,
             english ? QStringLiteral("Network recovery required") : QStringLiteral("Требуется восстановление сети")};
-    if (status == QStringLiteral("VerifiedRules"))
+    if (status == QStringLiteral("rules_verified"))
         return {"attention", TrayIcon::Attention,
             english ? QStringLiteral("Rules verified; connectivity unverified") : QStringLiteral("Правила подтверждены; доступ не подтверждён")};
-    if (status == QStringLiteral("Preparing"))
+    // Пустой ключ — снимка backend ещё нет, как `initializing` в Main.qml.
+    if (status.isEmpty() || status == QStringLiteral("initializing"))
+        return {"pending", TrayIcon::Pending,
+            english ? QStringLiteral("Initializing…") : QStringLiteral("Инициализация…")};
+    if (status == QStringLiteral("preparing"))
         return {"pending", TrayIcon::Pending,
             english ? QStringLiteral("Preparing…") : QStringLiteral("Подготовка…")};
-    if (status == QStringLiteral("Stopping"))
+    if (status == QStringLiteral("stopping"))
         return {"pending", TrayIcon::Pending,
             english ? QStringLiteral("Stopping…") : QStringLiteral("Отключение…")};
-    if (status == QStringLiteral("Unknown"))
+    if (status == QStringLiteral("unknown"))
         return {"unknown", TrayIcon::Pending,
             english ? QStringLiteral("Network state unknown") : QStringLiteral("Состояние сети неизвестно")};
-    if (status.isEmpty() || status == QStringLiteral("Disconnected") || status == QStringLiteral("NoManagedPolicy")) {
-        // Неудачное подключение возвращает сеть в обычное состояние, но причина видна.
-        if (!snapshot.value(QStringLiteral("connection_error")).toString().isEmpty())
-            return {"error", TrayIcon::Failed,
-                english ? QStringLiteral("Connection error") : QStringLiteral("Ошибка подключения")};
+    // Неудачное подключение возвращает сеть в обычное состояние, но причина видна.
+    if (status == QStringLiteral("error"))
+        return {"error", TrayIcon::Failed,
+            english ? QStringLiteral("Connection error") : QStringLiteral("Ошибка подключения")};
+    if (status == QStringLiteral("disconnected"))
         return {"disconnected", TrayIcon::Disconnected,
             english ? QStringLiteral("Disconnected") : QStringLiteral("Отключено")};
-    }
+    // `unavailable` и незнакомый ключ: нейтральное состояние без успеха.
     return {"unknown", TrayIcon::Pending,
-            english ? QStringLiteral("State unavailable") : QStringLiteral("Состояние недоступно")};
+        english ? QStringLiteral("State unavailable") : QStringLiteral("Состояние недоступно")};
 }
 
 QIcon statusIcon(TrayIcon kind)
@@ -484,7 +496,7 @@ int run_application(const QString& dataDir, bool smokeTest, const QString& scree
                 showAction->trigger();
             }
             QJsonObject metadata;
-            for (const auto* key : {"status", "ready", "busy", "error", "revision", "selected_profile", "closed", "tcp_busy", "can_stop", "network_lock", "system_busy"}) {
+            for (const auto* key : {"status", "ready", "busy", "error", "revision", "selected_profile", "closed", "tcp_busy", "can_stop", "network_lock", "system_busy", "connectivity", "display_status"}) {
                 metadata.insert(QLatin1String(key), snapshot.value(QLatin1String(key)));
             }
             const auto sources = snapshot.value(QStringLiteral("sources")).toArray().size();

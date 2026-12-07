@@ -27,6 +27,26 @@ TRAY_STATES = frozenset(
 NETWORK_LOCKS = frozenset(
     {"network_locked", "network_lock_connection_lost", "network_unlock_failed"}
 )
+# Итог проверки связности туннеля (`connectivity`, ADR-021).
+CONNECTIVITY = frozenset({"checking", "online", "offline"})
+# Общий статус окна и трея (`display_status`, ADR-021): ключи без текста.
+DISPLAY_STATUSES = frozenset(
+    {
+        "initializing",
+        "network_blocked",
+        "checking",
+        "connected",
+        "no_internet",
+        "rules_verified",
+        "recovery_required",
+        "preparing",
+        "stopping",
+        "unknown",
+        "error",
+        "disconnected",
+        "unavailable",
+    }
+)
 
 
 def validate_trace_metadata(events: list[dict[str, Any]]) -> None:
@@ -54,6 +74,8 @@ def validate_trace_metadata(events: list[dict[str, Any]]) -> None:
         "tray_state",
         "network_lock",
         "system_busy",
+        "connectivity",
+        "display_status",
     }
     if any(set(event) - allowed for event in events):
         raise RuntimeError("Trace содержит поля вне разрешённых metadata")
@@ -66,6 +88,14 @@ def validate_trace_metadata(events: list[dict[str, Any]]) -> None:
             not isinstance(lock, str) or lock not in NETWORK_LOCKS
         ):
             raise RuntimeError("network_lock вне перечня причин блокировки")
+        connectivity = event.get("connectivity")
+        if connectivity is not None and (
+            not isinstance(connectivity, str) or connectivity not in CONNECTIVITY
+        ):
+            raise RuntimeError("connectivity вне перечня итогов проверки")
+        status = event.get("display_status", "disconnected")
+        if not isinstance(status, str) or status not in DISPLAY_STATUSES:
+            raise RuntimeError("display_status вне перечня статусов")
         state = event.get("tray_state", "disconnected")
         if not isinstance(state, str) or state not in TRAY_STATES:
             raise RuntimeError("tray_state вне перечня состояний трея")

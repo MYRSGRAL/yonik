@@ -7,6 +7,8 @@ mod backend_startup;
 mod batch_diagnostics;
 #[path = "connect_blocker.rs"]
 mod connect_blocker;
+#[path = "connectivity.rs"]
+mod connectivity;
 #[path = "desktop_schedule.rs"]
 mod desktop_schedule;
 #[path = "logs.rs"]
@@ -70,6 +72,8 @@ pub struct HostConfig {
     start_hidden: bool,
     startup_custody: Option<yonik_linux::CredentialOwnerGuard>,
     schedule_observer: Option<Arc<dyn Fn(yonik_linux::SubscriptionPolicy, bool) + Send + Sync>>,
+    /// Проверка связности активного туннеля (ADR-021).
+    connectivity_probe: connectivity::Probe,
     #[cfg(feature = "test-support")]
     catalog_observer: Option<yonik_linux::applications::CatalogObserver>,
     #[cfg(feature = "test-support")]
@@ -95,6 +99,7 @@ impl HostConfig {
             system_subscription_policy: true,
             background_updates: true,
             schedule_observer: None,
+            connectivity_probe: default_connectivity_probe(),
             startup_observer: StartupObserver::default(),
             startup_xdg_root: crate::startup_xdg::config_root(),
             start_hidden: false,
@@ -225,6 +230,17 @@ impl HostConfig {
         self.background_updates = enabled;
         self
     }
+    /// Доверенная замена проверки связности туннеля (ADR-021) для стендов и
+    /// smoke-test без внешней сети; `true` — доступ в интернет подтверждён.
+    /// GUI JSON не имеет доступа к этой настройке.
+    pub fn with_connectivity_probe<F, P>(mut self, probe: P) -> Self
+    where
+        F: std::future::Future<Output = bool> + Send + 'static,
+        P: Fn() -> F + Send + Sync + 'static,
+    {
+        self.connectivity_probe = Arc::new(move || Box::pin(probe()));
+        self
+    }
     /// Read-only наблюдение effective policy после загрузки schedule, вне GUI JSON.
     pub fn with_schedule_observer(
         mut self,
@@ -233,6 +249,15 @@ impl HostConfig {
         self.schedule_observer = Some(Arc::new(observer));
         self
     }
+}
+
+/// Встроенные цели `generate_204` через туннель. Unit-тесты backend сетью не
+/// пользуются: проверка без итога, тесты задают свою.
+fn default_connectivity_probe() -> connectivity::Probe {
+    #[cfg(not(test))]
+    return Arc::new(|| Box::pin(yonik_linux::check_internet()));
+    #[cfg(test)]
+    return Arc::new(|| Box::pin(std::future::pending()));
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1490,6 +1515,8 @@ struct Snapshot {
     system_busy: bool,
     system_tun_available: bool,
     status: &'static str,
+    /// Итог проверки связности активного туннеля (ADR-021); `None` без него.
+    connectivity: Option<connectivity::Connectivity>,
     selected_profile: Option<i64>,
     selected_kind: Option<&'static str>,
     selected_catalog_page: Option<u64>,
@@ -1614,6 +1641,7 @@ impl Snapshot {
             system_busy: false,
             system_tun_available: false,
             status: "Disconnected",
+            connectivity: None,
             selected_profile: None,
             selected_kind: None,
             selected_catalog_page: None,
@@ -1813,11 +1841,21 @@ impl Snapshot {
             #[serde(flatten)]
             snapshot: &'a Snapshot,
             network_lock: Option<&'static str>,
+            /// Один статус окна и трея (ADR-021).
+            display_status: connectivity::DisplayStatus,
             error_contexts: Vec<crate::diagnostics::context::ErrorContext>,
         }
+        let network_lock = self.network_lock();
         let view = View {
             snapshot: self,
-            network_lock: self.network_lock(),
+            network_lock,
+            display_status: connectivity::DisplayStatus::resolve(
+                self.ready,
+                self.status,
+                network_lock.is_some(),
+                self.connectivity,
+                self.connection_error.is_some(),
+            ),
             error_contexts: [
                 self.error_contexts.matching(Slot::Error, self.error, None),
                 self.error_contexts
@@ -4833,6 +4871,8 @@ async fn run(
         let _observed = fixture.observer.send((tunnel.subscribe(), fetch));
     }
     let mut maintenance_controller = maintenance::Controller::default();
+    // Проверка связности идёт, только пока туннель работает (ADR-021).
+    let mut connectivity = connectivity::Monitor::new(config.connectivity_probe.clone());
     #[cfg(feature = "test-support")]
     let mut schedule_trace = ScheduleTrace::default();
     loop {
@@ -4912,6 +4952,10 @@ async fn run(
                 "tunnel_changed",
             );
         }
+        if connectivity.set_active(tunnel_up && !quitting) {
+            actor.state.connectivity = connectivity.view();
+            actor.emit();
+        }
         let allowed = !quitting
             && local_task.is_none()
             && local_pending.is_none()
@@ -4950,6 +4994,9 @@ async fn run(
                 }
                 if let Some(job) = &preset_job { actor.state.presets.stopping = true; job.stop(); }
                 tunnel.send_replace(false);
+                // Отключение прерывает проверку связности сразу, до ответа Stop.
+                connectivity.set_active(false);
+                actor.state.connectivity = None;
                 // Выход в окне «Переподключиться»: нового подключения не будет, и
                 // выход — явное отключение, снимающее и эту блокировку (ADR-018).
                 // Сбой Unlock обрабатывается как при выходе с сессией.
@@ -5190,6 +5237,12 @@ async fn run(
                     }
                 }
             }
+            online = connectivity.next() => {
+                if connectivity.finish(online) {
+                    actor.state.connectivity = connectivity.view();
+                    actor.emit();
+                }
+            }
             changed = tcp_priority.changed() => {
                 let _ = changed;
                 tcp_priority.borrow_and_update();
@@ -5207,6 +5260,8 @@ async fn run(
                 let current = network.as_ref().map(NetworkWatch::current);
                 actor.network = network.clone();
                 apply_network_event(&mut actor.state, current, &control);
+                // Проверка связности могла застать прежнюю сеть: повторяется.
+                connectivity.restart();
                 if let Some(batch) = batch_running.as_mut() { batch.stop(); }
                 actor.state.batch.invalidate();
                 if let Some(tcp) = tcp_running.as_ref() {

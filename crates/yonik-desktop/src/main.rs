@@ -25,6 +25,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut screenshot = None;
     let mut script = None;
     let mut trace = None;
+    let mut smoke_connectivity = None;
     let mut arguments = std::env::args_os().skip(1);
     while let Some(argument) = arguments.next() {
         match argument.to_str() {
@@ -44,6 +45,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     arguments.next().ok_or("Не задан --smoke-trace")?,
                 ));
             }
+            // Итог проверки связности в smoke-test: внешней сети смоки не трогают.
+            Some("--smoke-connectivity") => {
+                smoke_connectivity = Some(
+                    match arguments
+                        .next()
+                        .as_deref()
+                        .and_then(std::ffi::OsStr::to_str)
+                    {
+                        Some("online") => true,
+                        Some("offline") => false,
+                        _ => return Err("--smoke-connectivity: online или offline".into()),
+                    },
+                );
+            }
             Some("--smoke-screenshot") => {
                 screenshot = Some(PathBuf::from(
                     arguments.next().ok_or("Не задан --smoke-screenshot")?,
@@ -59,7 +74,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     if (smoke_test && !explicit_data_dir)
-        || ((screenshot.is_some() || script.is_some() || trace.is_some()) && !smoke_test)
+        || ((screenshot.is_some()
+            || script.is_some()
+            || trace.is_some()
+            || smoke_connectivity.is_some())
+            && !smoke_test)
     {
         return Err(
             "--smoke-test требует явный --data-dir; screenshot доступен только в smoke-test".into(),
@@ -76,6 +95,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut key = zeroize::Zeroizing::new([0_u8; 32]);
         getrandom::getrandom(key.as_mut()).map_err(|_| "Не удалось создать тестовый ключ")?;
         config = config.with_ephemeral_key(*key);
+        // Smoke-test без внешней сети: проверка связности (ADR-021) не делает
+        // запросов и по умолчанию подтверждает доступ.
+        let online = smoke_connectivity.unwrap_or(true);
+        config = config.with_connectivity_probe(move || std::future::ready(online));
     }
     bridge_impl::configure(config).map_err(|_| "Конфигурация уже задана")?;
     let data_dir = data_dir.to_str().ok_or("Путь данных должен быть UTF-8")?;

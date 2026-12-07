@@ -37,6 +37,24 @@ class DesktopTraceTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(RuntimeError):
                 smoke.validate_trace_metadata([{"tray_state": value}])
 
+    def test_trace_accepts_only_known_connectivity_and_display_status(self) -> None:
+        for value in (None, *sorted(smoke.CONNECTIVITY)):
+            with self.subTest(connectivity=value):
+                smoke.validate_trace_metadata([{"connectivity": value}])
+        for value in sorted(smoke.DISPLAY_STATUSES):
+            with self.subTest(display_status=value):
+                smoke.validate_trace_metadata([{"display_status": value}])
+        # Текст статуса и снятые строки в trace не допускаются.
+        for key, value in (
+            ("connectivity", "Подключено"),
+            ("connectivity", 1),
+            ("display_status", "Подключено"),
+            ("display_status", "TunnelStarting"),
+            ("display_status", None),
+        ):
+            with self.subTest(key=key, value=value), self.assertRaises(RuntimeError):
+                smoke.validate_trace_metadata([{key: value}])
+
     def test_trace_accepts_only_known_network_locks(self) -> None:
         for lock in (None, *sorted(smoke.NETWORK_LOCKS)):
             with self.subTest(lock=lock):

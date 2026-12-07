@@ -102,8 +102,9 @@ class TranslationTests(unittest.TestCase):
 
     def test_tray_pairs(self) -> None:
         source = (ROOT / "crates/yonik-desktop/src/application.cpp").read_text()
-        # 14-я пара — «Сеть заблокирована» (ADR-018).
-        self.assertEqual(checker.check_cpp_source(source), 14)
+        # 13 статусов display_status (ADR-021, «Сеть заблокирована» — ADR-018)
+        # и 4 пункта меню.
+        self.assertEqual(checker.check_cpp_source(source), 17)
         with self.assertRaises(checker.CatalogError):
             checker.check_cpp_source(
                 source.replace('QStringLiteral("Connect")', 'QStringLiteral("")')
