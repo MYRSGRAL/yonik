@@ -43,7 +43,10 @@ mod session_bootstrap;
 mod session_dhcp;
 #[path = "session_journal.rs"]
 mod session_journal;
+#[path = "session_link_dns.rs"]
+mod session_link_dns;
 use session_bootstrap::BootstrapAddress;
+use session_link_dns::TunnelLinkDns;
 use sha2::Digest;
 use std::{
     collections::{BTreeSet, HashMap},
@@ -417,6 +420,9 @@ pub(super) struct SessionArtifact {
     fake_dns: Option<Arc<PreparedFakeDns>>,
     resolver_tls: Option<ResolvedTlsEgress>,
     bootstrap: Option<BootstrapAddress>,
+    /// Хост с systemd-resolved: Apply публикует DNS на TUN-линке
+    /// (`session_link_dns`), иначе запросы resolved минуют перехват.
+    tunnel_link_dns: bool,
 }
 
 struct ResolvedTlsEgress {
@@ -631,6 +637,7 @@ pub(super) struct ActiveSession {
     link: LinuxLink,
     exit_watch: SafetyTask,
     fake_dns: Option<ActiveFakeDns>,
+    link_dns: Option<TunnelLinkDns>,
     dhcp_refresh: Option<session_dhcp::DhcpRefresh>,
 }
 
@@ -1258,10 +1265,13 @@ impl Default for DirectEgress {
 }
 
 /// DNS приложений в системном TUN без Fake DNS. Ядро перехватывает порт 53
-/// с входа TUN и обращается к встроенным резолверам через прокси, поэтому
-/// способ не зависит от менеджера `resolv.conf` хоста и не отдаёт запросы
-/// провайдеру. Публичный Direct дополнительно закрывает worker прямой выход
-/// на 53/853 (DoT приложений идёт через прокси).
+/// с входа TUN и обращается к встроенным резолверам через прокси. Запросы,
+/// которые glibc или локальный демон шлют по таблице маршрутов, попадают в
+/// TUN при любом менеджере `resolv.conf`. systemd-resolved привязывает
+/// запросы к линку uplink, поэтому на таких хостах Apply на время сессии
+/// публикует DNS на TUN-линке (`session_link_dns`). Публичный Direct
+/// дополнительно закрывает worker прямой выход на 53/853 (DoT приложений
+/// идёт через прокси).
 ///
 /// Путь bundle (атрибуция) не меняется: его конфиг и дайджесты закреплены
 /// в запросе клиента, DNS там идёт по правилам самой политики.
@@ -1883,6 +1893,7 @@ impl Backend {
             fake_dns: None,
             resolver_tls: None,
             bootstrap: None,
+            tunnel_link_dns: false,
         };
         artifact.revalidate_routes(cancel, None).await?;
         let mut nonce = [0; 32];
@@ -2371,6 +2382,10 @@ impl Backend {
                 .map_err(|_| ServiceError::Unsupported)?
         }
         .with_local_runtime_logging();
+        // Перехват есть только без Fake DNS и вне пути bundle (см. system_dns).
+        let tunnel_link_dns = fake_dns.is_none()
+            && bundle.is_none()
+            && diagnostic_result("tunnel_link_dns_layout", session_link_dns::required().await)?;
         let mut routes = vec![ProfileRoute {
             dns: false,
             endpoint,
@@ -2558,6 +2573,7 @@ impl Backend {
             fake_dns,
             resolver_tls,
             bootstrap,
+            tunnel_link_dns,
         };
         Ok(GuardArtifact {
             bytes,
@@ -2822,6 +2838,7 @@ impl Backend {
             index,
             link,
             fake_dns: None,
+            link_dns: None,
             dhcp_refresh: None,
         };
         // Сохраняем ticket до verification: даже ошибка снимка не теряет worker.
@@ -2834,6 +2851,23 @@ impl Backend {
             self.worker_uncertain = false;
         }
         self.verify_session(cancel).await?;
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.artifact.tunnel_link_dns)
+        {
+            // Worker уже перехватывает порт 53 в TUN; до публикации запросы
+            // resolved идут в uplink и закрыты блокировкой, если она включена.
+            let link_dns = diagnostic_result(
+                "tunnel_link_dns_publish",
+                TunnelLinkDns::publish(index).await,
+            )?;
+            cancel.check().map_err(|_| ServiceError::Cancelled)?;
+            self.active
+                .as_mut()
+                .ok_or(ServiceError::Unavailable)?
+                .link_dns = Some(link_dns);
+        }
         if let Some(fake_dns) = self
             .active
             .as_ref()
@@ -3018,6 +3052,9 @@ impl Backend {
         if let Some(dns) = &active.fake_dns {
             diagnostic_result("fake_dns_active", dns.verify().await)?;
         }
+        if let Some(dns) = &active.link_dns {
+            diagnostic_result("tunnel_link_dns_active", dns.verify().await)?;
+        }
         let supervisor = self.supervisor.as_ref().ok_or(ServiceError::Unavailable)?;
         if diagnostic_value("observe_before", supervisor.observe(&active.ticket).await)
             .map_err(unavailable)?
@@ -3141,6 +3178,8 @@ impl Backend {
         }
         if let Some(active) = &mut self.active {
             active.fake_dns = None;
+            // Саму публикацию снимает удаление TUN в cleanup_network.
+            active.link_dns = None;
         }
         self.revoke_session_dhcp().await;
         let keep_block = !public_unlock_pending(self.journal.as_ref())

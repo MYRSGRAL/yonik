@@ -506,6 +506,26 @@ pub async fn prepare_link_dns(
     .await
 }
 
+/// DNS собственного TUN для всех имён: `~.` и DefaultRoute=yes, как у
+/// VPN-клиентов (Mullvad). resolved шлёт запросы к DNS линка с привязкой к
+/// нему (IP_UNICAST_IF), поэтому без такой публикации они уходят в uplink
+/// мимо TUN. Серверы должны маршрутизироваться в TUN, где ядро перехватывает
+/// порт 53. Чужой `~.` (глобальный или на другом линке) — отказ `Untrusted`.
+pub(crate) async fn prepare_tunnel_link_dns(
+    ifindex: u32,
+    servers: &[SocketAddr],
+    timeout: Duration,
+) -> Result<Resolve1Prepared, ResolverError> {
+    prepare_dns_on_owned_link(
+        ifindex,
+        servers,
+        Resolve1DomainPublication::tunnel(),
+        true,
+        timeout,
+    )
+    .await
+}
+
 /// В режиме FallbackDNS переносим выбор сервера на собственный TUN, иначе
 /// старый resolved перестаёт обслуживать обычные имена при появлении DNS линка.
 pub(crate) async fn prepare_fallback_link_dns(
@@ -536,6 +556,11 @@ impl Resolve1DomainPublication {
                 .collect(),
             mirrored_global: None,
         }
+    }
+
+    /// Все имена без более точной зоны другого линка идут в TUN.
+    fn tunnel() -> Self {
+        Self::scoped(&[".".to_owned()])
     }
 
     fn fallback(route_domains: &[String], original: &[Resolve1Domain]) -> Self {
@@ -1382,6 +1407,60 @@ mod tests {
         );
         assert_eq!(state.lock().unwrap().set_dns_calls, 0);
         server.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dns_туннеля_публикуется_для_всех_имён_с_default_route() {
+        let state = std::sync::Arc::new(std::sync::Mutex::new(MutationState::default()));
+        let (_bus, server, client) = mutation_fixture(state.clone()).await;
+        let servers = ["1.1.1.1:53".parse().unwrap(), "8.8.8.8:53".parse().unwrap()];
+        let prepared = prepare_on_connection(
+            client,
+            TEST_IFINDEX as u32,
+            &servers,
+            Resolve1DomainPublication::tunnel(),
+            true,
+        )
+        .await
+        .unwrap();
+        apply_link_dns(&prepared, Duration::from_secs(1))
+            .await
+            .unwrap();
+        {
+            let state = state.lock().unwrap();
+            assert!(state.default_route);
+            assert_eq!(state.domains, [(".".to_owned(), true)]);
+            assert_eq!(
+                state.dns,
+                [(2, vec![1, 1, 1, 1]), (2, vec![8, 8, 8, 8])],
+                "порт 53 публикуется без DNSEx"
+            );
+        }
+        prepared.verify_active().await.unwrap();
+        server.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dns_туннеля_не_перехватывает_чужой_маршрут_всех_имён() {
+        // `~.` другого VPN-линка и глобальный `~.` из resolved.conf.
+        for scope in [7, 0] {
+            let state = std::sync::Arc::new(std::sync::Mutex::new(MutationState {
+                foreign_domains: vec![(scope, ".".into(), true)],
+                ..MutationState::default()
+            }));
+            let (_bus, server, client) = mutation_fixture(state.clone()).await;
+            let result = prepare_on_connection(
+                client,
+                TEST_IFINDEX as u32,
+                &["1.1.1.1:53".parse().unwrap()],
+                Resolve1DomainPublication::tunnel(),
+                true,
+            )
+            .await;
+            assert_eq!(result.err(), Some(ResolverError::Untrusted), "{scope}");
+            assert!(state.lock().unwrap().events.is_empty());
+            server.close().await.unwrap();
+        }
     }
 
     #[tokio::test]
