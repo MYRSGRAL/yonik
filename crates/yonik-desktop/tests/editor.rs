@@ -662,11 +662,12 @@ fn новая_установка_по_правилам_с_ru_direct_и_искл�
 
 #[test]
 fn адрес_возможного_исключения_не_объясняется_политикой() {
+    // LAN по умолчанию включена, сети других VPN выключены: helper исключает
+    // только диапазоны LAN, а CGNAT идёт по политике (ADR-015).
     let mut draft = Draft::default();
     for address in [
         "192.168.1.10",
         "10.1.2.3",
-        "100.64.0.1",
         "169.254.1.1",
         "fd00::1",
         "fe80::1",
@@ -677,15 +678,39 @@ fn адрес_возможного_исключения_не_объясняет�
             "{address}"
         );
     }
-    assert_eq!(draft.explain("8.8.8.8").expect("IP")["origin"], "Default");
+    for address in ["100.64.0.1", "8.8.8.8"] {
+        let explained = draft.explain(address).expect("IP");
+        assert_eq!(explained["origin"], "Default", "{address}");
+        assert!(explained.get("caveat").is_none(), "{address}");
+    }
     draft.lan_direct = Some(false);
     assert_eq!(
         draft.explain("192.168.1.10").expect("IP")["origin"],
         "Default"
     );
+    // Сети других VPN: непубличные диапазоны с CGNAT не доказаны, link-local
+    // подсетью VPN не бывает, а публичная подсеть другого VPN возможна.
     draft.local_vpn_direct = true;
-    assert_eq!(
-        draft.explain("10.1.2.3").expect("IP")["reason"],
-        "helper_exclusion"
+    for address in ["10.1.2.3", "100.64.0.1", "fd00::1"] {
+        assert_eq!(
+            draft.explain(address).expect("IP")["reason"],
+            "helper_exclusion",
+            "{address}"
+        );
+    }
+    let link_local = draft.explain("169.254.1.1").expect("IP");
+    assert_eq!(link_local["origin"], "Default");
+    assert!(link_local.get("caveat").is_none());
+    let public = draft.explain("198.51.100.5").expect("IP");
+    assert_eq!(public["status"], "fixture");
+    assert_eq!(public["origin"], "Default");
+    assert_eq!(public["caveat"], "local_vpn_exclusion");
+    assert!(
+        draft
+            .explain("example.org")
+            .expect("имя")
+            .get("caveat")
+            .is_none(),
+        "имя без DNS не объясняется"
     );
 }

@@ -67,19 +67,33 @@ impl Default for Draft {
         }
     }
 }
-/// Непубличный адрес, который helper может вывести из туннеля как LAN или
-/// подсеть другого VPN: RFC 1918, link-local, CGNAT и ULA. Точный набор
-/// префиксов helper вычисляет из маршрутов хоста; здесь он неизвестен.
-fn may_be_local_exclusion(address: std::net::IpAddr) -> bool {
+/// Адрес из диапазонов, внутри которых helper ищет LAN (ADR-015): RFC 1918,
+/// link-local и ULA. CGNAT не входит: на uplink это сегмент провайдера.
+/// Точный набор префиксов helper вычисляет из маршрутов хоста.
+fn in_lan_ranges(address: std::net::IpAddr) -> bool {
     match address {
-        std::net::IpAddr::V4(v4) => {
-            let [first, second, ..] = v4.octets();
-            v4.is_private() || v4.is_link_local() || (first == 100 && second & 0xc0 == 64)
-        }
+        std::net::IpAddr::V4(v4) => v4.is_private() || v4.is_link_local(),
         std::net::IpAddr::V6(v6) => {
             let first = v6.segments()[0];
             first & 0xfe00 == 0xfc00 || first & 0xffc0 == 0xfe80
         }
+    }
+}
+/// Непубличный адрес, обычный для подсетей других VPN: RFC 1918, CGNAT и ULA.
+fn in_vpn_private_ranges(address: std::net::IpAddr) -> bool {
+    match address {
+        std::net::IpAddr::V4(v4) => {
+            let [first, second, ..] = v4.octets();
+            v4.is_private() || (first == 100 && second & 0xc0 == 64)
+        }
+        std::net::IpAddr::V6(v6) => v6.segments()[0] & 0xfe00 == 0xfc00,
+    }
+}
+/// Link-local относится к самому линку: helper не берёт его подсетью VPN.
+fn is_link_local(address: std::net::IpAddr) -> bool {
+    match address {
+        std::net::IpAddr::V4(v4) => v4.is_link_local(),
+        std::net::IpAddr::V6(v6) => v6.segments()[0] & 0xffc0 == 0xfe80,
     }
 }
 fn action(value: &str) -> Result<Action, &'static str> {
@@ -203,21 +217,25 @@ impl Draft {
             );
         }
         // Исключения LAN и других VPN применяет helper по своему снимку сети,
-        // а не политика: для непубличного адреса решение здесь не доказано.
-        if (self.effective_lan() || self.local_vpn_direct)
-            && target
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(may_be_local_exclusion)
-        {
+        // а не политика: для адреса из их диапазонов решение здесь не доказано.
+        let address = target.parse::<std::net::IpAddr>().ok();
+        if address.is_some_and(|address| {
+            (self.effective_lan() && in_lan_ranges(address))
+                || (self.local_vpn_direct && in_vpn_private_ranges(address))
+        }) {
             return Ok(serde_json::json!({"status":"unknown", "reason":"helper_exclusion"}));
         }
+        // Подсеть другого VPN бывает и публичной: решение политики верно, только
+        // если эту подсеть не маршрутизирует другой VPN.
+        let vpn_caveat =
+            self.local_vpn_direct && address.is_some_and(|address| !is_link_local(address));
         let name;
-        let destination = match target.parse() {
-            Ok(address) => Destination::Ip {
+        let destination = match address {
+            Some(address) => Destination::Ip {
                 address,
                 name: None,
             },
-            Err(_) => {
+            None => {
                 name = target.parse::<DomainName>().map_err(|_| "domain")?;
                 Destination::Name {
                     name: &name,
@@ -233,11 +251,15 @@ impl Draft {
                 },
                 &EvaluationContext::default(),
             ) {
-                Evaluation::Decided { .. } if target.parse::<std::net::IpAddr>().is_err() => {
+                Evaluation::Decided { .. } if address.is_none() => {
                     serde_json::json!({"status":"unknown", "reason":"dns_witness_missing"})
                 }
                 Evaluation::Decided { decision, .. } => {
-                    serde_json::json!({"status":"fixture", "action":format!("{:?}", decision.action), "origin":format!("{:?}", decision.origin)})
+                    let mut value = serde_json::json!({"status":"fixture", "action":format!("{:?}", decision.action), "origin":format!("{:?}", decision.origin)});
+                    if vpn_caveat {
+                        value["caveat"] = "local_vpn_exclusion".into();
+                    }
+                    value
                 }
                 Evaluation::NeedResolution(_) => {
                     serde_json::json!({"status":"unknown", "reason":"dns_missing"})
