@@ -534,19 +534,7 @@ impl Options {
             }
         }
         if let Some(fp) = &self.fp {
-            if !matches!(
-                fp.as_str(),
-                "" | "chrome"
-                    | "firefox"
-                    | "safari"
-                    | "ios"
-                    | "android"
-                    | "edge"
-                    | "360"
-                    | "qq"
-                    | "random"
-                    | "randomized"
-            ) {
+            if !fp.is_empty() && !crate::UTLS_FINGERPRINTS.contains(&fp.as_str()) {
                 return Err(IntentError::Unsupported);
             }
         }
