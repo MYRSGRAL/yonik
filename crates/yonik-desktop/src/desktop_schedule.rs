@@ -44,8 +44,9 @@ impl ScheduleFailure {
             E::Fetch(F::HwidLimit) => Some(Cause::SchedulerServiceHwidLimit),
             E::Fetch(F::HwidRejected) => Some(Cause::SchedulerServiceHwidRejected),
             E::Fetch(F::HwidRedirect) => Some(Cause::SchedulerServiceHwidRedirect),
+            // Маршрут Proxy без работающего туннеля (ADR-016).
             E::Fetch(F::UnsupportedPeerVerification) => {
-                Some(Cause::SchedulerServiceUnsupportedProxy)
+                Some(Cause::SchedulerServiceSourceRequiresVpn)
             }
             E::Fetch(_) => Some(Cause::SchedulerServiceFetchFailed),
             E::Import(_) => Some(Cause::SchedulerServiceImportFailed),
@@ -495,7 +496,7 @@ mod tests {
             (F::HwidLimit, "hwid_limit"),
             (F::HwidRejected, "hwid_rejected"),
             (F::HwidRedirect, "hwid_redirect"),
-            (F::UnsupportedPeerVerification, "unsupported_proxy"),
+            (F::UnsupportedPeerVerification, "source_requires_vpn"),
             (F::InvalidSource, "fetch"),
             (F::InvalidHwid, "fetch"),
             (F::InvalidValidator, "fetch"),

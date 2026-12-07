@@ -119,36 +119,6 @@
     ],
     "generation_required": false
   },
-  "listen_port_unavailable": {
-    "code": "LISTEN_PORT_BUSY",
-    "message_key": "listen_port_busy",
-    "stage": "startup",
-    "slots": [
-      "error",
-      "connection"
-    ],
-    "generation_required": false
-  },
-  "engine_start_failed": {
-    "code": "ENGINE_FAILED",
-    "message_key": "engine_failed",
-    "stage": "engine_start",
-    "slots": [
-      "error",
-      "connection"
-    ],
-    "generation_required": true
-  },
-  "engine_exited": {
-    "code": "ENGINE_FAILED",
-    "message_key": "engine_failed",
-    "stage": "engine_run",
-    "slots": [
-      "error",
-      "connection"
-    ],
-    "generation_required": true
-  },
   "cleanup_failed": {
     "code": "CLEANUP_FAILED",
     "message_key": "cleanup_failed",
@@ -740,16 +710,6 @@
     "stage": "logs_save",
     "slots": [
       "logs_save"
-    ],
-    "generation_required": true
-  },
-  "engine_start_exited": {
-    "code": "ENGINE_FAILED",
-    "message_key": "engine_failed",
-    "stage": "engine_start",
-    "slots": [
-      "error",
-      "connection"
     ],
     "generation_required": true
   },
@@ -1352,9 +1312,9 @@
     ],
     "generation_required": true
   },
-  "scheduler_service_unsupported_proxy": {
-    "code": "UNSUPPORTED_PROXY",
-    "message_key": "unsupported_proxy",
+  "scheduler_service_source_requires_vpn": {
+    "code": "SOURCE_REQUIRES_VPN",
+    "message_key": "source_requires_vpn",
     "stage": "scheduler_service",
     "slots": [
       "error",
@@ -1587,9 +1547,9 @@
     ],
     "generation_required": true
   },
-  "source_fetch_unsupported_peer_verification": {
-    "code": "UNSUPPORTED_PROXY",
-    "message_key": "unsupported_proxy",
+  "source_fetch_requires_vpn": {
+    "code": "SOURCE_REQUIRES_VPN",
+    "message_key": "source_requires_vpn",
     "stage": "source_fetch",
     "slots": [
       "error",
@@ -1688,66 +1648,6 @@
     "stage": "maintenance_drain",
     "slots": [
       "maintenance_ack"
-    ],
-    "generation_required": true
-  },
-  "probe_http_status": {
-    "code": "CHECK_HTTP_STATUS",
-    "message_key": "check_http_status",
-    "stage": "probe",
-    "slots": [
-      "error",
-      "connection"
-    ],
-    "generation_required": true
-  },
-  "probe_timeout": {
-    "code": "CHECK_TIMEOUT",
-    "message_key": "check_timeout",
-    "stage": "probe",
-    "slots": [
-      "error",
-      "connection"
-    ],
-    "generation_required": true
-  },
-  "probe_tls": {
-    "code": "CHECK_TLS",
-    "message_key": "check_tls",
-    "stage": "probe",
-    "slots": [
-      "error",
-      "connection"
-    ],
-    "generation_required": true
-  },
-  "probe_transport": {
-    "code": "CHECK_TRANSPORT",
-    "message_key": "check_transport",
-    "stage": "probe",
-    "slots": [
-      "error",
-      "connection"
-    ],
-    "generation_required": true
-  },
-  "probe_check_failed": {
-    "code": "CHECK_FAILED",
-    "message_key": "check_failed",
-    "stage": "probe",
-    "slots": [
-      "error",
-      "connection"
-    ],
-    "generation_required": true
-  },
-  "probe_network_changed": {
-    "code": "NETWORK_CHANGED",
-    "message_key": "network_changed",
-    "stage": "probe",
-    "slots": [
-      "error",
-      "connection"
     ],
     "generation_required": true
   }

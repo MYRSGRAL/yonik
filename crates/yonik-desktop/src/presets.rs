@@ -49,9 +49,6 @@ pub struct Status {
     pub current_error: bool,
     pub previous_error: bool,
     pub prepared: bool,
-    pub compiler_error: Option<String>,
-    pub host_validated: bool,
-    pub validation_scope: Option<ValidationScope>,
     pub decision: Option<String>,
     pub activation_available: bool,
     pub busy: bool,
@@ -59,14 +56,6 @@ pub struct Status {
     pub active_request_id: Option<u64>,
     pub operation_error: Option<&'static str>,
     pub ack: Option<Ack>,
-}
-#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
-pub struct ValidationScope {
-    pub routing_revision: i64,
-    pub profile: Option<i64>,
-    pub source_revision: i64,
-    pub engine: &'static str,
-    pub port: u16,
 }
 #[derive(Serialize)]
 pub struct Ack {
@@ -135,31 +124,6 @@ impl Controller {
                 .into_rules([1, 2], true);
         }
         Ok(policy)
-    }
-    pub fn compile(
-        &self,
-        draft: &crate::editor::Draft,
-        server: &yonik_import::ParsedServer,
-        engine: yonik_engine::Engine,
-        port: std::num::NonZeroU16,
-        probe_port: std::num::NonZeroU16,
-    ) -> Result<yonik_engine::CompiledConfig, String> {
-        let base = draft.base_policy().map_err(str::to_owned)?;
-        let policy = match &draft.ru_direct {
-            Some(reference) => self
-                .resolve(reference, base)
-                .map_err(|error| store_error(error).to_owned())?,
-            None => base,
-        };
-        yonik_engine::compile_policy(
-            server,
-            engine,
-            port,
-            probe_port,
-            &policy,
-            super::local_policy_mode(&policy),
-        )
-        .map_err(|error| format!("{error:?}"))
     }
     pub fn rollback(&self) -> Result<Status, Error> {
         self.store.rollback()?;
@@ -244,28 +208,6 @@ mod tests {
             });
             assert_eq!((result.action, result.origin), (action, origin));
         }
-        let report = yonik_import::import_bytes(
-            b"vless://00112233-4455-6677-8899-aabbccddeeff@127.0.0.1:24443".to_vec(),
-        )
-        .expect("profile");
-        let draft = crate::editor::Draft {
-            ru_direct: Some(crate::editor::PresetReference {
-                snapshot: controller.reference().expect("reference"),
-                enabled: true,
-            }),
-            ..Default::default()
-        };
-        for engine in [yonik_engine::Engine::Xray, yonik_engine::Engine::SingBox] {
-            controller
-                .compile(
-                    &draft,
-                    &report.servers[0],
-                    engine,
-                    std::num::NonZeroU16::new(10808).expect("port"),
-                    std::num::NonZeroU16::new(10809).expect("probe"),
-                )
-                .expect("домен и IP переданы отдельными условиями DIRECT");
-        }
         std::fs::remove_dir_all(path).expect("собственная fixture");
     }
     #[test]
@@ -324,7 +266,7 @@ impl Publication {
 pub struct Job {
     pub request_id: u64,
     cancel: watch::Sender<bool>,
-    publication: Option<Arc<Publication>>,
+    publication: Arc<Publication>,
     task: tokio::task::JoinHandle<Result<(), &'static str>>,
 }
 impl Job {
@@ -353,9 +295,12 @@ impl Job {
                 let response = host
                     .fetch(&source, route, None, receiver.clone())
                     .await
-                    .map_err(|_| {
-                        if *receiver.borrow() || receiver.has_changed().is_err() || host.stale() {
+                    .map_err(|error| {
+                        if *receiver.borrow() || receiver.has_changed().is_err() {
                             "cancelled"
+                        } else if error == yonik_linux::FetchError::UnsupportedPeerVerification {
+                            // Маршрут Proxy без работающего туннеля (ADR-016).
+                            "source_requires_vpn"
                         } else {
                             "fetch"
                         }
@@ -367,26 +312,19 @@ impl Job {
                     _ => return Err("fetch"),
                 }
             }
-            if host.stale() || *receiver.borrow() || receiver.has_changed().is_err() {
+            if *receiver.borrow() || receiver.has_changed().is_err() {
                 return Err("cancelled");
             }
             let ips = bodies.pop().ok_or("invalid_input")?;
             let domains = bodies.pop().ok_or("invalid_input")?;
             tokio::task::spawn_blocking(move || {
-                if *receiver.borrow() || receiver.has_changed().is_err() || host.stale() {
+                if *receiver.borrow() || receiver.has_changed().is_err() {
                     return Err("cancelled");
                 }
                 controller
                     .store
                     .install_admitted(metadata, domains, ips, || {
-                        // Read guard сериализует lease revocation с CAS admission;
-                        // guard освобождается до файлового I/O rename/fsync.
-                        let current = host.current.borrow();
-                        let valid = (!host.proxy_used.load(Ordering::Acquire)
-                            || (*current == host.lease && host.current.has_changed().is_ok()))
-                            && !*receiver.borrow()
-                            && receiver.has_changed().is_ok();
-                        admission.admit(valid)
+                        admission.admit(!*receiver.borrow() && receiver.has_changed().is_ok())
                     })
                     .map_err(store_error)
                     .and_then(|outcome| outcome.ok_or("cancelled"))
@@ -403,66 +341,12 @@ impl Job {
         Ok(Self {
             request_id,
             cancel,
-            publication: Some(publication),
+            publication,
             task,
         })
     }
-    pub fn validate(
-        config: yonik_engine::CompiledConfig,
-        engine_dir: std::path::PathBuf,
-        request_id: u64,
-    ) -> Self {
-        let (cancel, receiver) = watch::channel(false);
-        let task = tokio::spawn(async move {
-            let engine = config.engine();
-            // Те же доверенные версии, что используются текущим Desktop session.
-            let (relative, digest) = match engine {
-                yonik_engine::Engine::Xray => (
-                    "xray-26.10.31/xray",
-                    "cc4b84d3069569f297a61f04b914f2bb37e9d202fd7b84cb50def1fc30fd40e1",
-                ),
-                yonik_engine::Engine::SingBox => (
-                    "sing-box-1.14.4/sing-box",
-                    "1264361b5f8868c8768f7555d3e77e20118bf503c41ac08bb290a0d99056aa3a",
-                ),
-            };
-            let mut cancellation = yonik_linux::Cancellation::from_receiver(receiver);
-            cancellation.check().map_err(|_| "cancelled")?;
-            let path = engine_dir.join(relative);
-            let binary = tokio::task::spawn_blocking(move || {
-                yonik_linux::BinarySnapshot::load(
-                    &path,
-                    digest
-                        .parse()
-                        .map_err(|_| yonik_linux::HostError::BinaryHash)?,
-                    engine,
-                )
-            })
-            .await
-            .map_err(|_| "engine_missing")?
-            .map_err(|_| "engine_missing")?;
-            yonik_linux::CheckedConfig::validate(binary, config, &mut cancellation)
-                .await
-                .map(|_| ())
-                .map_err(|error| {
-                    if error == yonik_linux::HostError::Cancelled {
-                        "cancelled"
-                    } else {
-                        "engine_config"
-                    }
-                })
-        });
-        Self {
-            request_id,
-            cancel,
-            publication: None,
-            task,
-        }
-    }
     pub fn stop(&self) {
-        if let Some(publication) = &self.publication {
-            publication.cancel();
-        }
+        self.publication.cancel();
         self.cancel.send_replace(true);
     }
     pub async fn complete(&mut self) -> Ack {
@@ -531,8 +415,8 @@ mod job_tests {
             }
         });
         let (controller, path) = controller();
-        let (lease, _) = watch::channel(None);
-        let host = super::super::DesktopFetch::new(&lease, None);
+        let (tunnel, _) = watch::channel(false);
+        let host = super::super::DesktopFetch::new(&tunnel);
         let mut job = Job::start(
             controller.clone(),
             host,
@@ -614,10 +498,10 @@ mod job_tests {
             }));
         drop(controller);
         let controller = Arc::new(Controller { store });
-        let (lease, _) = watch::channel(None);
+        let (tunnel, _) = watch::channel(false);
         let mut job = Job::start(
             controller.clone(),
-            super::super::DesktopFetch::new(&lease, None),
+            super::super::DesktopFetch::new(&tunnel),
             metadata,
             yonik_linux::FetchRoute::Direct,
             true,
@@ -672,23 +556,23 @@ mod job_tests {
         std::fs::remove_dir_all(path).expect("fixture");
     }
     #[tokio::test]
-    async fn proxy_without_lease_never_falls_back_to_direct() {
+    async fn proxy_without_tunnel_never_falls_back_to_direct() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("listen");
         let metadata = metadata(listener.local_addr().expect("address"));
         let (controller, path) = controller();
-        let (lease, _) = watch::channel(None);
+        let (tunnel, _) = watch::channel(false);
         let mut job = Job::start(
             controller.clone(),
-            super::super::DesktopFetch::new(&lease, None),
+            super::super::DesktopFetch::new(&tunnel),
             metadata,
             yonik_linux::FetchRoute::Proxy,
             true,
             18,
         )
         .expect("job");
-        assert_eq!(job.complete().await.error, Some("fetch"));
+        assert_eq!(job.complete().await.error, Some("source_requires_vpn"));
         assert!(controller.status().current.is_none());
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(20), listener.accept())
@@ -698,73 +582,5 @@ mod job_tests {
         drop(job);
         drop(controller);
         std::fs::remove_dir_all(path).expect("fixture");
-    }
-}
-
-#[cfg(test)]
-mod host_gate {
-    use super::*;
-    #[tokio::test]
-    #[ignore = "Требуются существующие pinned engines, YONIK_PRESET_GATE_ENGINE_DIR"]
-    async fn accepted_compiler_and_host_validate_both_engines_without_tun() {
-        let root = std::env::var_os("YONIK_PRESET_GATE_ENGINE_DIR").expect("engine directory");
-        let report = yonik_import::import_bytes(
-            b"vless://00112233-4455-6677-8899-aabbccddeeff@127.0.0.1:24443".to_vec(),
-        )
-        .expect("synthetic profile");
-        let mut random = [0; 16];
-        getrandom::getrandom(&mut random).expect("path");
-        let directory = std::env::temp_dir().join(format!("yonik-preset-host-{random:x?}"));
-        let controller = Controller::open(&directory).expect("store");
-        let mut draft = crate::editor::Draft {
-            ru_direct: Some(crate::editor::PresetReference {
-                snapshot: "a".repeat(64),
-                enabled: false,
-            }),
-            ..Default::default()
-        };
-        draft.rules.push(crate::editor::RuleInput {
-            transport: None,
-            platform_sources: None,
-            id: 1,
-            enabled: true,
-            executables: vec![],
-            domains: vec![],
-            destinations: vec!["192.0.2.0/24".into()],
-            action: "block".into(),
-        });
-        for engine in [yonik_engine::Engine::Xray, yonik_engine::Engine::SingBox] {
-            let config = controller
-                .compile(
-                    &draft,
-                    &report.servers[0],
-                    engine,
-                    std::num::NonZeroU16::new(10808).expect("port"),
-                    std::num::NonZeroU16::new(10809).expect("probe"),
-                )
-                .expect("accepted compiler");
-            let mut job = Job::validate(config, root.clone().into(), 71);
-            assert_eq!(job.complete().await.error, None);
-        }
-
-        draft.rules.clear();
-        draft.ru_direct = Some(crate::editor::PresetReference {
-            snapshot: BUILTIN_SNAPSHOT.into(),
-            enabled: true,
-        });
-        for engine in [yonik_engine::Engine::Xray, yonik_engine::Engine::SingBox] {
-            let config = controller
-                .compile(
-                    &draft,
-                    &report.servers[0],
-                    engine,
-                    std::num::NonZeroU16::new(10808).expect("port"),
-                    std::num::NonZeroU16::new(10809).expect("probe"),
-                )
-                .expect("accepted compiler");
-            let mut job = Job::validate(config, root.clone().into(), 71);
-            assert_eq!(job.complete().await.error, None);
-        }
-        std::fs::remove_dir_all(directory).expect("fixture");
     }
 }

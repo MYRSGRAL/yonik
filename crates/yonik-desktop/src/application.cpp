@@ -49,16 +49,62 @@ void copy_diagnostic_metadata(const QString& value)
     QGuiApplication::clipboard()->setText(value, QClipboard::Clipboard);
 }
 
-QIcon statusIcon(const QString& status)
+// Значок трея: индекс в кэше совпадает со значением.
+enum class TrayIcon : std::size_t { Connected, Failed, Attention, Disconnected, Pending, Count };
+
+struct TrayState {
+    // Стабильный ключ для smoke trace; текст в trace не попадает.
+    const char* key;
+    TrayIcon icon;
+    QString text;
+};
+
+// Трей отражает только статусы системной сессии (ui-backend-contract.md);
+// строки снятого локального прокси (Connected, Limited, CleanupError) не публикуются.
+TrayState trayState(const QJsonObject& snapshot, bool english)
+{
+    const auto status = snapshot.value(QStringLiteral("status")).toString();
+    if (status == QStringLiteral("TunnelStarting"))
+        return {"connected", TrayIcon::Connected,
+            english ? QStringLiteral("Connected") : QStringLiteral("Подключено")};
+    // Блокировка kill switch после Stop или найденные старые правила: сеть
+    // закрыта, и это нельзя показывать ни подключением, ни отключением.
+    if (status == QStringLiteral("RecoveryRequired"))
+        return {"attention", TrayIcon::Attention,
+            english ? QStringLiteral("Network recovery required") : QStringLiteral("Требуется восстановление сети")};
+    if (status == QStringLiteral("VerifiedRules"))
+        return {"attention", TrayIcon::Attention,
+            english ? QStringLiteral("Rules verified; connectivity unverified") : QStringLiteral("Правила подтверждены; доступ не подтверждён")};
+    if (status == QStringLiteral("Preparing"))
+        return {"pending", TrayIcon::Pending,
+            english ? QStringLiteral("Preparing…") : QStringLiteral("Подготовка…")};
+    if (status == QStringLiteral("Stopping"))
+        return {"pending", TrayIcon::Pending,
+            english ? QStringLiteral("Stopping…") : QStringLiteral("Отключение…")};
+    if (status == QStringLiteral("Unknown"))
+        return {"unknown", TrayIcon::Pending,
+            english ? QStringLiteral("Network state unknown") : QStringLiteral("Состояние сети неизвестно")};
+    if (status.isEmpty() || status == QStringLiteral("Disconnected") || status == QStringLiteral("NoManagedPolicy")) {
+        // Неудачное подключение возвращает сеть в обычное состояние, но причина видна.
+        if (!snapshot.value(QStringLiteral("connection_error")).toString().isEmpty())
+            return {"error", TrayIcon::Failed,
+                english ? QStringLiteral("Connection error") : QStringLiteral("Ошибка подключения")};
+        return {"disconnected", TrayIcon::Disconnected,
+            english ? QStringLiteral("Disconnected") : QStringLiteral("Отключено")};
+    }
+    return {"unknown", TrayIcon::Pending,
+            english ? QStringLiteral("State unavailable") : QStringLiteral("Состояние недоступно")};
+}
+
+QIcon statusIcon(TrayIcon kind)
 {
     static const QIcon brand(QStringLiteral(":/icons/yonik.svg"));
-    const bool connected = status == QStringLiteral("Connected");
-    const bool failed = status == QStringLiteral("Error") || status == QStringLiteral("CleanupError");
-    const bool limited = status == QStringLiteral("Limited");
-    const bool disconnected = status == QStringLiteral("Disconnected");
-    const std::size_t variant = connected ? 0 : failed ? 1 : limited ? 2 : disconnected ? 3 : 4;
+    const bool connected = kind == TrayIcon::Connected;
+    const bool failed = kind == TrayIcon::Failed;
+    const bool limited = kind == TrayIcon::Attention;
+    const auto variant = static_cast<std::size_t>(kind);
     // Все вызовы идут из GUI thread; повторный snapshot не перерисовывает семь размеров.
-    static std::array<QIcon, 5> cache;
+    static std::array<QIcon, static_cast<std::size_t>(TrayIcon::Count)> cache;
     if (!cache[variant].isNull()) return cache[variant];
     QIcon icon;
     for (const int size : {16, 22, 24, 32, 48, 64, 128}) {
@@ -85,7 +131,7 @@ QIcon statusIcon(const QString& status)
         } else if (limited) {
             painter.drawLine(QPointF(16, 8), QPointF(16, 18));
             painter.drawPoint(QPointF(16, 24));
-        } else if (status == QStringLiteral("Disconnected")) {
+        } else if (kind == TrayIcon::Disconnected) {
             painter.drawLine(QPointF(9, 16), QPointF(23, 16));
         } else {
             for (int x : {9, 16, 23}) painter.drawPoint(QPointF(x, 16));
@@ -254,23 +300,18 @@ int run_application(const QString& dataDir, bool smokeTest, const QString& scree
     auto* statusAction = new QAction(QStringLiteral("Отключено"), &menu);
     menu.insertAction(showAction, statusAction);
     statusAction->setEnabled(false);
-    QSystemTrayIcon tray(statusIcon(QStringLiteral("Disconnected")));
+    QSystemTrayIcon tray(statusIcon(TrayIcon::Disconnected));
     const auto updateTrayLabels = [window, bridge, &tray, statusAction, showAction, connectAction, stopAction, quitAction] {
         const bool english = window->property("language").toString() == QStringLiteral("en");
         const auto snapshot = QJsonDocument::fromJson(bridge->getSnapshot_json().toUtf8()).object();
-        const auto state = snapshot.value(QStringLiteral("status")).toString();
-        QString stateText;
-        if (state == QStringLiteral("Connected")) stateText = english ? QStringLiteral("Connected") : QStringLiteral("Подключено");
-        else if (state == QStringLiteral("Limited")) stateText = english ? QStringLiteral("Connection limited") : QStringLiteral("Соединение ограничено");
-        else if (state == QStringLiteral("Error") || state == QStringLiteral("CleanupError")) stateText = english ? QStringLiteral("Error") : QStringLiteral("Ошибка");
-        else if (state.isEmpty() || state == QStringLiteral("Disconnected")) stateText = english ? QStringLiteral("Disconnected") : QStringLiteral("Отключено");
-        else stateText = english ? QStringLiteral("Connecting / stopping") : QStringLiteral("Подключение / остановка");
+        const auto state = trayState(snapshot, english);
+        const auto& stateText = state.text;
         statusAction->setText(stateText);
         const auto name = snapshot.value(QStringLiteral("active_name")).toString().left(80).toHtmlEscaped();
         const auto engineName = snapshot.value(QStringLiteral("active_engine")).toString().toHtmlEscaped();
         tray.setToolTip(QStringLiteral("<b>yonik</b><br/>") + stateText.toHtmlEscaped()
             + (name.isEmpty() ? QString() : QStringLiteral("<br/>") + name + QStringLiteral(" · ") + engineName));
-        tray.setIcon(statusIcon(state));
+        tray.setIcon(statusIcon(state.icon));
         showAction->setText(english ? QStringLiteral("Open yonik") : QStringLiteral("Открыть yonik"));
         connectAction->setText(english ? QStringLiteral("Connect") : QStringLiteral("Подключить"));
         stopAction->setText(english ? QStringLiteral("Disconnect") : QStringLiteral("Отключить"));
@@ -344,6 +385,7 @@ int run_application(const QString& dataDir, bool smokeTest, const QString& scree
         for (auto it = when.begin(); it != when.end(); ++it) {
             QJsonValue actual = snapshot.value(it.key());
             if (it.key() == QStringLiteral("tray_available")) actual = QSystemTrayIcon::isSystemTrayAvailable();
+            if (it.key() == QStringLiteral("tray_state")) actual = QString::fromLatin1(trayState(snapshot, false).key);
             if (it.key() == QStringLiteral("sources_count")) actual = snapshot.value(QStringLiteral("sources")).toArray().size();
             if (it.key() == QStringLiteral("profiles_count")) actual = snapshot.value(QStringLiteral("profiles")).toArray().size();
             if (it.key() == QStringLiteral("pending")) actual = snapshot.value(QStringLiteral("pending")).isObject();
@@ -430,6 +472,7 @@ int run_application(const QString& dataDir, bool smokeTest, const QString& scree
             metadata.insert(QStringLiteral("step"), stepIndex);
             metadata.insert(QStringLiteral("window_visible"), window->isVisible());
             metadata.insert(QStringLiteral("tray_available"), QSystemTrayIcon::isSystemTrayAvailable());
+            metadata.insert(QStringLiteral("tray_state"), QString::fromLatin1(trayState(snapshot, false).key));
             const auto tcpResult = snapshot.value(QStringLiteral("tcp_result")).toObject();
             const auto tcpStatus = tcpResult.value(QStringLiteral("status"));
             const auto tcpSamples = tcpResult.value(QStringLiteral("samples_ms")).toArray().size();

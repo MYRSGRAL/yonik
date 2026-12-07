@@ -25,9 +25,6 @@ pub enum Stage {
     SchedulerValidation,
     Startup,
     StorageOpen,
-    EngineStart,
-    EngineRun,
-    Probe,
     Cleanup,
     HelperRpc,
     /// Отказ helper на Prepare с известной причиной.
@@ -67,7 +64,7 @@ pub enum Cause {
     SourceFetchHwidLimit,
     SourceFetchHwidRejected,
     SourceFetchHwidRedirect,
-    SourceFetchUnsupportedPeerVerification,
+    SourceFetchRequiresVpn,
     SourceFetchFailed,
     SourceSelectionRepositoryFailed,
     SourceServiceImportFailed,
@@ -92,7 +89,7 @@ pub enum Cause {
     SchedulerServiceHwidLimit,
     SchedulerServiceHwidRejected,
     SchedulerServiceHwidRedirect,
-    SchedulerServiceUnsupportedProxy,
+    SchedulerServiceSourceRequiresVpn,
     SchedulerServiceFetchFailed,
     SchedulerServiceImportFailed,
 
@@ -117,16 +114,6 @@ pub enum Cause {
     KeyringMissing,
     KeyringLocked,
 
-    ListenPortUnavailable,
-    EngineStartFailed,
-    EngineStartExited,
-    EngineExited,
-    ProbeHttpStatus,
-    ProbeTimeout,
-    ProbeTls,
-    ProbeTransport,
-    ProbeCheckFailed,
-    ProbeNetworkChanged,
     CleanupFailed,
     HelperUnsupported,
     HelperPolicyUnsupported,
@@ -290,9 +277,11 @@ impl Cause {
             Self::SourceFetchHwidLimit => ("HWID_LIMIT", "hwid_limit", Stage::SourceFetch),
             Self::SourceFetchHwidRejected => ("HWID_REJECTED", "hwid_rejected", Stage::SourceFetch),
             Self::SourceFetchHwidRedirect => ("HWID_REDIRECT", "hwid_redirect", Stage::SourceFetch),
-            Self::SourceFetchUnsupportedPeerVerification => {
-                ("UNSUPPORTED_PROXY", "unsupported_proxy", Stage::SourceFetch)
-            }
+            Self::SourceFetchRequiresVpn => (
+                "SOURCE_REQUIRES_VPN",
+                "source_requires_vpn",
+                Stage::SourceFetch,
+            ),
             Self::SourceFetchFailed => ("FETCH", "fetch", Stage::SourceFetch),
             Self::SourceSelectionRepositoryFailed => (
                 "PROFILE_UNAVAILABLE",
@@ -333,9 +322,9 @@ impl Cause {
             Self::SchedulerServiceHwidRedirect => {
                 ("HWID_REDIRECT", "hwid_redirect", Stage::SchedulerService)
             }
-            Self::SchedulerServiceUnsupportedProxy => (
-                "UNSUPPORTED_PROXY",
-                "unsupported_proxy",
+            Self::SchedulerServiceSourceRequiresVpn => (
+                "SOURCE_REQUIRES_VPN",
+                "source_requires_vpn",
                 Stage::SchedulerService,
             ),
             Self::SchedulerServiceFetchFailed => ("FETCH", "fetch", Stage::SchedulerService),
@@ -510,17 +499,6 @@ impl Cause {
             Self::DataDirectoryLock => ("BUSY", "busy", Stage::StorageOpen),
             Self::KeyringMissing => ("KEYRING_MISSING", "keyring_missing", Stage::StorageOpen),
             Self::KeyringLocked => ("KEYRING_LOCKED", "keyring_locked", Stage::StorageOpen),
-            Self::ListenPortUnavailable => ("LISTEN_PORT_BUSY", "listen_port_busy", Stage::Startup),
-            Self::EngineStartFailed | Self::EngineStartExited => {
-                ("ENGINE_FAILED", "engine_failed", Stage::EngineStart)
-            }
-            Self::ProbeHttpStatus => ("CHECK_HTTP_STATUS", "check_http_status", Stage::Probe),
-            Self::ProbeTimeout => ("CHECK_TIMEOUT", "check_timeout", Stage::Probe),
-            Self::ProbeTls => ("CHECK_TLS", "check_tls", Stage::Probe),
-            Self::ProbeTransport => ("CHECK_TRANSPORT", "check_transport", Stage::Probe),
-            Self::ProbeCheckFailed => ("CHECK_FAILED", "check_failed", Stage::Probe),
-            Self::ProbeNetworkChanged => ("NETWORK_CHANGED", "network_changed", Stage::Probe),
-            Self::EngineExited => ("ENGINE_FAILED", "engine_failed", Stage::EngineRun),
             Self::CleanupFailed => ("CLEANUP_FAILED", "cleanup_failed", Stage::Cleanup),
             Self::HelperUnsupported => {
                 ("SYSTEM_UNSUPPORTED", "system_unsupported", Stage::HelperRpc)

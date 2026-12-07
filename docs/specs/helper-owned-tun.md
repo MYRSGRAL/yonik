@@ -1,8 +1,8 @@
 # Владение persistent TUN
 
 Продолжение P12/P13: `managed_network::tun::TunExecutor` создаёт и удаляет
-типизированный persistent single-queue TUN. Полная системная сессия пока не
-подключена к этому исполнителю; GUI продолжает использовать local SOCKS.
+типизированный persistent single-queue TUN. Им пользуется системная сессия
+helper (`helper/session_host.rs`); desktop подключается только через неё (ADR-011).
 
 ## Создание и подтверждение
 

@@ -22,7 +22,7 @@ ColumnLayout {
         }
     }
     function feedbackText(key) {
-        return ({"Application witness required": tr("Нет данных о приложении для решения", "Application witness missing"), "DNS witness required": tr("Для решения нужны реальные DNS-данные", "Real DNS witness required"), "Evaluation rejected": tr("Ввод отклонён evaluator", "Evaluator rejected input"), busy: tr("Задание или хранилище занято", "Job or storage busy"), storage: tr("Хранилище недоступно", "Storage unavailable"), integrity: tr("Нарушена целостность snapshot", "Snapshot integrity failure"), fetch: tr("Не удалось загрузить списки выбранным путём", "Could not fetch lists over the selected route"), cancelled: tr("Отменено", "Cancelled"), invalid_ip: tr("Введите корректный IP-адрес или домен", "Enter a valid IP address or domain"), invalid_input: tr("Проверьте поля источника", "Check source fields"), engine_config: tr("Политика не прошла проверку ядра", "Engine policy validation failed"), engine_missing: tr("Доверенное ядро недоступно", "Trusted engine unavailable"), profile_required: tr("Выберите профиль для проверки", "Select a profile to validate"), routing_stale: tr("Черновик изменился, повторите действие", "Draft changed, retry the operation"), durability_unknown: tr("Snapshot опубликован, долговечность записи не подтверждена", "Snapshot published, durability unconfirmed")})[key] || key
+        return ({"Application witness required": tr("Нет данных о приложении для решения", "Application witness missing"), "DNS witness required": tr("Для решения нужны реальные DNS-данные", "Real DNS witness required"), "Evaluation rejected": tr("Ввод отклонён evaluator", "Evaluator rejected input"), busy: tr("Задание или хранилище занято", "Job or storage busy"), storage: tr("Хранилище недоступно", "Storage unavailable"), integrity: tr("Нарушена целостность snapshot", "Snapshot integrity failure"), fetch: tr("Не удалось загрузить списки выбранным путём", "Could not fetch lists over the selected route"), source_requires_vpn: tr("Источник обновляется только через VPN — подключитесь.", "This source updates only through the VPN. Connect first."), cancelled: tr("Отменено", "Cancelled"), invalid_ip: tr("Введите корректный IP-адрес или домен", "Enter a valid IP address or domain"), invalid_input: tr("Проверьте поля источника", "Check source fields"), routing_stale: tr("Черновик изменился, повторите действие", "Draft changed, retry the operation"), durability_unknown: tr("Snapshot опубликован, долговечность записи не подтверждена", "Snapshot published, durability unconfirmed")})[key] || key
     }
     function nextRequest() { request += 1; pendingRequest = request; feedback = ""; return request }
     signal command(var payload)
@@ -100,23 +100,11 @@ ColumnLayout {
         visible: panel.snapshot.busy
         onClicked: panel.command({command: "preset_cancel", request_id: panel.snapshot.active_request_id})
     }
-    Button {
-        objectName: "presetValidateButton"
-        text: panel.tr("Проверить списки в ядре", "Validate lists in engine")
-        enabled: !panel.snapshot.busy && panel.pendingRequest === 0
-        onClicked: panel.command({command: "preset_validate", expected_revision: panel.routingRevision, request_id: panel.nextRequest()})
-    }
     Label {
         Layout.fillWidth: true
         wrapMode: Text.Wrap
-        visible: !!panel.snapshot.compiler_error || !!panel.snapshot.operation_error
-        text: panel.snapshot.compiler_error || ({invalid_ip: panel.tr("Введите корректный IP-адрес или домен", "Enter a valid IP address or domain"), storage: panel.tr("Хранилище недоступно", "Storage unavailable"), busy: panel.tr("Хранилище занято", "Storage busy"), integrity: panel.tr("Нарушена целостность snapshot", "Snapshot integrity failure")})[panel.snapshot.operation_error] || ""
-    }
-    Label {
-        Layout.fillWidth: true
-        wrapMode: Text.Wrap
-        visible: panel.snapshot.host_validated === true
-        text: panel.tr("Config-check Host пройден; native TUN не проверен", "Host config-check passed; native TUN not tested")
+        visible: !!panel.snapshot.operation_error
+        text: ({invalid_ip: panel.tr("Введите корректный IP-адрес или домен", "Enter a valid IP address or domain"), storage: panel.tr("Хранилище недоступно", "Storage unavailable"), busy: panel.tr("Хранилище занято", "Storage busy"), integrity: panel.tr("Нарушена целостность snapshot", "Snapshot integrity failure")})[panel.snapshot.operation_error] || ""
     }
     Label { objectName: "presetFeedback"; Layout.fillWidth: true; wrapMode: Text.Wrap; text: panel.feedbackText(panel.feedback); visible: !!text }
     RowLayout {
@@ -141,7 +129,7 @@ ColumnLayout {
         visible: panel.snapshot.prepared === true
         Layout.fillWidth: true
         wrapMode: Text.Wrap
-        text: (!panel.routing.ru_direct ? panel.tr("Предпросмотр неактивированного snapshot. ", "Preview of inactive snapshot. ") : panel.tr("Модель сохранённого черновика. ", "Saved draft model. ")) + panel.feedbackText(panel.snapshot.decision || "") + " · " + panel.tr("Решение evaluator. Проверка ядром и Host Apply не выполнена.", "Evaluator decision. Engine validation and Host Apply have not run.")
+        text: (!panel.routing.ru_direct ? panel.tr("Предпросмотр неактивированного snapshot. ", "Preview of inactive snapshot. ") : panel.tr("Модель сохранённого черновика. ", "Saved draft model. ")) + panel.feedbackText(panel.snapshot.decision || "") + " · " + panel.tr("Решение evaluator. Конфиг проверит системный помощник при подключении.", "Evaluator decision. The system helper validates the config on connect.")
     }
     Label {
         Layout.fillWidth: true

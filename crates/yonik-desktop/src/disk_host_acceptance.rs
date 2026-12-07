@@ -1,5 +1,5 @@
 //! Actual backend/control loop с остановленным disk consumer.
-use super::{DesktopHost, DiskTestInput, HostConfig, ProxyLeaseFixture};
+use super::{DesktopHost, DiskTestInput, HostConfig, TunnelFixture};
 use serde_json::{Value, json};
 use std::{
     sync::mpsc,
@@ -16,9 +16,9 @@ struct Case {
 }
 impl Case {
     fn new() -> Self {
-        Self::with_proxy(None)
+        Self::with_tunnel(None)
     }
-    fn with_proxy(proxy: Option<ProxyLeaseFixture>) -> Self {
+    fn with_tunnel(tunnel: Option<TunnelFixture>) -> Self {
         let mut fixture = DiskFixture::new().expect("own fixture");
         assert!(fixture.wait_opened(DEADLINE));
         let config = HostConfig::new(fixture.path().to_owned(), fixture.path().join("engines"))
@@ -27,14 +27,14 @@ impl Case {
         let callback = move |raw| {
             let _sent = tx.send(raw);
         };
-        let host = if let Some(proxy) = proxy {
+        let host = if let Some(tunnel) = tunnel {
             let sink = fixture.take_sink().expect("own fixture sink");
             DesktopHost::start_inner(
                 config,
                 callback,
                 Some(DiskTestInput {
                     sink,
-                    proxy: Some(proxy),
+                    tunnel: Some(tunnel),
                 }),
             )
         } else {
@@ -158,8 +158,9 @@ fn drop_releases_after_open_and_constructor_refuses_foreign_root() {
 }
 
 #[test]
-fn stop_revokes_same_host_watch_lease_while_disk_is_blocked() {
+fn stop_revokes_same_host_tunnel_while_disk_is_blocked() {
     use super::{FetchError, FetchRoute, watch};
+    use tokio::io::AsyncReadExt;
     use yonik_linux::{Source, SubscriptionFetch};
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -169,33 +170,31 @@ fn stop_revokes_same_host_watch_lease_while_disk_is_blocked() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("owned loopback");
-        let endpoint = listener.local_addr().expect("endpoint");
+        let address = listener.local_addr().expect("address");
         let (observer, observed) = mpsc::channel();
-        let mut case = Case::with_proxy(Some(ProxyLeaseFixture { endpoint, observer }));
+        let mut case = Case::with_tunnel(Some(TunnelFixture { observer }));
         let (mut current, fetch) = observed
             .recv_timeout(DEADLINE)
             .expect("same production channel");
-        assert_eq!(*current.borrow_and_update(), Some((17, endpoint)));
-        assert_eq!(fetch.lease, Some((17, endpoint)));
+        assert!(*current.borrow_and_update());
         let (_cancel, cancelled) = watch::channel(false);
-        let source = Source::local("http://127.0.0.1:1/sub").expect("typed source");
+        let source = Source::local(&format!("http://{address}/sub")).expect("typed source");
         let operation = fetch.fetch(&source, FetchRoute::Proxy, None, cancelled);
         tokio::pin!(operation);
         let (mut stream, _) = tokio::select! {
-            accepted = listener.accept() => accepted.expect("SOCKS accept"),
+            accepted = listener.accept() => accepted.expect("HTTP accept"),
             result = &mut operation => panic!("fetch завершился до Stop: {result:?}"),
             _ = tokio::time::sleep(DEADLINE) => panic!("loopback accept deadline"),
         };
-        // Получаем greeting без ответа: операция действительно ожидает SOCKS I/O.
-        let mut greeting = [0; 3];
-        use tokio::io::AsyncReadExt;
+        // Получаем начало запроса без ответа: операция действительно ждёт I/O.
+        let mut method = [0; 4];
         tokio::select! {
-            read = stream.read_exact(&mut greeting) => { read.expect("SOCKS greeting"); },
-            result = &mut operation => panic!("fetch завершился до greeting: {result:?}"),
-            _ = tokio::time::sleep(DEADLINE) => panic!("greeting deadline"),
+            read = stream.read_exact(&mut method) => { read.expect("HTTP request"); },
+            result = &mut operation => panic!("fetch завершился до запроса: {result:?}"),
+            _ = tokio::time::sleep(DEADLINE) => panic!("request deadline"),
         }
-        assert_eq!(greeting, [5, 1, 0]);
-        assert_eq!(*current.borrow(), Some((17, endpoint)));
+        assert_eq!(&method, b"GET ");
+        assert!(*current.borrow());
         let start = Instant::now();
         case.host
             .dispatch(r#"{"command":"stop"}"#)
@@ -204,13 +203,15 @@ fn stop_revokes_same_host_watch_lease_while_disk_is_blocked() {
             .await
             .expect("host revoke deadline")
             .expect("channel remains open");
-        assert_eq!(*current.borrow_and_update(), None);
+        assert!(!*current.borrow_and_update());
         let result = tokio::time::timeout(Duration::from_secs(2), &mut operation)
             .await
             .expect("pending fetch revoked");
+        // Отзыв туннеля даёт причину `source_requires_vpn`; при Stop результат
+        // ручного refresh всё равно отбрасывается его флагом отмены.
         assert_eq!(
             result.expect_err("revoked operation"),
-            FetchError::Cancelled
+            FetchError::UnsupportedPeerVerification
         );
         assert!(start.elapsed() < Duration::from_secs(2));
         assert_eq!(case.fixture.stats().written, 0);

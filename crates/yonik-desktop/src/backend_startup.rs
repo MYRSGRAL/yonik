@@ -30,7 +30,6 @@ impl StartupFailure {
 pub enum StartupPhase {
     RuntimeBuild,
     SignalRegistration,
-    PortSelection,
     DirectoryQueued,
     DirectoryLock,
     DirectoryReturned,

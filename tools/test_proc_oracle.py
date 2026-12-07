@@ -6,7 +6,7 @@ import time
 import unittest
 from pathlib import Path
 
-from native_cancel_matrix import remaining, snapshot
+from proc_oracle import remaining, snapshot
 
 
 class OracleTest(unittest.TestCase):

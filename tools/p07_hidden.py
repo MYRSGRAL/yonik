@@ -13,7 +13,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from native_cancel_matrix import remaining, snapshot
+from proc_oracle import remaining, snapshot
 
 ROOT = Path(__file__).resolve().parents[1]
 ZERO_KEYS = (

@@ -3,14 +3,6 @@
   "schema_version": 1,
   "messages": [
     {
-      "code": "LISTEN_PORT_BUSY",
-      "message_key": "listen_port_busy",
-      "ru": "Порт занят. Повторите подключение.",
-      "en": "Port is busy. Try connecting again.",
-      "stage": "operation",
-      "retryable": false
-    },
-    {
       "code": "STARTUP",
       "message_key": "startup",
       "ru": "Не удалось запустить приложение.",
@@ -99,10 +91,10 @@
       "retryable": false
     },
     {
-      "code": "UNSUPPORTED_PROXY",
-      "message_key": "unsupported_proxy",
-      "ru": "Загрузка подписки через прокси пока не поддерживается. Выберите прямой маршрут.",
-      "en": "Fetching subscriptions through a proxy is not supported yet. Choose Direct.",
+      "code": "SOURCE_REQUIRES_VPN",
+      "message_key": "source_requires_vpn",
+      "ru": "Источник обновляется только через VPN — подключитесь.",
+      "en": "This source updates only through the VPN. Connect first.",
       "stage": "operation",
       "retryable": false
     },
@@ -175,14 +167,6 @@
       "message_key": "profile_unavailable",
       "ru": "Профиль недоступен или список изменился. Выберите профиль заново.",
       "en": "The profile is unavailable or the list has changed. Select the profile again.",
-      "stage": "operation",
-      "retryable": false
-    },
-    {
-      "code": "ENGINE_MISSING",
-      "message_key": "engine_missing",
-      "ru": "Прокси-ядро не найдено. Установите выбранное ядро и перезапустите приложение.",
-      "en": "Proxy engine not found. Install the selected engine and restart the application.",
       "stage": "operation",
       "retryable": false
     },
@@ -373,64 +357,8 @@
     {
       "code": "ENGINE_FAILED",
       "message_key": "engine_failed",
-      "ru": "Прокси-ядро не запущено или завершилось с ошибкой. Проверьте профиль и наличие ядра.",
-      "en": "The proxy engine is not running or exited with an error. Check the profile and engine installation.",
-      "stage": "operation",
-      "retryable": false
-    },
-    {
-      "code": "PROBE_TARGET_INVALID",
-      "message_key": "probe_target_invalid",
-      "ru": "Укажите корректный HTTPS URL (до 2048 символов) и ожидаемый статус 200–299.",
-      "en": "Enter a valid HTTPS URL (up to 2048 characters) and an expected status of 200–299.",
-      "stage": "operation",
-      "retryable": false
-    },
-    {
-      "code": "CHECK_HTTP_STATUS",
-      "message_key": "check_http_status",
-      "ru": "Сайт проверки вернул неожиданный HTTP-статус. Редирект не считается успехом.",
-      "en": "The check endpoint returned an unexpected HTTP status. Redirects are not successful.",
-      "stage": "operation",
-      "retryable": false
-    },
-    {
-      "code": "CHECK_TLS",
-      "message_key": "check_tls",
-      "ru": "Не удалось проверить TLS сайта проверки.",
-      "en": "TLS verification failed for the check endpoint.",
-      "stage": "operation",
-      "retryable": false
-    },
-    {
-      "code": "CHECK_TIMEOUT",
-      "message_key": "check_timeout",
-      "ru": "Истекло время проверки доступа через прокси.",
-      "en": "The connectivity check through the proxy timed out.",
-      "stage": "operation",
-      "retryable": false
-    },
-    {
-      "code": "CHECK_TRANSPORT",
-      "message_key": "check_transport",
-      "ru": "Не удалось выполнить запрос через прокси: ошибка транспорта.",
-      "en": "The request through the proxy failed with a transport error.",
-      "stage": "operation",
-      "retryable": false
-    },
-    {
-      "code": "CHECK_FAILED",
-      "message_key": "check_failed",
-      "ru": "Прокси работает, но доступность интернета не подтверждена.",
-      "en": "The proxy is running, but internet access is unconfirmed.",
-      "stage": "operation",
-      "retryable": false
-    },
-    {
-      "code": "NETWORK_CHANGED",
-      "message_key": "network_changed",
-      "ru": "Обнаружено изменение сети. Прежняя HTTPS-проверка больше не актуальна; прокси-ядро продолжает работать с ограниченным статусом. Переподключитесь для новой HTTPS-проверки.",
-      "en": "A network change was detected. The previous HTTPS check is no longer current; the proxy engine keeps running with limited status. Reconnect for a new HTTPS check.",
+      "ru": "Не удалось подготовить профиль к подключению. Повторите подключение.",
+      "en": "Could not prepare the profile for connecting. Try connecting again.",
       "stage": "operation",
       "retryable": false
     },
@@ -711,30 +639,6 @@
       "message_key": "connect_timeout",
       "ru": "Истекло время TCP-соединения",
       "en": "TCP connection timed out",
-      "stage": "operation",
-      "retryable": false
-    },
-    {
-      "code": "TLS",
-      "message_key": "tls",
-      "ru": "Ошибка TLS",
-      "en": "TLS error",
-      "stage": "operation",
-      "retryable": false
-    },
-    {
-      "code": "TIMEOUT",
-      "message_key": "timeout",
-      "ru": "Истекло время проверки",
-      "en": "Check timed out",
-      "stage": "operation",
-      "retryable": false
-    },
-    {
-      "code": "TRANSPORT",
-      "message_key": "transport",
-      "ru": "Ошибка транспорта",
-      "en": "Transport error",
       "stage": "operation",
       "retryable": false
     },

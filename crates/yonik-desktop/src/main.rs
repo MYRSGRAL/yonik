@@ -9,7 +9,7 @@ mod bridge;
 #[forbid(unsafe_code)]
 mod bridge_impl;
 
-use std::{num::NonZeroU16, os::unix::fs::DirBuilderExt, path::PathBuf};
+use std::{os::unix::fs::DirBuilderExt, path::PathBuf};
 use yonik_desktop::HostConfig;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -19,8 +19,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok_or("Не задан домашний каталог данных")?
         // Старый каталог сохраняет доступ к зашифрованной БД после ребрендинга.
         .join("tofu");
-    let mut engine_dir = None;
-    let mut listen_port = None;
     let mut explicit_data_dir = false;
     let mut smoke_test = false;
     let mut start_hidden = false;
@@ -51,19 +49,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     arguments.next().ok_or("Не задан --smoke-screenshot")?,
                 ));
             }
+            // Legacy: пункты меню прежних версий передают каталог ядер снятого
+            // локального прокси. Ядро выбирает helper из системного реестра,
+            // поэтому значение принимается для совместимости и не используется.
             Some("--engine-dir") => {
-                engine_dir = Some(PathBuf::from(
-                    arguments.next().ok_or("Не задан --engine-dir")?,
-                ));
-            }
-            Some("--listen-port") => {
-                let port = arguments.next().ok_or("Не задан --listen-port")?;
-                listen_port = Some(
-                    port.to_str()
-                        .ok_or("Порт должен быть числом")?
-                        .parse::<NonZeroU16>()
-                        .map_err(|_| "Порт должен быть в диапазоне 1–65535")?,
-                );
+                arguments.next().ok_or("Не задан --engine-dir")?;
             }
             _ => return Err("Неизвестный параметр командной строки".into()),
         }
@@ -80,11 +70,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .mode(0o700)
         .create(&data_dir)?;
     let data_dir = std::fs::canonicalize(data_dir)?;
-    let engine_dir = engine_dir.unwrap_or_else(|| data_dir.join("engines"));
-    let mut config = HostConfig::new(data_dir.clone(), engine_dir).with_start_hidden(start_hidden);
-    if let Some(port) = listen_port {
-        config = config.with_listen_port(port);
-    }
+    let mut config =
+        HostConfig::new(data_dir.clone(), data_dir.join("engines")).with_start_hidden(start_hidden);
     if smoke_test {
         let mut key = zeroize::Zeroizing::new([0_u8; 32]);
         getrandom::getrandom(key.as_mut()).map_err(|_| "Не удалось создать тестовый ключ")?;

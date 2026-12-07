@@ -276,7 +276,7 @@ def run(binary: Path, output: Path, scenario: str) -> None:
                 ui(
                     "click",
                     "homeButton",
-                    when={"connection_mode": "system"},
+                    when={"selected_profile": 1},
                     expect={"connectionModeLabel": {"visible": True}},
                 ),
                 ui("click", "homeButton"),
@@ -284,7 +284,7 @@ def run(binary: Path, output: Path, scenario: str) -> None:
             ]
             if scenario == "policy":
                 steps = steps[:4] + [
-                    ui("click", "systemStateButton", when={"connection_mode": "system"}),
+                    ui("click", "systemStateButton", when={"selected_profile": 1}),
                     ui("click", "homeButton", when={"system_tun_available": True, "system_busy": False}),
                     ui("click", "settingsRoutingButton"),
                     {"command": {"command": "routing_default", "expected_revision": 0, "request_id": 91, "action": "block"}},
@@ -398,7 +398,7 @@ def run(binary: Path, output: Path, scenario: str) -> None:
                         for _ in range(20)
                     ]
                 # Прежний GUI не может уйти в локальный режим при блокировке
-                # сети: режим Local снят, команда отклоняется целиком.
+                # сети: команды режима нет, разбор отклоняет её целиком.
                 steps += [
                     {
                         "when": {
@@ -419,7 +419,6 @@ def run(binary: Path, output: Path, scenario: str) -> None:
                         "click",
                         cleanup,
                         when={
-                            "connection_mode": "system",
                             "error": "invalid_input",
                             "system_busy": False,
                         },
