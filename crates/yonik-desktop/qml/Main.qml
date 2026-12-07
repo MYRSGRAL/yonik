@@ -235,6 +235,15 @@ ApplicationWindow {
         return state.routing_ru_direct === true ? tr("Маршрутизация: По правилам · РФ напрямую", "Routing: Rule-based · Russia direct")
             : tr("Маршрутизация: По правилам", "Routing: Rule-based")
     }
+    // Описание «По правилам» следует фактическому выбору: RU Direct и «Остальной трафик».
+    function routingRulesDescription() {
+        const rest = state.routing ? state.routing.default_action : "proxy"
+        return (state.routing_ru_direct === true ? tr("Российские сайты — напрямую. ", "Russian sites go direct. ") : "")
+            + (rest === "direct" ? tr("Остальной трафик — напрямую.", "Other traffic goes direct.")
+                : rest === "block" ? tr("Остальной трафик блокируется.", "Other traffic is blocked.")
+                : tr("Остальной трафик — через VPN.", "Other traffic goes through VPN."))
+            + tr(" Свои правила тоже действуют.", " Custom rules apply too.")
+    }
     // Простой выбор отправляет полное желаемое состояние одной командой с CAS.
     function sendRoutingSimple(changes) {
         return sendRouting(Object.assign({command: "routing_simple", mode: state.routing_mode === "all" ? "all" : "rules",
@@ -1310,7 +1319,7 @@ ApplicationWindow {
                             objectName: "routingModeDescription"
                             Layout.fillWidth: true
                             text: routingRoot.rulesMode
-                                ? window.tr("Российские сайты — напрямую, остальное — через VPN. Свои правила тоже действуют.", "Russian sites go direct, everything else through VPN. Custom rules apply too.")
+                                ? window.routingRulesDescription()
                                 : window.tr("Весь интернет-трафик идёт через сервер. Свои правила и российские сайты не применяются, но сохраняются.", "All internet traffic goes through the server. Custom rules and Russian sites are not applied but are kept.")
                         }
                         PlainLabel { Layout.topMargin: 4; text: window.tr("Исключения", "Exceptions"); font.weight: Font.Medium }

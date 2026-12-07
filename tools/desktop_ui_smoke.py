@@ -224,6 +224,11 @@ def script(url: str, width: int, height: int) -> list[dict[str, object]]:
     # на главном экране ведёт в раздел; режим и исключения меняются одной
     # командой, «Свои правила» свёрнуты и не удаляются в «Всё через VPN».
     rules_chip = {"text": {"contains": "По правилам · РФ напрямую"}}
+    # Описание «По правилам» следует RU Direct и «Остальному трафику».
+    rules_ru = {
+        "text": "Российские сайты — напрямую. Остальной трафик — через VPN."
+        " Свои правила тоже действуют."
+    }
     click(
         "mainRoutingChip",
         when={"routing_mode": "rules", "routing_ru_direct": True},
@@ -235,6 +240,7 @@ def script(url: str, width: int, height: int) -> list[dict[str, object]]:
         expect={
             "window": {"page": 2, "settingsSection": "routing"},
             "routingModeRules": {"highlighted": True},
+            "routingModeDescription": rules_ru,
             "routingRuDirect": {"checked": True, "enabled": True},
             "routingLanDirect": {"checked": True},
             "routingLocalVpnDirect": {"checked": True},
@@ -247,6 +253,9 @@ def script(url: str, width: int, height: int) -> list[dict[str, object]]:
         when={"routing_mode": "all", "routing_revision": 1},
         expect={
             "routingModeAll": {"highlighted": True},
+            "routingModeDescription": {
+                "text": {"contains": "Весь интернет-трафик идёт через сервер"}
+            },
             "routingRuDirect": {"checked": True, "enabled": False},
         },
     )
@@ -263,12 +272,27 @@ def script(url: str, width: int, height: int) -> list[dict[str, object]]:
         when={"routing_lan_direct": False, "routing_revision": 2},
         expect={"routingLanDirect": {"checked": False}},
     )
+    click(
+        "routingRuDirect",
+        when={"routing_mode": "rules", "routing_revision": 3},
+        expect={"routingModeDescription": rules_ru},
+    )
+    click(
+        "routingRuDirect",
+        when={"routing_ru_direct": False, "routing_revision": 4},
+        expect={
+            "routingRuDirect": {"checked": False},
+            "routingModeDescription": {
+                "text": "Остальной трафик — через VPN. Свои правила тоже действуют."
+            },
+        },
+    )
     # Правило по программе требует атрибуции, которую helper не совмещает с
     # исключениями: главный экран называет причину, кнопка ведёт к своим
     # правилам, удаление правила снимает запрет.
     click(
         "routingEditorTab",
-        when={"routing_mode": "rules", "routing_revision": 3},
+        when={"routing_ru_direct": True, "routing_revision": 5},
         expect={"routingAdvancedModeBanner": {"visible": False}},
     )
     steps.append(ui("text", "routingExecutable", value="/usr/bin/fixture-app"))
@@ -298,7 +322,7 @@ def script(url: str, width: int, height: int) -> list[dict[str, object]]:
         },
     )
     navigate(
-        0, when={"connect_blocker": None, "can_connect": True, "routing_revision": 5}
+        0, when={"connect_blocker": None, "can_connect": True, "routing_revision": 7}
     )
     check({"mainConnectBlockerAction": {"visible": False}})
     click(
