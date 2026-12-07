@@ -232,7 +232,7 @@ async fn read_source(cancel: &mut Cancellation) -> Result<ResolverSource, Servic
             _ => None,
         }
         .transpose()
-        .map_err(resolver_error)?;
+        .map_err(host_resolv_conf_error)?;
         Ok::<_, ServiceError>((layout, plain))
     })
     .await
@@ -522,6 +522,18 @@ fn answer_status(rcode: u8) -> Result<(), ServiceError> {
     }
 }
 
+/// Файл хоста, который не разобран даже по правилам glibc (строка длиннее
+/// предела, файл больше предела), — свойство схемы резолвера, а не временный
+/// сбой helper. Мусорные строки `nameserver` разбор уже пропускает.
+fn host_resolv_conf_error(error: ResolverError) -> ServiceError {
+    match error {
+        ResolverError::Malformed | ResolverError::Limit => {
+            ServiceError::Refused(UnsupportedReason::ResolverLayout)
+        }
+        error => resolver_error(error),
+    }
+}
+
 fn resolver_error(error: ResolverError) -> ServiceError {
     match error {
         ResolverError::Cancelled => ServiceError::Cancelled,
@@ -631,6 +643,29 @@ mod tests {
         assert_eq!(
             resolver_link(&topology, MODEM).map(NonZeroU32::get),
             Err(ServiceError::Refused(UnsupportedReason::DnsRoute))
+        );
+    }
+
+    #[test]
+    fn unparsable_host_resolv_conf_is_a_resolver_layout_refusal() {
+        let layout = ServiceError::Refused(UnsupportedReason::ResolverLayout);
+        for error in [ResolverError::Malformed, ResolverError::Limit] {
+            assert_eq!(host_resolv_conf_error(error), layout, "{error:?}");
+        }
+        // Нет серверов: Unsupported уточняется до resolver_layout у вызывающего.
+        assert_eq!(
+            host_resolv_conf_error(ResolverError::Unsupported)
+                .or_reason(UnsupportedReason::ResolverLayout),
+            ServiceError::Refused(UnsupportedReason::ResolverLayout)
+        );
+        // Гонка с заменой файла и сбой чтения остаются прежними.
+        assert_eq!(
+            host_resolv_conf_error(ResolverError::NetworkChanged),
+            stale()
+        );
+        assert_eq!(
+            host_resolv_conf_error(ResolverError::PermissionDenied),
+            ServiceError::Unavailable
         );
     }
 

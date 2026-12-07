@@ -31,11 +31,12 @@ pub(crate) enum ResolvConfMode {
     /// поэтому любая запись, которую он не может повторить, — отказ.
     Exact,
     /// Снимок хоста для bootstrap по семантике glibc: учитываются первые
-    /// `GLIBC_MAX_NAMESERVERS` серверов, link-local (в том числе с зоной
-    /// `%iface`) и прочие неподдержанные адреса пропускаются, неизвестные
-    /// директивы и опции игнорируются. Loopback-резолвер (blocky, dnsmasq,
-    /// unbound) остаётся в снимке. Отказ — только если не осталось ни одного
-    /// сервера.
+    /// `GLIBC_MAX_NAMESERVERS` разобранных адресов, link-local (в том числе
+    /// с зоной `%iface`) и прочие неподдержанные адреса пропускаются.
+    /// Строка `nameserver` с неразобранным адресом, лишние значения в ней и
+    /// строки не в UTF-8 пропускаются, неизвестные директивы и опции
+    /// игнорируются. Loopback-резолвер (blocky, dnsmasq, unbound) остаётся
+    /// в снимке. Отказ — только если не осталось ни одного сервера.
     Host,
 }
 
@@ -447,14 +448,33 @@ fn parse_resolv_conf(
         if line.is_empty() {
             continue;
         }
-        let line = std::str::from_utf8(line).map_err(|_| ResolverError::Malformed)?;
+        let line = match std::str::from_utf8(line) {
+            Ok(line) => line,
+            // Адрес и известные glibc директивы — ASCII; такая строка ничего
+            // не даёт снимку хоста.
+            Err(_) if host => continue,
+            Err(_) => return Err(ResolverError::Malformed),
+        };
         let mut words = line.split_ascii_whitespace();
         let directive = words.next().ok_or(ResolverError::Malformed)?;
         let values = words.collect::<Vec<_>>();
         match directive {
             "nameserver" => {
-                if values.len() != 1 {
-                    return Err(ResolverError::Malformed);
+                // glibc берёт первое слово строки, а неразобранный адрес
+                // (сбой inet_aton/inet_pton) пропускает, не занимая слот.
+                let value = match values.as_slice() {
+                    [value] => *value,
+                    [value, ..] if host => *value,
+                    _ if host => continue,
+                    _ => return Err(ResolverError::Malformed),
+                };
+                let address = if value == "127.0.0.53" {
+                    Ok(Some(RESOLVED_STUB))
+                } else {
+                    parse_nameserver(value, mode)
+                };
+                if host && address == Err(ResolverError::Malformed) {
+                    continue;
                 }
                 nameserver_lines += 1;
                 if nameserver_lines > GLIBC_MAX_NAMESERVERS {
@@ -465,11 +485,7 @@ fn parse_resolv_conf(
                     }
                     return Err(ResolverError::Limit);
                 }
-                let address = if values[0] == "127.0.0.53" {
-                    Some(RESOLVED_STUB)
-                } else {
-                    parse_nameserver(values[0], mode)?
-                };
+                let address = address?;
                 if let Some(address) = address.filter(|address| !nameservers.contains(address)) {
                     nameservers.push(address);
                 }
@@ -555,8 +571,9 @@ fn valid_domain(domain: &str) -> bool {
     })
 }
 
-/// `None` — сервер пропущен в режиме `Host`; в режиме `Exact` такой сервер
-/// даёт отказ.
+/// `None` — адрес разобран, но для bootstrap не годится, и в режиме `Host`
+/// пропускается (слот glibc он занимает); в режиме `Exact` такой сервер даёт
+/// отказ. `Malformed` — адрес не разобран: `Host` пропускает строку целиком.
 fn parse_nameserver(value: &str, mode: ResolvConfMode) -> Result<Option<IpAddr>, ResolverError> {
     let host = mode == ResolvConfMode::Host;
     if let Some((address, zone)) = value.split_once('%') {
@@ -802,16 +819,59 @@ nameserver 8.8.8.8
             // glibc не опрашивает четвёртый сервер, поэтому он не спасает файл.
             b"nameserver fe80::1%a\nnameserver fe80::2%a\nnameserver fe80::3%a\nnameserver 192.0.2.1\n",
             b"# no configured nameservers\nsearch lan\n",
+            // Неразобранные адреса glibc пропускает; других серверов нет.
+            b"nameserver resolver.lan\n",
+            b"nameserver 192.0.2.1%eth0\nnameserver fe80::1%\nnameserver\n",
+            b"nameserver 192.0.2\xff1\n",
         ] {
             assert_eq!(host(input), Err(ResolverError::Unsupported), "{input:?}");
         }
-        // Мусор в адресе остаётся ошибкой формата, а не пропуском.
-        for input in [
-            &b"nameserver resolver.lan\n"[..],
-            b"nameserver 192.0.2.1%eth0\n",
-            b"nameserver fe80::1%\n",
+    }
+
+    #[test]
+    fn host_snapshot_skips_unparsed_nameserver_lines_like_glibc() {
+        for (input, expected) in [
+            (
+                &b"nameserver 192.0.2.1\nnameserver resolver.lan\n"[..],
+                &["192.0.2.1"][..],
+            ),
+            (
+                b"nameserver resolver.lan\nnameserver 192.0.2.1\n",
+                &["192.0.2.1"],
+            ),
+            // glibc берёт первое слово строки.
+            (b"nameserver 1.1.1.1 8.8.8.8\n", &["1.1.1.1"]),
+            (
+                b"nameserver 192.0.2.1%eth0\nnameserver fe80::1%\nnameserver 192.0.2.2\n",
+                &["192.0.2.2"],
+            ),
+            (
+                b"nameserver \xffbad\nnameserver 192.0.2.3\n",
+                &["192.0.2.3"],
+            ),
+            // Неразобранные строки не занимают слот из трёх серверов.
+            (
+                b"nameserver a\nnameserver b\nnameserver c\nnameserver 192.0.2.4\n",
+                &["192.0.2.4"],
+            ),
+            (
+                b"nameserver 127.0.0.53\nnameserver resolver.lan\n",
+                &["127.0.0.53"],
+            ),
         ] {
-            assert_eq!(host(input), Err(ResolverError::Malformed), "{input:?}");
+            assert_eq!(
+                host(input).map(|snapshot| snapshot.nameservers().to_vec()),
+                Ok(addresses(expected)),
+                "{input:?}"
+            );
+        }
+        // Точное зеркало Fake DNS по-прежнему отказывает на мусоре.
+        for input in [
+            &b"nameserver 192.0.2.1\nnameserver resolver.lan\n"[..],
+            b"nameserver 1.1.1.1 8.8.8.8\n",
+            b"nameserver \xffbad\nnameserver 192.0.2.3\n",
+        ] {
+            assert_eq!(exact(input), Err(ResolverError::Malformed), "{input:?}");
         }
     }
 
