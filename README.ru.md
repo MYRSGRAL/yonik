@@ -5,14 +5,15 @@
 [English](README.md) · [Русский](README.ru.md)
 
 Нативный прокси-клиент с открытым исходным кодом. Сначала Linux, затем Android.
-Linux-клиент управляет подписками и подключением через системный TUN
-через установленный помощник. Системный TUN с Fake DNS проверен на Xray и
-sing-box. В матрице есть Debian, Ubuntu, Fedora, Arch Linux и Arch Linux ARM,
+Linux-клиент управляет подписками и подключается только через системный TUN
+установленного помощника. Ядро подключения — Xray из доверенного системного
+реестра помощника; DNS приложений перехватывается в туннеле, без Fake DNS.
+В матрице есть Debian, Ubuntu, Fedora, Arch Linux и Arch Linux ARM,
 а среди графических сессий проверены GNOME на Wayland и Xfce на X11.
-[Матрица системного TUN и Fake DNS](docs/superpowers/plans/2026-11-18-linux-tun-dns-portability.md#матрица-проверенных-конфигураций)
+[Матрица проверенных конфигураций](docs/superpowers/plans/2026-11-18-linux-tun-dns-portability.md#матрица-проверенных-конфигураций)
 
 [Руководство пользователя Linux](docs/user/linux-ru.md) описывает сборку,
-закреплённые версии ядер, запуск, хранение данных и ограничения.
+системный реестр ядер, запуск, хранение данных и ограничения.
 [Текущая готовность и оставшаяся работа](docs/PLAN.md).
 
 ## Сборка
@@ -33,13 +34,13 @@ flock -s "$yonik_build" env CARGO_TARGET_DIR="$yonik_build/target" CARGO_BUILD_J
 в постоянном каталоге. Запуск и пользовательский пункт меню:
 
 ```sh
-/permanent/path/yonik-desktop --engine-dir /absolute/path/to/engines
-python3 tools/install_desktop.py --binary /permanent/path/yonik-desktop --engine-dir /absolute/path/to/engines
+/permanent/path/yonik-desktop
+python3 tools/install_desktop.py --binary /permanent/path/yonik-desktop
 ```
 
 GUI не следует запускать от root. Установщик пункта меню не устанавливает
-системный helper и не копирует движки. Точные версии и SHA-256 ядер приведены
-в руководстве пользователя.
+системный helper и не копирует движки. Ядра берёт помощник из системного
+реестра; версии и SHA-256 приведены в руководстве пользователя.
 
 ## Разработка и проверки
 

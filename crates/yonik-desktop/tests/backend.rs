@@ -88,15 +88,16 @@ fn stop_acknowledges_queued_routing_mutation_and_allows_retry() {
                 .expect("ограниченное ожидание");
         }
     });
+    // Новая установка сохраняет черновик при первом запуске (ревизия 1).
     app.wait(|v| v["ready"] == true);
-    app.send(json!({"command":"routing_default", "expected_revision":0, "request_id":77, "action":"block"}));
+    app.send(json!({"command":"routing_default", "expected_revision":1, "request_id":77, "action":"block"}));
     app.send(json!({"command":"stop"}));
     let (lock, condition) = &*gate;
     *lock.lock().expect("release") = true;
     condition.notify_all();
     let cancelled = app.wait(|v| v["routing_ack"]["request_id"] == 77);
     assert_eq!(cancelled["routing_ack"]["error"], "cancelled");
-    app.send(json!({"command":"routing_default", "expected_revision":0, "request_id":78, "action":"block"}));
+    app.send(json!({"command":"routing_default", "expected_revision":1, "request_id":78, "action":"block"}));
     let saved = app.wait(|v| v["routing_ack"]["request_id"] == 78);
     assert!(saved["routing_ack"]["error"].is_null());
     app.close();
@@ -304,6 +305,11 @@ fn connect_blocker_names_the_reason_and_guards_connect_dispatch() {
     assert_eq!(initial["routing_local_vpn_direct"], true);
     assert_eq!(initial["routing"]["ru_direct"]["enabled"], true);
     assert!(initial["active_routing_revision"].is_null());
+    // Черновик новой установки записан при первом запуске без полей выбора:
+    // следующий запуск с подпиской не примет её за обновление.
+    assert_eq!(initial["routing_revision"], 1);
+    assert!(initial["routing"].get("mode").is_none());
+    assert!(initial["routing"].get("lan_direct").is_none());
     app.send(json!({"command":"add_source","name":"Источник","url":url,"local_exception":true,"route":"direct"}));
     app.wait(|v| v["source_id"].is_i64());
     app.send(json!({"command":"refresh"}));
@@ -315,7 +321,7 @@ fn connect_blocker_names_the_reason_and_guards_connect_dispatch() {
     // исключениями: причина видна в снимке, а connect отклоняется с тем же
     // ключом до обращения к helper.
     app.send(
-        json!({"command":"edit_routing","expected_revision":0,"request_id":1,
+        json!({"command":"edit_routing","expected_revision":1,"request_id":1,
         "create":true,"confirm_broad":false,"rule":{"id":1,"enabled":true,
         "executables":["/usr/bin/fixture-app"],"domains":[],"destinations":[],"action":"direct"}}),
     );
@@ -337,14 +343,17 @@ fn connect_blocker_names_the_reason_and_guards_connect_dispatch() {
     );
     let stale = app.wait(|v| v["routing_ack"]["request_id"] == 2);
     assert_eq!(stale["routing_ack"]["error"], "routing_stale");
-    assert_eq!(stale["routing_lan_direct"], true);
+    // Без явного выбора LAN с правилом по программе выключена (ADR-014):
+    // причину держат сети других VPN.
+    assert_eq!(stale["routing_lan_direct"], false);
+    assert_eq!(stale["routing_local_vpn_direct"], true);
     app.send(
         json!({"command":"routing_simple","mode":"rules","lan":false,"ru_direct":true,
-        "local_vpn":false,"expected_revision":1,"request_id":3}),
+        "local_vpn":false,"expected_revision":2,"request_id":3}),
     );
     let fixed = app.wait(|v| v["routing_ack"]["request_id"] == 3);
     assert!(fixed["routing_ack"]["error"].is_null());
-    assert_eq!(fixed["routing_revision"], 2);
+    assert_eq!(fixed["routing_revision"], 3);
     assert_eq!(fixed["routing_lan_direct"], false);
     assert_eq!(fixed["routing_local_vpn_direct"], false);
     assert_eq!(fixed["routing"]["rules"].as_array().map(Vec::len), Some(1));
@@ -1488,6 +1497,78 @@ fn scheduled_clean_import_requires_review_before_commit_or_discard() {
     }
 }
 
+/// Плановое обновление с полным профилем Xray (всегда с отчётом) при окне в
+/// трее: автоматический approve и discard выбор и `can_connect` сохраняют,
+/// исчезнувший профиль снимает выбор с названной причиной.
+#[test]
+fn scheduled_review_in_tray_keeps_selected_profile() {
+    let profile = |remarks: &str, address: &str| {
+        json!([{"remarks":remarks,"outbounds":[{
+            "tag":"proxy", "protocol":"vless", "settings":{"vnext":[{
+                "address":address, "port":443,
+                "users":[{"id":"11111111-1111-4111-8111-111111111111","encryption":"none"}]
+            }]}, "streamSettings":{"network":"tcp","security":"tls",
+                "tlsSettings":{"serverName":address,"enableSessionResumption":false}}
+        }, {"tag":"direct","protocol":"freedom"}]}])
+        .to_string()
+    };
+    let first = profile("JSON-сервер", "example.invalid");
+    for (approve, second, kept) in [
+        (true, first.clone(), true),
+        (false, first.clone(), true),
+        (true, profile("Другой", "other.invalid"), false),
+    ] {
+        let dir = Directory::new();
+        let (url, server) = fixture(vec![first.clone(), second]);
+        let mut seed = Harness::new(dir.config());
+        seed.wait(|v| v["ready"] == true);
+        seed.send(json!({"command":"import_source","name":"JSON","url":url,"local_exception":true,"route":"direct"}));
+        seed.wait(|v| v["pending"]["native_json"] == true && v["busy"] == false);
+        seed.send(json!({"command":"approve_refresh"}));
+        seed.wait(|v| v["total"] == 1 && v["pending"].is_null());
+        seed.close();
+        сделать_overdue(&dir);
+        // Окно свёрнуто в трей: subscription_visibility не отправляется.
+        let mut app = Harness::new(dir.config());
+        let loaded = app.wait(|v| v["ready"] == true && v["total"] == 1);
+        let id = loaded["profiles"][0]["id"].clone();
+        app.send(
+            json!({"command":"select_catalog","kind":"xray","id":id,"page":loaded["catalog_page"]}),
+        );
+        let selected = app.wait(|v| v["selected_profile"] == id && v["can_connect"] == true);
+        assert_eq!(selected["selected_kind"], "xray_servers");
+        app.host
+            .set_subscription_policy(yonik_linux::SubscriptionPolicy {
+                online: true,
+                ..Default::default()
+            })
+            .expect("доверенный тестовый policy provider");
+        let review = app.wait(|v| v["pending"].is_object());
+        assert_eq!(review["selected_profile"], id);
+        assert_eq!(review["source_id"], loaded["source_id"]);
+        app.send(json!({"command": if approve {"approve_refresh"} else {"discard_refresh"}}));
+        let done = app.wait(|v| {
+            v["pending"].is_null()
+                && v["busy"] == false
+                && (v["can_connect"] == true || !v["connect_blocker"].is_null())
+                && v["connect_blocker"]["code"] != "review_required"
+        });
+        assert!(done["error"].is_null(), "{done}");
+        if kept {
+            assert_eq!(done["selected_profile"], id);
+            assert_eq!(done["can_connect"], true);
+        } else {
+            assert!(done["selected_profile"].is_null());
+            assert_eq!(
+                done["connect_blocker"],
+                json!({"code":"profile_removed","target":"servers"})
+            );
+        }
+        app.close();
+        server.join().expect("loopback fixture");
+    }
+}
+
 #[test]
 fn scheduled_delete_and_shutdown_acknowledge_held_fetch() {
     for action in ["shutdown", "delete", "hwid"] {
@@ -2069,7 +2150,8 @@ fn local_text_partial_approval_reopen_and_network_controls_fail_closed() {
     app.send(json!({"command":"routing_default", "request_id":88, "expected_revision":0, "action":"direct"}));
     let busy = app.wait(|v| v["routing_ack"]["request_id"] == 88);
     assert_eq!(busy["routing_ack"]["error"], "busy");
-    assert_eq!(busy["routing_revision"], 0);
+    // Черновик новой установки записан при первом запуске.
+    assert_eq!(busy["routing_revision"], 1);
     assert_eq!(busy["maintenance_available"], true);
     app.send(json!({"command":"approve_refresh"}));
     let saved = app.wait(|v| v["pending"].is_null() && v["total"] == 1);

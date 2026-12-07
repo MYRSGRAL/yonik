@@ -57,6 +57,8 @@ ApplicationWindow {
     // Строка каталога "xray" выбирается как полный профиль либо как сервер-кандидат.
     function catalogKind(kind) { return kind === "xray_servers" ? "xray" : kind }
     readonly property bool fullProfileSelected: catalogKind(state.selected_kind) === "xray"
+    // Обновление подписки удалило выбранный сервер: причина вместо общего приглашения выбрать.
+    readonly property bool selectionRemoved: !!state.connect_blocker && state.connect_blocker.code === "profile_removed"
     readonly property bool selectionConfirmed: (desiredProfileId === null || state.selected_profile === desiredProfileId && catalogKind(state.selected_kind) === desiredProfileKind && state.selected_catalog_page === desiredProfilePage)
         && (desiredSourceId === null || state.source_id === desiredSourceId)
     property bool subscriptionImport: false
@@ -260,7 +262,9 @@ ApplicationWindow {
     // Отказ «Переподключиться» виден и после отключения, до следующей команды.
     readonly property bool routingReconnectFailed: routingCommand === "routing_apply" && !routingPending
         && !!(routingFeedback && routingFeedback.error)
-    // «Переподключиться»: Stop, затем routing_apply с проверкой текущей ревизии и выбора.
+    // «Переподключиться»: Stop без Unlock (`stop_keep_lock`), затем routing_apply с
+    // проверкой текущей ревизии и выбора. Блокировка kill switch держится до новой
+    // сессии: окна, когда трафик идёт мимо VPN, нет (ADR-018).
     property bool routingReconnectPending: false
     function reconnectRouting() {
         // Причину отказа новой сессии backend называет до Stop: сессию, которую
@@ -269,7 +273,7 @@ ApplicationWindow {
         // Флаг ставится до dispatch: синхронный отказ передачи успевает его снять.
         routingReconnectPending = true
         commandContext = "connection"
-        backend.dispatch(JSON.stringify({command: "stop"}))
+        backend.dispatch(JSON.stringify({command: "stop_keep_lock"}))
     }
     function continueReconnect(next) {
         if (!routingReconnectPending) return
@@ -533,7 +537,6 @@ ApplicationWindow {
             source_in_use: ["Сначала отключите прокси, затем удалите подписку.", "Disconnect the proxy before deleting this subscription."],
             refresh_required: ["Загрузка уже завершилась. Проверьте список серверов.", "Loading has already finished. Check the server list."],
             source_required: ["Сначала выберите подписку.", "Select a subscription first."],
-            unsupported_proxy: ["Загрузка подписки через прокси пока не поддерживается. Выберите прямой маршрут.", "Fetching subscriptions through a proxy is not supported yet. Choose Direct."],
             source_requires_vpn: ["Источник обновляется только через VPN — подключитесь.", "This source updates only through the VPN. Connect first."],
             hwid_required: ["Провайдер требует ID устройства. Включите его в настройках подписки.", "The provider requires a device ID. Enable it in subscription settings."],
             hwid_limit: ["Достигнут лимит устройств подписки. Проверьте устройства у провайдера.", "The subscription device limit has been reached. Review devices with your provider."],
@@ -543,6 +546,7 @@ ApplicationWindow {
             "import": ["Не удалось распознать профили подписки.", "Could not parse subscription profiles."],
             review_required: ["Сначала подтвердите или отмените текущий импорт.", "Approve or discard the current import first."],
             profile_required: ["Сначала выберите профиль.", "Select a profile first."],
+            profile_removed: ["Выбранного сервера больше нет в обновлённой подписке. Выберите другой сервер.", "The selected server is no longer in the updated subscription. Choose another server."],
             profile_unavailable: ["Профиль недоступен или список изменился. Выберите профиль заново.", "The profile is unavailable or the list has changed. Select the profile again."],
             system_unsupported: ["Системное подключение не поддерживается в текущей конфигурации сети. Подробности — в журнале службы yonik-helper.", "The system connection is not supported in the current network configuration. See the yonik-helper service log for details."],
             system_policy_unsupported: ["Текущие правила маршрутизации нельзя применить в системном подключении. Измените или отключите их.", "The current routing rules cannot be applied to the system connection. Change or disable them."],
@@ -559,6 +563,7 @@ ApplicationWindow {
             routing_preset_unavailable: ["Список «Российские сайты и сервисы напрямую» недоступен. Выключите этот пункт в разделе «Маршрутизация» или проверьте свой список в «Свои правила».", "The “Russian sites and services direct” list is unavailable. Turn it off in Routing or check your custom list under Custom rules."],
             routing_invalid: ["Правила маршрутизации повреждены или превышают лимит. Проверьте их в разделе «Маршрутизация».", "Routing rules are damaged or exceed the limit. Review them in Routing."],
             full_profile_unsupported: ["Этот полный профиль Xray нельзя подключить. Выберите другой сервер.", "This full Xray profile cannot be connected. Choose another server."],
+            full_profile_runtime_missing: ["Компонент Xray для полных профилей не установлен системным пакетом или не подходит к нему. Переустановите пакет yonik.", "The Xray component for full profiles is missing from the system package or does not match it. Reinstall the yonik package."],
             server_unsupported_system: ["Сервер работал только через локальный прокси (устаревший REALITY с ALPN h2) и не поддерживается системным подключением. Выберите другой сервер.", "This server only worked through the local proxy (legacy REALITY with ALPN h2) and is not supported by the system connection. Choose another server."],
             helper_busy: ["Системный помощник выполняет операцию. Подождите.", "The system helper is busy. Please wait."],
             routing_rule_unsupported: ["Правило маршрутизации нельзя применить: условие не поддерживается. Выключите или измените правило в «Маршрутизация → Свои правила».", "A routing rule cannot be applied: its condition is unsupported. Disable or edit the rule in Routing → Custom rules."],
@@ -569,12 +574,7 @@ ApplicationWindow {
             system_version_mismatch: ["Версии приложения и системного помощника не совпадают. Перезапустите помощник (systemctl restart yonik-helper) или приложение.", "The application and system helper versions do not match. Restart the helper (systemctl restart yonik-helper) or the application."],
             system_unavailable: ["Системный помощник недоступен. Убедитесь, что он установлен и служба yonik-helper запущена (systemctl status yonik-helper).", "The system helper is unavailable. Make sure it is installed and the yonik-helper service is running (systemctl status yonik-helper)."],
             engine_config: ["Этот сервер нельзя использовать для системного подключения. Выберите другой сервер.", "This server cannot be used for the system connection. Choose another server."],
-            engine_failed: ["Прокси-ядро не запущено или завершилось с ошибкой. Проверьте профиль и наличие ядра.", "The proxy engine is not running or exited with an error. Check the profile and engine installation."],
-            check_http_status: ["Сайт проверки вернул неожиданный HTTP-статус. Редирект не считается успехом.", "The check endpoint returned an unexpected HTTP status. Redirects are not successful."],
-            check_tls: ["Не удалось проверить TLS сайта проверки.", "TLS verification failed for the check endpoint."],
-            check_timeout: ["Истекло время проверки доступа через прокси.", "The connectivity check through the proxy timed out."],
-            check_transport: ["Не удалось выполнить запрос через прокси: ошибка транспорта.", "The request through the proxy failed with a transport error."],
-            check_failed: ["Прокси работает, но доступность интернета не подтверждена.", "The proxy is running, but internet access is unconfirmed."],
+            engine_failed: ["Не удалось подготовить профиль к подключению. Повторите подключение.", "Could not prepare the profile for connecting. Try connecting again."],
             tcp_failed: ["Не удалось выполнить TCP-проверку. Повторите попытку.", "Could not complete the TCP check. Try again."],
             cancelled: ["Операция отменена.", "Operation cancelled."],
             cleanup_failed: ["Не удалось завершить отключение. Повторите остановку перед выходом.", "Cleanup failed. Retry stopping before quitting."],
@@ -588,8 +588,12 @@ ApplicationWindow {
             startup_binding: ["Сервер автоподключения или хранилище недоступны. Если вы заменяли базу или хранилище ключей, перезапустите приложение и подключитесь к серверу вручную.", "The autoconnect server or storage is unavailable. If you replaced the database or the key storage, restart the application and connect to a server manually."],
             startup_target_missing: ["Автоподключению пока не к чему подключаться. Подключитесь к серверу один раз — приложение запомнит его.", "Autoconnect has no server yet. Connect to a server once and the app will remember it."],
             startup_profile_missing: ["Сервера, к которому вы подключались последним, больше нет в подписке. Выберите сервер и подключитесь — он станет новым для автоподключения.", "The server you last connected to is no longer in the subscription. Choose a server and connect; it becomes the new autoconnect server."],
-            startup_timeout: ["Время ожидания startup истекло. Автоподключение не повторяется в этом запуске.", "Startup timed out. Autoconnect will not retry in this run."],
-            startup_admission: ["Автоподключение заблокировано текущим состоянием. Автоматического unlock или другого режима нет.", "Autoconnect blocked by current state. No automatic unlock or alternative mode."],
+            startup_timeout: ["Система слишком долго не отвечала при запуске приложения. Подключитесь вручную.", "The system took too long to respond while the app was starting. Connect manually."],
+            startup_save_timeout: ["Настройки не сохранены: система слишком долго не отвечала. Повторите.", "Settings not saved: the system took too long to respond. Try again."],
+            startup_admission: ["Не удалось проверить состояние сети. Подключитесь вручную.", "Could not check the network state. Connect manually."],
+            startup_network_locked: ["Сеть заблокирована после прошлого сеанса. Разблокируйте сеть или подключитесь вручную.", "The network is blocked after the previous session. Unblock the network or connect manually."],
+            startup_session_active: ["Подключение в этот момент уже было установлено.", "A connection was already active at that moment."],
+            startup_review_pending: ["В этот момент сохранялось обновление подписки. Подключитесь вручную.", "A subscription update was being saved at that moment. Connect manually."],
             startup_xdg: ["Настройки сохранены, но применение записи XDG не подтверждено. Чужие файлы сохранены.", "Settings saved, but XDG entry application is unconfirmed. Foreign files are preserved."],
             startup_xdg_unknown: ["Запись XDG опубликована, надёжность записи неизвестна. Автоподключение в этом запуске заблокировано.", "XDG entry published; durability unknown. Autoconnect blocked in this run."]
         }
@@ -1020,6 +1024,8 @@ ApplicationWindow {
                             : window.state.selected_name ? (!window.selectionConfirmed ? window.tr("Применяем выбор сервера…", "Applying server selection…")
                                 : window.state.connect_blocker ? window.blockerText(window.state.connect_blocker)
                                 : window.tr("Нажмите, чтобы подключиться", "Press to connect"))
+                            : window.selectionRemoved ? window.blockerText(window.state.connect_blocker)
+                            : window.state.sources.length > 0 ? window.tr("Выберите сервер", "Choose a server")
                             : window.tr("Добавьте подписку и выберите сервер", "Add a subscription and choose a server"))
                     }
                     ActionButton {
@@ -1028,7 +1034,7 @@ ApplicationWindow {
                         Layout.alignment: Qt.AlignHCenter
                         Layout.maximumWidth: homeScroll.availableWidth
                         Layout.topMargin: visible ? 10 : 0
-                        visible: window.state.ready && !window.state.can_stop && !!window.state.selected_name && window.selectionConfirmed && !!blocker && !!blocker.target
+                        visible: window.state.ready && !window.state.can_stop && (!!window.state.selected_name && window.selectionConfirmed || window.selectionRemoved) && !!blocker && !!blocker.target
                         text: window.blockerActionText(blocker ? blocker.target : "")
                         onClicked: window.openBlockerTarget(blocker)
                     }
@@ -1056,6 +1062,26 @@ ApplicationWindow {
                         enabled: !window.state.closed && !window.profileRouting
                         text: window.routingSummary()
                         onClicked: window.openRouting()
+                    }
+                    // Строка показывает выбор, а сессия ещё работает с прежним:
+                    // без подсказки режим на главном экране расходился бы с трафиком.
+                    SmallLabel {
+                        objectName: "mainRoutingReconnectHint"
+                        Layout.fillWidth: true; horizontalAlignment: Text.AlignHCenter
+                        visible: window.routingReconnectNeeded || window.routingReconnectPending
+                        Layout.topMargin: visible ? 8 : 0
+                        text: window.tr("Новые настройки маршрутизации применятся после переподключения", "New routing settings apply after reconnecting")
+                    }
+                    // С причиной отказа новой сессии кнопки нет: причину показывает раздел.
+                    ActionButton {
+                        objectName: "mainRoutingReconnectButton"
+                        Layout.alignment: Qt.AlignHCenter
+                        Layout.maximumWidth: homeScroll.availableWidth
+                        Layout.topMargin: visible ? 6 : 0
+                        visible: window.routingReconnectPending || (window.routingReconnectNeeded && !window.state.reconnect_blocker)
+                        text: window.routingReconnectPending ? window.tr("Переподключение…", "Reconnecting…") : window.tr("Переподключиться", "Reconnect")
+                        enabled: window.routingReconnectNeeded && !window.state.reconnect_blocker && !window.routingReconnectPending && !window.routingPending && !window.state.system_busy
+                        onClicked: window.reconnectRouting()
                     }
                     SmallLabel {
                         objectName: "selectedNextServerLabel"
@@ -1914,7 +1940,17 @@ ApplicationWindow {
                                             text: "TCP"
                                             font.weight: Font.DemiBold
                                         }
-                                        HelpButton { explanation: window.tr("Три прямые TCP-пробы через обычную сеть. Не проверяет HTTPS, авторизацию или скорость. DNS и TCP вместе — до 5 секунд. После смены сети повторите проверку.", "Three direct TCP samples over the regular network. Does not check HTTPS, authentication or throughput. DNS and TCP together take up to 5 seconds. Rerun after network changes.") + "\n" + window.networkObservationText() }
+                                        // Сокеты GUI без метки обхода во время сессии идут в системный TUN.
+                                        HelpButton { explanation: (window.state.can_stop
+                                            ? window.tr("Три TCP-пробы через текущее подключение: задержка других серверов включает путь через текущий сервер. Не проверяет HTTPS, авторизацию или скорость. DNS и TCP вместе — до 5 секунд. После смены сети повторите проверку.", "Three TCP samples through the current connection: latency to other servers includes the path through the current server. Does not check HTTPS, authentication or throughput. DNS and TCP together take up to 5 seconds. Rerun after network changes.")
+                                            : window.tr("Три прямые TCP-пробы через обычную сеть. Не проверяет HTTPS, авторизацию или скорость. DNS и TCP вместе — до 5 секунд. После смены сети повторите проверку.", "Three direct TCP samples over the regular network. Does not check HTTPS, authentication or throughput. DNS and TCP together take up to 5 seconds. Rerun after network changes.")) + "\n" + window.networkObservationText() }
+                                    }
+                                    SmallLabel {
+                                        objectName: "tcpRouteNote"
+                                        Layout.fillWidth: true
+                                        visible: !!window.state.can_stop
+                                        text: window.tr("Подключение активно: пробы других серверов идут через него, а не напрямую.", "Connection is active: samples to other servers go through it, not directly.")
+                                        wrapMode: Text.Wrap
                                     }
                                     RowLayout {
                                         Layout.fillWidth: true

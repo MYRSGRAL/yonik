@@ -30,6 +30,8 @@ pub(crate) enum ConnectBlocker {
     RoutingStorage,
     // Устранимые пользователем.
     ProfileRequired,
+    /// Выбранный профиль исчез из подписки при её обновлении.
+    ProfileRemoved,
     ProfileUnavailable,
     FullProfileUnsupported,
     /// Сервер работал только через локальный прокси (устаревший REALITY с
@@ -55,6 +57,7 @@ impl ConnectBlocker {
             Self::ReviewRequired => "review_required",
             Self::RoutingStorage => "routing_storage",
             Self::ProfileRequired => "profile_required",
+            Self::ProfileRemoved => "profile_removed",
             Self::ProfileUnavailable => "profile_unavailable",
             Self::FullProfileUnsupported => "full_profile_unsupported",
             Self::ServerUnsupportedSystem => "server_unsupported_system",
@@ -73,6 +76,7 @@ impl ConnectBlocker {
             | Self::ReviewRequired
             | Self::RoutingStorage => None,
             Self::ProfileRequired
+            | Self::ProfileRemoved
             | Self::ProfileUnavailable
             | Self::FullProfileUnsupported
             | Self::ServerUnsupportedSystem => Some(BlockerTarget::Servers),
@@ -109,13 +113,14 @@ pub(crate) struct BlockerDto {
 mod tests {
     use super::{BlockerTarget, ConnectBlocker};
 
-    const ALL: [ConnectBlocker; 13] = [
+    const ALL: [ConnectBlocker; 14] = [
         ConnectBlocker::Initializing,
         ConnectBlocker::Busy,
         ConnectBlocker::HelperBusy,
         ConnectBlocker::ReviewRequired,
         ConnectBlocker::RoutingStorage,
         ConnectBlocker::ProfileRequired,
+        ConnectBlocker::ProfileRemoved,
         ConnectBlocker::ProfileUnavailable,
         ConnectBlocker::FullProfileUnsupported,
         ConnectBlocker::ServerUnsupportedSystem,

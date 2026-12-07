@@ -5,14 +5,15 @@
 [English](README.md) · [Русский](README.ru.md)
 
 A native, open source proxy client in development. Linux first, Android later.
-The Linux client manages subscriptions and the system TUN connection
-through an installed helper. System TUN with Fake DNS has been tested with
-Xray and sing-box. The matrix covers Debian, Ubuntu, Fedora, Arch Linux and
+The Linux client manages subscriptions and connects only through the system TUN
+of an installed helper. The connection engine is Xray from the helper's trusted
+system registry; application DNS is intercepted inside the tunnel, without Fake
+DNS. The matrix covers Debian, Ubuntu, Fedora, Arch Linux and
 Arch Linux ARM, with graphical sessions tested on GNOME Wayland and Xfce X11.
-[System TUN and Fake DNS test matrix](docs/superpowers/plans/2026-11-18-linux-tun-dns-portability.md#матрица-проверенных-конфигураций)
+[Tested configurations](docs/superpowers/plans/2026-11-18-linux-tun-dns-portability.md#матрица-проверенных-конфигураций)
 
-See the [Linux user guide](docs/user/linux-en.md) for build requirements, pinned
-engine versions, startup, data storage and limitations, and the
+See the [Linux user guide](docs/user/linux-en.md) for build requirements, the
+system engine registry, startup, data storage and limitations, and the
 [current readiness and remaining work](docs/PLAN.md).
 
 ## Build
@@ -34,12 +35,13 @@ Copy `$yonik_build/target/release/yonik-desktop` to a permanent directory before
 cleaning the build. Run the application or install a user menu entry:
 
 ```sh
-/permanent/path/yonik-desktop --engine-dir /absolute/path/to/engines
-python3 tools/install_desktop.py --binary /permanent/path/yonik-desktop --engine-dir /absolute/path/to/engines
+/permanent/path/yonik-desktop
+python3 tools/install_desktop.py --binary /permanent/path/yonik-desktop
 ```
 
 Do not run the GUI as root. The menu installer does not install the system helper
-or copy engines. Consult the user guide for exact engine versions and SHA-256 pins.
+or copy engines. The helper takes engines from the system registry; the user
+guide lists their versions and SHA-256.
 
 ## Development and checks
 

@@ -39,14 +39,17 @@ def exec_argument(value: Path) -> str:
     return '"' + quoted.replace("\\", "\\\\") + '"'
 
 
-def render_entry(binary: Path, engine_dir: Path, icon_hash: str) -> str:
+def render_entry(binary: Path, engine_dir: Path | None, icon_hash: str) -> str:
     if "=" in str(binary):
         raise ValueError("Спецификация Exec запрещает '=' в пути исполняемого файла")
+    command = exec_argument(binary)
+    if engine_dir is not None:
+        command += f" --engine-dir {exec_argument(engine_dir)}"
     return (
         "[Desktop Entry]\n"
         "Type=Application\n"
         "Name=yonik\n"
-        f"Exec={exec_argument(binary)} --engine-dir {exec_argument(engine_dir)}\n"
+        f"Exec={command}\n"
         f"Icon={APP_ID}\n"
         "Terminal=false\n"
         "StartupNotify=true\n"
@@ -182,12 +185,18 @@ def remove_legacy(snapshots: list[tuple[Path, bytes, os.stat_result]]) -> None:
 
 def install_desktop(
     binary: Path,
-    engine_dir: Path,
+    engine_dir: Path | None = None,
     icon: Path = DEFAULT_ICON,
     data_home: Path | None = None,
 ) -> Path:
-    """Возвращает установленный desktop-entry; бинарник и движки не изменяются."""
-    binary, engine_dir, icon = map(absolute_path, (binary, engine_dir, icon))
+    """Возвращает установленный desktop-entry; бинарник и движки не изменяются.
+
+    `engine_dir` — legacy-аргумент: GUI принимает `--engine-dir`, но ядро берёт
+    helper из системного реестра. Без него Exec запускает только бинарник.
+    """
+    binary, icon = absolute_path(binary), absolute_path(icon)
+    if engine_dir is not None:
+        engine_dir = absolute_path(engine_dir)
     # GIO проверяет существование Exec до раскрытия %% в имени программы.
     if "%" in str(binary):
         raise ValueError(
@@ -195,7 +204,7 @@ def install_desktop(
         )
     if not binary.is_file() or not os.access(binary, os.X_OK):
         raise ValueError(f"Бинарник должен быть исполняемым обычным файлом: {binary}")
-    if not engine_dir.is_dir():
+    if engine_dir is not None and not engine_dir.is_dir():
         raise ValueError(f"Каталог движков не найден: {engine_dir}")
     if not icon.is_file():
         raise ValueError(f"SVG-файл не найден: {icon}")
@@ -249,7 +258,11 @@ def install_desktop(
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", required=True, type=Path)
-    parser.add_argument("--engine-dir", required=True, type=Path)
+    parser.add_argument(
+        "--engine-dir",
+        type=Path,
+        help="устаревший параметр: GUI его игнорирует, ядро выбирает helper",
+    )
     parser.add_argument("--icon", type=Path, default=DEFAULT_ICON)
     arguments = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(message)s")

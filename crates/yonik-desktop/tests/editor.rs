@@ -621,6 +621,33 @@ fn режим_старого_черновика_сохраняет_его_пов
 }
 
 #[test]
+fn lan_без_выбора_выключена_у_черновика_с_правилом_по_программе() {
+    let parse = |enabled: bool| {
+        Draft::parse(&format!(
+            r#"{{"version":1,"rules":[{{"id":1,"enabled":{enabled},"executables":["/usr/bin/firefox"],"domains":[],"destinations":[],"action":"direct"}}],"default_action":"proxy","ru_direct":null}}"#
+        ))
+        .expect("черновик")
+    };
+    // До обновления такой черновик подключался без исключений: LAN по
+    // умолчанию закрыла бы Connect причиной routing_exclusions_app_rules.
+    let mut draft = parse(true);
+    assert_eq!(draft.lan_direct, None);
+    assert!(draft.has_app_rules());
+    assert!(!draft.effective_lan());
+    // Выключенное правило атрибуции не требует.
+    assert!(parse(false).effective_lan());
+    assert!(Draft::default().effective_lan());
+    // Явный выбор главнее умолчания.
+    draft.lan_direct = Some(true);
+    assert!(draft.effective_lan());
+    let plain = Draft {
+        lan_direct: Some(false),
+        ..Draft::default()
+    };
+    assert!(!plain.effective_lan());
+}
+
+#[test]
 fn черновик_без_выбора_пишется_без_новых_полей() {
     let raw = r#"{"version":1,"rules":[],"default_action":"proxy","ru_direct":null}"#;
     let draft = Draft::parse(raw).expect("черновик");
@@ -653,6 +680,10 @@ fn новая_установка_по_правилам_с_ru_direct_и_искл�
     assert_eq!(draft.default_action, "proxy");
     assert!(draft.rules.is_empty());
     assert!(Draft::parse(&draft.json()).is_ok());
+    // Новых полей нет: черновик, сохранённый при первом запуске, читают и
+    // прежние сборки.
+    let value: serde_json::Value = serde_json::from_str(&draft.json()).expect("JSON");
+    assert!(value.get("mode").is_none() && value.get("lan_direct").is_none());
     // «Всё через VPN» не применяет список, но не стирает ссылку.
     let mut all = draft.clone();
     all.mode = Some(RoutingMode::All);

@@ -368,7 +368,7 @@ impl Actor {
             self.startup_save_inner(&revision, flags, control, generation),
         )
         .await
-        .unwrap_or(Err(DesktopError("startup_timeout")));
+        .unwrap_or(Err(DesktopError("startup_save_timeout")));
         if let Err(error) = &result {
             self.state.startup.error = Some(error.0);
             self.state.startup.save = "error";
@@ -581,8 +581,16 @@ async fn prepare_inner(
     if !current() || !actor.startup_owner_current() || session.owner_lost() {
         return Err(DesktopError("cancelled"));
     }
-    if state.map_err(|_| DesktopError("system_unavailable"))? != SystemState::NoManagedPolicy {
-        return Err(DesktopError("startup_admission"));
+    match state.map_err(|_| DesktopError("system_unavailable"))? {
+        SystemState::NoManagedPolicy => {}
+        // Блокировка kill switch или ресурсы сессии прошлого запуска: снять их
+        // может только пользователь («Разблокировать сеть» или «Подключить»).
+        SystemState::TunnelStarting
+        | SystemState::VerifiedRules
+        | SystemState::RecoveryRequired => {
+            return Err(DesktopError("startup_network_locked"));
+        }
+        SystemState::Unknown => return Err(DesktopError("startup_admission")),
     }
     actor
         .state
@@ -596,12 +604,14 @@ async fn prepare_inner(
     if !current() || !actor.startup_owner_current() {
         return Err(DesktopError("cancelled"));
     }
-    if actor.pending.is_some()
-        || actor.state.pending.is_some()
-        || actor.state.can_stop
-        || actor.state.system_recovery_pending
-    {
-        return Err(DesktopError("startup_admission"));
+    if actor.pending.is_some() || actor.state.pending.is_some() {
+        return Err(DesktopError("startup_review_pending"));
+    }
+    if actor.state.can_stop {
+        return Err(DesktopError("startup_session_active"));
+    }
+    if actor.state.system_recovery_pending {
+        return Err(DesktopError("startup_network_locked"));
     }
     let decision = planner.decide(&policy::Input {
         enabled: true,
@@ -654,5 +664,55 @@ mod tests {
         assert_eq!(on.attempt, "blocked");
         assert_eq!(on.error, Some("startup_xdg_unknown"));
         assert_eq!(on.blocked_reason, Some("startup_xdg_unknown"));
+    }
+
+    /// Главный экран ставит перед причиной «Автоподключение не выполнено.»:
+    /// причины допуска и таймаута не повторяют его и не используют
+    /// внутренних терминов, а называют действие пользователя.
+    #[test]
+    fn причины_допуска_и_таймаута_написаны_для_пользователя() {
+        let catalog: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../docs/specs/diagnostic-message-catalog.json"
+        ))
+        .expect("каталог");
+        let text = |key: &str| {
+            catalog["messages"]
+                .as_array()
+                .expect("messages")
+                .iter()
+                .find(|item| item["message_key"] == key)
+                .unwrap_or_else(|| panic!("{key} нет в каталоге"))
+                .clone()
+        };
+        for key in [
+            "startup_timeout",
+            "startup_admission",
+            "startup_network_locked",
+            "startup_session_active",
+            "startup_review_pending",
+        ] {
+            let item = text(key);
+            let ru = item["ru"].as_str().expect("ru");
+            let en = item["en"].as_str().expect("en");
+            assert!(!ru.starts_with("Автоподключение"), "{key}: {ru}");
+            assert!(!en.starts_with("Autoconnect"), "{key}: {en}");
+            for term in ["unlock", "startup", "режим"] {
+                assert!(!ru.contains(term), "{key}: {ru}");
+            }
+            assert!(!en.contains("startup"), "{key}: {en}");
+        }
+        let locked = text("startup_network_locked");
+        assert!(
+            locked["ru"]
+                .as_str()
+                .expect("ru")
+                .contains("Разблокируйте сеть")
+        );
+        assert!(
+            text("startup_timeout")["ru"]
+                .as_str()
+                .expect("ru")
+                .contains("Подключитесь вручную")
+        );
     }
 }

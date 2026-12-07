@@ -58,6 +58,9 @@ use zeroize::Zeroizing;
 #[derive(Clone)]
 pub struct HostConfig {
     data_dir: PathBuf,
+    /// Legacy: каталог ядер снятого локального прокси. Desktop его не читает —
+    /// ядро выбирает helper из системного реестра (ADR-011); параметр остаётся
+    /// ради совместимости API тестов, примеров и флага `--engine-dir`.
     engine_dir: PathBuf,
     ephemeral_key: Option<Zeroizing<[u8; 32]>>,
     system_subscription_policy: bool,
@@ -200,6 +203,7 @@ impl HostConfig {
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
     }
+    /// Legacy-значение без потребителей в desktop; см. поле `engine_dir`.
     pub fn engine_dir(&self) -> &Path {
         &self.engine_dir
     }
@@ -468,6 +472,10 @@ enum Command {
     SystemUnlock,
     Connect,
     Stop,
+    /// Stop для «Переподключиться»: та же внутренняя остановка, что при смене
+    /// выбора во время подключения, — без Unlock (ADR-018). Блокировка kill
+    /// switch держится до нового подключения, окна без защиты нет.
+    StopKeepLock,
     Shutdown,
 }
 impl Command {
@@ -937,6 +945,7 @@ impl DesktopHost {
                 | Command::SystemUnlock
                 | Command::Connect
                 | Command::Stop
+                | Command::StopKeepLock
                 | Command::Shutdown
                 | Command::CheckTcp
                 | Command::CheckBatch
@@ -1975,6 +1984,10 @@ struct Actor {
     selected_native_token: Option<yonik_linux::CatalogSelection>,
     catalog_selections: Vec<(CatalogKind, i64, yonik_linux::CatalogSelection)>,
     catalog_coordinates: Option<(i64, i64, i64, i64)>,
+    /// Выбранный профиль исчез из подписки при её обновлении: вместо общего
+    /// «выберите профиль» Connect называет причину. Снимается любым
+    /// следующим сбросом выбора.
+    selection_removed: bool,
     pending: Option<Box<PendingRefresh>>,
     network: Option<NetworkWatch>,
 }
@@ -2059,6 +2072,70 @@ impl Actor {
         Ok(())
     }
 
+    /// Черновик маршрутизации при запуске (ADR-014, ADR-017).
+    ///
+    /// Без строки черновика новая установка получает значения ADR-014 и сразу
+    /// их сохраняет: иначе следующий запуск, когда появятся подписки, принял
+    /// бы её за обновление. Установка прежней версии (есть файл настроек или
+    /// источники) держит в памяти прежний черновик по умолчанию и ничего не
+    /// пишет: обновление не включает RU Direct и исключения сетей VPN без
+    /// согласия и не мешает откату.
+    async fn restore_routing(&mut self, preferences_found: bool) {
+        const STORAGE_TIMEOUT: Duration = Duration::from_secs(5);
+        let stored =
+            tokio::time::timeout(STORAGE_TIMEOUT, self.routing_repository().routing_draft())
+                .await
+                .unwrap_or(Err(yonik_linux::RepositoryError::Storage));
+        let draft = match stored {
+            Ok(None) => {
+                // Ошибка чтения источников — тоже признак прежней установки:
+                // молча менять маршрутизацию хуже, чем не включить умолчания.
+                let existing = preferences_found
+                    || !matches!(
+                        tokio::time::timeout(STORAGE_TIMEOUT, self.routing_repository().list_ids()).await,
+                        Ok(Ok(ids)) if ids.is_empty()
+                    );
+                if existing {
+                    crate::editor::Draft::default()
+                } else {
+                    let draft = crate::editor::Draft::new_install(presets::BUILTIN_SNAPSHOT);
+                    // Сбой записи оставляет черновик в памяти: его сохранит
+                    // первое изменение маршрутизации.
+                    if let Ok(Ok(revision)) = tokio::time::timeout(
+                        STORAGE_TIMEOUT,
+                        self.routing_repository()
+                            .save_routing_draft(0, draft.json().into_bytes()),
+                    )
+                    .await
+                    {
+                        self.routing_revision = Some(revision);
+                    }
+                    draft
+                }
+            }
+            Ok(Some((revision, raw))) => match std::str::from_utf8(&raw)
+                .ok()
+                .and_then(|s| crate::editor::Draft::parse(s).ok())
+            {
+                Some(draft) => {
+                    self.routing_revision = Some(revision);
+                    draft
+                }
+                None => return self.routing_storage_failed(),
+            },
+            Err(_) => return self.routing_storage_failed(),
+        };
+        self.state.routing = draft;
+        self.state.routing_preset = None;
+        self.refresh_routing_preset();
+    }
+    fn routing_storage_failed(&mut self) {
+        self.routing_revision = None;
+        self.state
+            .error_contexts
+            .clear(crate::diagnostics::context::Slot::Error);
+        self.state.error = Some("routing_storage");
+    }
     /// Разрешает политику с пресетом один раз на черновик, а не на каждый
     /// emit. Замена `routing` сбрасывает кеш. Неудача повторяется не чаще
     /// `PRESET_RETRY`: временно недоступный пресет не блокирует System до
@@ -2445,7 +2522,11 @@ impl Actor {
         }
         if self.selected.is_none() {
             let Some(profile) = self.selected_native.as_ref() else {
-                return Some(ConnectBlocker::ProfileRequired);
+                return Some(if self.selection_removed {
+                    ConnectBlocker::ProfileRemoved
+                } else {
+                    ConnectBlocker::ProfileRequired
+                });
             };
             if self.selected_native_token.is_none() || Some(profile.source_id) != state.source_id {
                 return Some(ConnectBlocker::ProfileUnavailable);
@@ -2518,21 +2599,24 @@ impl Actor {
         }
         // Полный профиль не применяет пресеты и правила маршрутизации: его
         // маршрутизацию задаёт сам профиль, поэтому они не блокируют Connect.
+        // `profile_unavailable` остаётся только за расхождением выбора и
+        // ревизии в `native_connect_intent`: повторный выбор не чинит ни план
+        // профиля, ни отсутствующий компонент Xray.
         let intent = self.native_connect_intent(control, generation).await?;
         let mode = yonik_linux::FullProfileMode::System;
         yonik_linux::full_profile_plan_preflight(mode, &intent)
-            .map_err(|_| DesktopError("profile_unavailable"))?;
+            .map_err(|_| DesktopError("full_profile_unsupported"))?;
         let binary = tokio::task::spawn_blocking(|| {
             yonik_linux::helper::TrustedRegistry::system()
                 .and_then(|registry| registry.full_profile_snapshot())
         })
         .await
-        .map_err(|_| DesktopError("profile_unavailable"))?
-        .map_err(|_| DesktopError("profile_unavailable"))?;
+        .map_err(|_| DesktopError("engine_failed"))?
+        .map_err(|_| DesktopError("full_profile_runtime_missing"))?;
         // Новая await boundary: source/revision/selection и generation заново.
         let intent = self.native_connect_intent(control, generation).await?;
         yonik_linux::full_profile_image_preflight(mode, &intent, &binary)
-            .map_err(|_| DesktopError("profile_unavailable"))?;
+            .map_err(|_| DesktopError("full_profile_runtime_missing"))?;
         if generation != control.generation.load(Ordering::SeqCst) {
             return Err(DesktopError("cancelled").into());
         }
@@ -2688,6 +2772,7 @@ impl Actor {
             .ok_or_else(|| DesktopError("profile_unavailable").into())
     }
     fn clear_selection(&mut self) {
+        self.selection_removed = false;
         self.selected = None;
         self.selected_native = None;
         self.selected_native_token = None;
@@ -2697,6 +2782,98 @@ impl Actor {
         self.state.selected_profile = None;
         self.state.selected_name = None;
         self.state.tcp_result = None;
+    }
+    /// Обновление подписки `source` записано: каталог перечитывается, а выбор
+    /// сохраняется, пока выбранный профиль остался в подписке. Профиль ищется
+    /// по устойчивой идентичности, как цель автоподключения (ADR-016), и
+    /// привязывается к новому снимку. Исчезнувший профиль снимает выбор с
+    /// явной причиной `profile_removed`. Выбор в другом источнике новый снимок
+    /// не затрагивает.
+    async fn page_keeping_selection(
+        &mut self,
+        target: Option<crate::startup_policy::Target>,
+        source: i64,
+    ) -> SourceResult<()> {
+        use crate::startup_policy::ProfileKind;
+        self.page().await?;
+        let Some(target) = target
+            .filter(|target| target.source_id == source && self.state.source_id == Some(source))
+        else {
+            return Ok(());
+        };
+        if self.selected_target().as_ref() == Some(&target) {
+            return Ok(());
+        }
+        let found = match target.kind {
+            ProfileKind::Server => match self
+                .service()
+                .select_profile(target.profile_id, self.state.revision)
+                .await
+            {
+                Ok(profile)
+                    if profile.profile.source_id == source
+                        && profile.snapshot_revision == self.state.revision =>
+                {
+                    self.clear_selection();
+                    self.state.selected_kind = Some("server");
+                    self.state.selected_profile = Some(target.profile_id);
+                    self.state.selected_name = Some(profile.profile.name.clone());
+                    self.selected = Some(profile);
+                    true
+                }
+                Ok(_)
+                | Err(
+                    SubscriptionError::NotFound
+                    | SubscriptionError::Repository(yonik_linux::RepositoryError::NotFound),
+                ) => false,
+                Err(error) => return Err(SourceFailure::selection(error)),
+            },
+            ProfileKind::FullProfile => self.reselect_full_profile(target.profile_id).await?,
+        };
+        if !found {
+            self.clear_selection();
+            self.selection_removed = true;
+        }
+        Ok(())
+    }
+    /// Полный профиль выбирается только через страницу каталога: просматриваются
+    /// все страницы без фильтров, затем восстанавливается вид пользователя.
+    /// Тот же снимок при восстановлении вида выбор не сбрасывает.
+    async fn reselect_full_profile(&mut self, id: i64) -> SourceResult<bool> {
+        let view = (
+            std::mem::take(&mut self.state.search),
+            std::mem::replace(&mut self.state.favorites_only, false),
+            std::mem::replace(&mut self.state.offset, 0),
+        );
+        let mut found = false;
+        let mut result = self.page().await;
+        while result.is_ok() {
+            let page = self.state.catalog_page;
+            if self
+                .state
+                .profiles
+                .iter()
+                .any(|row| row.kind == "xray" && row.id == id && row.selectable)
+            {
+                result = self.select_catalog(CatalogKind::Xray, id, page).await;
+                found = result.is_ok();
+                break;
+            }
+            let next = self.state.offset + self.state.profiles.len();
+            if self.state.profiles.is_empty() || next >= self.state.total {
+                break;
+            }
+            self.state.offset = next;
+            result = self.page().await;
+        }
+        (
+            self.state.search,
+            self.state.favorites_only,
+            self.state.offset,
+        ) = view;
+        result?;
+        self.page().await?;
+        Ok(found)
     }
     async fn reload(&mut self) -> SourceResult<()> {
         self.sources().await?;
@@ -3040,8 +3217,8 @@ impl Actor {
                     .await
                     .map_err(SourceFailure::subscription)?;
                 self.persist_refresh_completion(identity, true).await?;
-                self.clear_selection();
-                self.page().await
+                self.page_keeping_selection(self.selected_target(), identity.id)
+                    .await
             }
             Command::DiscardRefresh => {
                 if let Some(pending) = self.pending.as_ref() {
@@ -3521,7 +3698,11 @@ impl Actor {
         let outcome = match result.map_err(SourceFailure::subscription) {
             Err(error) => Err(error),
             Ok(result) => match result {
-                RefreshResult::NotModified => self.page().await,
+                // 304 тоже записывает новую ревизию снимка с прежними профилями.
+                RefreshResult::NotModified => {
+                    self.page_keeping_selection(self.selected_target(), identity.id)
+                        .await
+                }
                 RefreshResult::Pending(pending) => {
                     let summary = pending.summary();
                     if summary.needs_review() {
@@ -3537,8 +3718,8 @@ impl Actor {
                             )
                             .await
                             .map_err(SourceFailure::subscription)?;
-                        self.clear_selection();
-                        self.page().await
+                        self.page_keeping_selection(self.selected_target(), identity.id)
+                            .await
                     }
                 }
             },
@@ -3695,6 +3876,7 @@ mod settings_tests {
             selected_native_token: None,
             catalog_selections: Vec::new(),
             catalog_coordinates: None,
+            selection_removed: false,
             pending: None,
             network: None,
         };
@@ -4395,6 +4577,7 @@ async fn run(
     };
     config.startup_observer.emit(StartupPhase::Preferences);
     let (preferences_store, preferences, warning) = Store::open(&config.data_dir);
+    let preferences_found = preferences_store.found_on_open();
     state.language = preferences.language.clone();
     state.preferences_warning = warning;
     state.maintenance_available = true;
@@ -4438,54 +4621,14 @@ async fn run(
         selected_native_token: None,
         catalog_selections: Vec::new(),
         catalog_coordinates: None,
+        selection_removed: false,
         pending: None,
         network: network.clone(),
     };
     if let Some(controller) = &actor.presets {
         actor.state.presets = controller.status();
     }
-    match tokio::time::timeout(
-        Duration::from_secs(5),
-        actor.routing_repository().routing_draft(),
-    )
-    .await
-    .unwrap_or(Err(yonik_linux::RepositoryError::Storage))
-    {
-        // Черновика ещё нет: значения новой установки (ADR-014). Он
-        // записывается первым изменением маршрутизации.
-        Ok(None) => {
-            actor.state.routing = crate::editor::Draft::new_install(presets::BUILTIN_SNAPSHOT);
-            actor.state.routing_preset = None;
-            actor.refresh_routing_preset();
-        }
-        Ok(Some((revision, raw))) => match std::str::from_utf8(&raw)
-            .ok()
-            .and_then(|s| crate::editor::Draft::parse(s).ok())
-        {
-            Some(draft) => {
-                actor.state.routing = draft;
-                actor.state.routing_preset = None;
-                actor.routing_revision = Some(revision);
-                actor.refresh_routing_preset();
-            }
-            None => {
-                actor.routing_revision = None;
-                actor
-                    .state
-                    .error_contexts
-                    .clear(crate::diagnostics::context::Slot::Error);
-                actor.state.error = Some("routing_storage");
-            }
-        },
-        Err(_) => {
-            actor.routing_revision = None;
-            actor
-                .state
-                .error_contexts
-                .clear(crate::diagnostics::context::Slot::Error);
-            actor.state.error = Some("routing_storage");
-        }
-    }
+    actor.restore_routing(preferences_found).await;
     actor.state.startup.custody = config.startup_custody.take();
     actor.state.startup.xdg_root = config.startup_xdg_root.clone();
     actor.state.startup.owner = tokio::time::timeout(
@@ -4522,6 +4665,9 @@ async fn run(
     // сохраняют.
     let mut disconnect_requested = false;
     let mut disconnect_unlock = false;
+    // Stop без Unlock для «Переподключиться» (`stop_keep_lock`): оставшаяся
+    // блокировка — следствие действия пользователя, а не обрыва.
+    let mut reconnect_stop = false;
     let mut system_poll = tokio::time::interval(Duration::from_secs(2));
     let mut refreshing: Option<RefreshTask> = None;
     type LocalTask = (
@@ -4716,7 +4862,7 @@ async fn run(
                     actor.state.system_busy = true;
                     actor.state.system_state = "Unknown";
                     actor.state.status = "Unknown";
-                    if let Some(flight) = &system_flight { flight.cancel.send_replace(true); }
+                    if let Some(flight) = &mut system_flight { flight.background = false; flight.cancel.send_replace(true); }
                 }
                 if let Some(job) = &preset_job { actor.state.presets.stopping = true; job.stop(); }
                 tunnel.send_replace(false);
@@ -4790,7 +4936,9 @@ async fn run(
                                 let unlocked = matches!(result, Ok(SystemState::NoManagedPolicy));
                                 if flight.connecting || (flight.mutating && !flight.unlocking && result.is_err()) { system_active = flight_may_be_active(flight.connecting, reached_helper, &result); }
                                 let mut retained_after_stop = false;
+                                let mut reconnect_lock = false;
                                 if flight.stopping {
+                                    reconnect_lock = std::mem::take(&mut reconnect_stop);
                                     system_active = !matches!(result, Ok(SystemState::NoManagedPolicy | SystemState::VerifiedRules | SystemState::RecoveryRequired));
                                     system_stop = false;
                                     retained_after_stop = stop_retained_block(&result);
@@ -4825,8 +4973,9 @@ async fn run(
                                             actor.state.disconnecting = true;
                                         } else if retained_after_stop {
                                             // Внутренняя остановка (подключение отменено сменой
-                                            // выбора или сети) сохраняет блокировку kill switch.
-                                            actor.state.network_lock_reason = Some(NETWORK_LOCK_CONNECTION_LOST);
+                                            // выбора или сети, «Переподключиться») сохраняет
+                                            // блокировку kill switch.
+                                            actor.state.network_lock_reason = Some(if reconnect_lock { NETWORK_LOCKED } else { NETWORK_LOCK_CONNECTION_LOST });
                                         }
                                     },
                                     Err(error) => {
@@ -4857,13 +5006,18 @@ async fn run(
                     actor.emit();
                 }
             }
-            _ = system_poll.tick(), if system_flight.is_none() && system_session.is_some() && !quitting => {
+            // Опрос нужен, только пока сессия может быть активна: после Stop или
+            // NoManagedPolicy состояние helper меняют лишь действия пользователя
+            // (ADR-008). Фоновый State не занимает helper для UI: при активной
+            // сессии Connect и так закрыт, а `system_busy` мигал бы каждые 2 с.
+            _ = system_poll.tick(), if system_active && system_flight.is_none() && system_session.is_some() && !quitting => {
                 if system_session.as_ref().is_some_and(|session| session.snapshot() == SystemState::Unknown) {
                     record_system(&mut actor.state, SystemState::Unknown); actor.emit();
                 }
                 let generation = control.generation.load(Ordering::SeqCst);
-                system_flight = Some(Flight::start(system_session.take(), Operation::State, system_revision(&actor), generation, actor.event_log.clone()));
-                actor.state.system_busy = true; actor.emit();
+                let mut flight = Flight::start(system_session.take(), Operation::State, system_revision(&actor), generation, actor.event_log.clone());
+                flight.background = true;
+                system_flight = Some(flight);
             }
             _ = &mut provider => {},
             changed = system_policy.changed(), if provider_enabled => {
@@ -4885,9 +5039,15 @@ async fn run(
                 match event {
                     Ok(Some(yonik_linux::SubscriptionScheduleEvent::Review { id })) => {
                         scheduled.review = Some(id);
-                        actor.state.source_id = Some(id);
-                        actor.state.offset = 0;
-                        actor.clear_selection();
+                        // Плановое обновление идёт в фоне и выбор пользователя не
+                        // трогает: отчёт хранится в `scheduled.review`, а не в
+                        // просматриваемом источнике. Источник отчёта показывается,
+                        // только если окно открыто и сервер не выбран.
+                        if scheduled.visible && actor.selected_target().is_none() && actor.state.source_id != Some(id) {
+                            actor.state.source_id = Some(id);
+                            actor.state.offset = 0;
+                            actor.clear_selection();
+                        }
                         if let Err(error) = actor.reload().await { actor.state.command_error(true, error.key()); }
                         if let Some(pending) = scheduled.runtime.review(id) {
                             match pending_dto(pending, 0) {
@@ -4895,6 +5055,12 @@ async fn run(
                                 Err(error) => actor.state.command_error(true, error.key()),
                             }
                         }
+                    }
+                    // 304 записал новую ревизию снимка: просматриваемый каталог
+                    // перечитывается сразу, выбор привязывается к ней же.
+                    Ok(Some(yonik_linux::SubscriptionScheduleEvent::NotModified { id })) if actor.state.source_id == Some(id) => {
+                        let target = actor.selected_target();
+                        if let Err(error) = actor.page_keeping_selection(target, id).await { actor.state.command_error(true, error.key()); }
                     }
                     Ok(Some(yonik_linux::SubscriptionScheduleEvent::Failed { error, .. })) => actor.state.schedule_error(desktop_schedule::ScheduleFailure::service(error), Some(scheduled.generation)),
                     Ok(_) => {},
@@ -4935,7 +5101,9 @@ async fn run(
             }
             _ = network_changed(&mut network) => {
                 actor.state.system_tun_available = false;
-                if let Some(flight) = system_flight.as_ref().filter(|f| f.connecting) {
+                // После отправки Apply сеть меняет сам helper; итог подключения
+                // он сверяет сам, а активную сессию дальше проверяет опрос State.
+                if let Some(flight) = system_flight.as_ref().filter(|f| f.cancels_on_network_change()) {
                     flight.cancel.send_replace(true);
                     system_stop = true;
                 }
@@ -5351,7 +5519,7 @@ async fn run(
                             match actor.native_connect_preflight(&Command::Connect, &control, envelope.generation, false).await {
                                 Err(error) => Err(error),
                                 Ok(intent) => {
-                                    if yonik_linux::full_profile_preflight(yonik_linux::FullProfileMode::System).is_err() { Err(DesktopError("profile_unavailable").into()) }
+                                    if yonik_linux::full_profile_preflight(yonik_linux::FullProfileMode::System).is_err() { Err(DesktopError("full_profile_unsupported").into()) }
                                     else if envelope.generation != control.generation.load(Ordering::SeqCst) { Err(DesktopError("cancelled").into()) }
                                     else {
                                         let mut selection = [0; 32];
@@ -5416,8 +5584,11 @@ async fn run(
                         let approve = matches!(envelope.command, Command::ApproveRefresh);
                         let id = scheduled.review.take().expect("review guard");
                         actor.state.pending = None;
+                        let target = actor.selected_target();
                         match scheduled.runtime.finish_review(actor.service(), id, approve, || origin.elapsed()).await {
-                            Ok(_) => { actor.clear_selection(); actor.page().await }
+                            // Отброшенный отчёт ничего не записал: выбор остаётся.
+                            Ok(_) if !approve => actor.page().await,
+                            Ok(_) => actor.page_keeping_selection(target, id).await,
                             Err(error) => Err(SourceFailure::subscription(error)),
                         }
                     }
@@ -5531,6 +5702,11 @@ async fn run(
                             Err(error) => Err(error),
                         } }
                     }
+                    // Ручная проверка состояния присоединяется к уже идущему фоновому State.
+                    Command::SystemState if system_flight.as_ref().is_some_and(|flight| flight.background) => {
+                        if let Some(flight) = system_flight.as_mut() { flight.background = false; }
+                        actor.state.status = "Unknown"; Ok(())
+                    }
                     Command::SystemState | Command::SystemUnlock => {
                         if system_flight.is_some() || (system_active && matches!(envelope.command, Command::SystemUnlock)) { Err(DesktopError("busy").into()) }
                         else {
@@ -5539,12 +5715,29 @@ async fn run(
                             actor.state.status = "Unknown"; Ok(())
                         }
                     }
+                    // Остановка или Unlock уже идут: второй Stop не нужен.
+                    Command::StopKeepLock if system_flight.as_ref().is_some_and(|flight| flight.stopping || flight.unlocking) || system_stop => Err(DesktopError("busy").into()),
+                    Command::StopKeepLock => {
+                        // Подключение в полёте отменяется так же, как сменой выбора;
+                        // State (фоновый или ручной) дожидается своего итога.
+                        if let Some(flight) = system_flight.as_ref().filter(|flight| flight.connecting) { flight.cancel.send_replace(true); }
+                        if system_active || system_flight.as_ref().is_some_and(|flight| flight.mutating) {
+                            system_stop = true;
+                            reconnect_stop = true;
+                            actor.state.system_busy = true;
+                            actor.state.system_state = "Unknown";
+                            actor.state.status = "Unknown";
+                        }
+                        Ok(())
+                    }
                     Command::Connect if actor.routing_revision.is_none() => Err(DesktopError("routing_storage").into()),
                     command @ (Command::Connect | Command::RoutingApply { .. }) => {
                         let request_id = if let Command::RoutingApply { request_id, .. } = &command { Some(*request_id) } else { None };
                         if let Err(error) = actor.check_routing_apply(&command).await { Err(error.into()) }
                         else if let Some(blocker) = actor.connect_blocker() { Err(DesktopError(blocker.key()).into()) }
-                        else if actor.state.can_stop || (request_id.is_some() && actor.state.system_recovery_pending) || system_flight.is_some() || refreshing.is_some() || system_stop { Err(DesktopError("busy").into()) }
+                        // Блокировка сети после `stop_keep_lock` не превращается в «занято», как и
+                        // для Connect: допустимость решает helper (ADR-018).
+                        else if actor.state.can_stop || system_flight.is_some() || refreshing.is_some() || system_stop { Err(DesktopError("busy").into()) }
                         else if actor.pending.is_some() || scheduled.review.is_some() { Err(DesktopError("review_required").into()) }
                         else if let Err(error) = actor.refresh_full_profile_server(&control, envelope.generation).await { Err(error) }
                         else if let Some(profile) = actor.selected.as_ref() {
@@ -5614,7 +5807,7 @@ async fn run(
                     }
                 }
 
-                actor.state.system_busy = system_flight.is_some();
+                actor.state.system_busy = system_flight.as_ref().is_some_and(|flight| !flight.background);
                 actor.emit();
             }
         }
@@ -5679,6 +5872,7 @@ async fn run(
             // Остановки не будет (например, подключение отменено до клиента
             // шины): намерение не переносится на следующий внутренний Stop.
             disconnect_requested = false;
+            reconnect_stop = false;
         }
         if system_stop && system_flight.is_none() {
             let generation = control.generation.load(Ordering::SeqCst);
@@ -5835,6 +6029,7 @@ mod routing_regressions {
                 selected_native_token: None,
                 catalog_selections: Vec::new(),
                 catalog_coordinates: None,
+                selection_removed: false,
                 pending: None,
                 network: None,
             },
@@ -6002,7 +6197,8 @@ mod routing_regressions {
                     .map(|_| ())
                     .expect_err("закрытый gate до effects")
                     .key(),
-                "profile_unavailable"
+                // План профиля не проходит System: повторный выбор не поможет.
+                "full_profile_unsupported"
             );
             assert_eq!(
                 actor
@@ -6064,10 +6260,46 @@ mod routing_regressions {
                 .map(|_| ())
                 .expect_err("закрытый gate профиля")
                 .key(),
-            "profile_unavailable"
+            "full_profile_unsupported"
         );
         actor.state.system_recovery_pending = false;
         actor.state.can_unlock = false;
+        // План FranceSS проходит System; без доверенного системного реестра
+        // Xray причина — отсутствующий компонент, а не «выберите заново».
+        if yonik_linux::helper::TrustedRegistry::system().is_err() {
+            let france = actor
+                .state
+                .profiles
+                .iter()
+                .find(|row| row.name == "FranceSS")
+                .expect("FranceSS")
+                .id;
+            actor
+                .source_command(Command::SelectCatalog {
+                    kind: CatalogKind::Xray,
+                    id: france,
+                    page,
+                })
+                .await
+                .expect("выбор FranceSS");
+            assert_eq!(
+                actor
+                    .native_connect_preflight(&Command::Connect, &control, 0, false)
+                    .await
+                    .map(|_| ())
+                    .expect_err("нет системного реестра")
+                    .key(),
+                "full_profile_runtime_missing"
+            );
+            actor
+                .source_command(Command::SelectCatalog {
+                    kind: CatalogKind::Xray,
+                    id,
+                    page,
+                })
+                .await
+                .expect("прежний выбор");
+        }
         let intent = actor
             .native_connect_intent(&control, 0)
             .await
@@ -6488,6 +6720,169 @@ mod routing_regressions {
         drop(lock);
         std::fs::remove_dir_all(path).expect("своя fixture");
     }
+    #[tokio::test]
+    async fn обновление_подписки_сохраняет_выбор_и_называет_исчезнувший_сервер() {
+        let (mut actor, lock, path) = fixture().await;
+        actor.presets = None;
+        actor.source_command(serde_json::from_value(serde_json::json!({"command":"add_source","name":"URI","url":"https://example.org/uri","local_exception":false,"route":"direct","hwid_enabled":false})).expect("источник")).await.expect("источник без fetch");
+        let source = actor.state.source_id.expect("источник");
+        let snapshot = |body| yonik_linux::SnapshotInput {
+            body,
+            metadata: b"{}".to_vec(),
+            validators: None,
+        };
+        actor
+            .routing_repository()
+            .commit_snapshot(source, 1, 0, snapshot(servers(&[(1, "A"), (2, "B")])))
+            .await
+            .expect("первый снимок");
+        actor.page().await.expect("страница");
+        let id = actor
+            .state
+            .profiles
+            .iter()
+            .find(|row| row.name == "B")
+            .expect("сервер B")
+            .id;
+        actor
+            .select_catalog(CatalogKind::Server, id, actor.state.catalog_page)
+            .await
+            .expect("выбор B");
+        actor.state.ready = true;
+        actor.emit();
+        assert!(actor.state.can_connect);
+        let target = actor.selected_target().expect("цель");
+
+        // Новый снимок с тем же сервером: выбор привязан к новой ревизии.
+        actor
+            .routing_repository()
+            .commit_snapshot(
+                source,
+                1,
+                1,
+                snapshot(servers(&[(3, "C"), (2, "B переименован")])),
+            )
+            .await
+            .expect("обновление");
+        actor
+            .page_keeping_selection(Some(target.clone()), source)
+            .await
+            .expect("каталог");
+        actor.emit();
+        assert_eq!(actor.selected_target(), Some(target.clone()));
+        assert_eq!(actor.state.selected_name.as_deref(), Some("B переименован"));
+        assert_eq!(
+            actor.selected.as_ref().map(|p| p.snapshot_revision),
+            Some(actor.state.revision)
+        );
+        assert!(actor.state.can_connect);
+
+        // Снимок другого источника выбор не трогает.
+        actor
+            .page_keeping_selection(Some(target.clone()), source + 100)
+            .await
+            .expect("каталог");
+        assert_eq!(actor.selected_target(), Some(target.clone()));
+
+        // Сервер исчез: выбор снят, причина названа, переход — к серверам.
+        actor
+            .routing_repository()
+            .commit_snapshot(source, 1, 2, snapshot(servers(&[(3, "C")])))
+            .await
+            .expect("сервер удалён");
+        actor
+            .page_keeping_selection(Some(target), source)
+            .await
+            .expect("каталог");
+        actor.emit();
+        assert!(actor.selected_target().is_none());
+        assert!(actor.state.selected_name.is_none());
+        assert_eq!(
+            actor.connect_blocker(),
+            Some(ConnectBlocker::ProfileRemoved)
+        );
+        assert_eq!(
+            serde_json::to_value(actor.state.connect_blocker).expect("dto"),
+            serde_json::json!({"code": "profile_removed", "target": "servers"})
+        );
+        assert!(!actor.state.can_connect);
+        // Тот же каталог без нового снимка причину сохраняет, новый выбор снимает.
+        actor.page().await.expect("каталог");
+        assert_eq!(
+            actor.connect_blocker(),
+            Some(ConnectBlocker::ProfileRemoved)
+        );
+        let other = actor.state.profiles[0].id;
+        actor
+            .select_catalog(CatalogKind::Server, other, actor.state.catalog_page)
+            .await
+            .expect("выбор C");
+        actor.emit();
+        assert!(actor.state.can_connect);
+        drop(actor);
+        drop(lock);
+        std::fs::remove_dir_all(path).expect("своя fixture");
+    }
+    #[tokio::test]
+    async fn обновление_подписки_сохраняет_выбранный_полный_профиль_и_вид_списка() {
+        use crate::startup_policy::{ProfileKind, Target};
+        let (mut actor, lock, path) = fixture().await;
+        actor.presets = None;
+        let original = include_bytes!("../../../tests/fixtures/xray-full-profile-seven.json");
+        actor.source_command(serde_json::from_value(serde_json::json!({"command":"add_source","name":"Полные профили","url":"https://example.org/native","local_exception":false,"route":"direct","hwid_enabled":false})).expect("источник")).await.expect("источник без fetch");
+        let source = actor.state.source_id.expect("источник");
+        let snapshot = || yonik_linux::SnapshotInput {
+            body: original.to_vec(),
+            metadata: b"{}".to_vec(),
+            validators: None,
+        };
+        actor
+            .routing_repository()
+            .commit_snapshot(source, 1, 0, snapshot())
+            .await
+            .expect("DATA snapshot");
+        actor.reload().await.expect("каталог");
+        let id = actor.state.profiles[3].id;
+        actor
+            .select_catalog(CatalogKind::Xray, id, actor.state.catalog_page)
+            .await
+            .expect("выбор полного профиля");
+        let target = actor.selected_target().expect("цель");
+        assert_eq!(target, Target::new(source, id, ProfileKind::FullProfile));
+        // Поиск скрыл выбранный профиль: повторный выбор его всё равно находит,
+        // а поиск пользователя остаётся.
+        actor.state.search = "нет такого профиля".into();
+        actor.page().await.expect("поиск");
+        assert!(actor.state.profiles.is_empty());
+        assert_eq!(actor.selected_target(), Some(target.clone()));
+
+        actor
+            .routing_repository()
+            .commit_snapshot(source, 1, 1, snapshot())
+            .await
+            .expect("тот же снимок с новой ревизией");
+        actor
+            .page_keeping_selection(Some(target.clone()), source)
+            .await
+            .expect("каталог");
+        assert_eq!(actor.selected_target(), Some(target));
+        assert!(actor.selected_native.is_some());
+        assert_eq!(actor.state.search, "нет такого профиля");
+        assert!(actor.state.profiles.is_empty());
+        actor.state.ready = true;
+        actor.emit();
+        assert_ne!(
+            actor.connect_blocker(),
+            Some(ConnectBlocker::ProfileRemoved)
+        );
+        assert_ne!(
+            actor.connect_blocker(),
+            Some(ConnectBlocker::ProfileUnavailable)
+        );
+        drop(actor);
+        drop(lock);
+        std::fs::remove_dir_all(path).expect("своя fixture");
+    }
     #[test]
     fn цель_записывается_только_после_успешного_запуска_туннеля() {
         // Запись цели — в ветке результата Connect без устаревания и только при
@@ -6642,6 +7037,91 @@ mod routing_regressions {
             .expect("хранилище")
             .expect("черновик");
         crate::editor::Draft::parse(std::str::from_utf8(&raw).expect("UTF-8")).expect("черновик")
+    }
+    #[tokio::test]
+    async fn обновление_без_черновика_сохраняет_прежнюю_маршрутизацию() {
+        use crate::editor::RoutingMode;
+        let (mut actor, lock, path) = fixture().await;
+        let previous = |actor: &Actor| {
+            let routing = &actor.state.routing;
+            assert_eq!(routing.effective_mode(), RoutingMode::All);
+            assert!(!routing.ru_direct_enabled() && !routing.local_vpn_direct);
+            assert_eq!(
+                routing_exclusions(routing),
+                yonik_linux::system_client::LocalExclusions {
+                    lan: true,
+                    local_vpn: false
+                }
+            );
+            // Черновик не записывается: откат читает БД как прежде.
+            assert_eq!(actor.routing_revision, Some(0));
+        };
+        // Настройки v3 прежней версии без строки routing_draft.
+        actor.restore_routing(true).await;
+        previous(&actor);
+        assert!(
+            actor
+                .routing_repository()
+                .routing_draft()
+                .await
+                .expect("хранилище")
+                .is_none()
+        );
+        // Подписка без файла настроек — тоже установка прежней версии.
+        actor
+            .routing_repository()
+            .create_source(b"fixture".to_vec())
+            .await
+            .expect("источник");
+        actor.state.routing = crate::editor::Draft::new_install(presets::BUILTIN_SNAPSHOT);
+        actor.restore_routing(false).await;
+        previous(&actor);
+        assert!(
+            actor
+                .routing_repository()
+                .routing_draft()
+                .await
+                .expect("хранилище")
+                .is_none()
+        );
+        drop(actor);
+        drop(lock);
+        std::fs::remove_dir_all(path).expect("fixture");
+    }
+    #[tokio::test]
+    async fn новая_установка_сохраняет_умолчания_при_первом_запуске() {
+        use crate::editor::RoutingMode;
+        let (mut actor, lock, path) = fixture().await;
+        let defaults = |actor: &Actor| {
+            let routing = &actor.state.routing;
+            assert_eq!(routing.effective_mode(), RoutingMode::Rules);
+            assert!(routing.effective_lan() && routing.local_vpn_direct);
+            assert_eq!(
+                routing.active_preset().map(|r| r.snapshot.as_str()),
+                Some(presets::BUILTIN_SNAPSHOT)
+            );
+        };
+        actor.restore_routing(false).await;
+        defaults(&actor);
+        assert_eq!(actor.routing_revision, Some(1));
+        let stored = stored_draft(&actor).await;
+        assert_eq!(stored.json(), actor.state.routing.json());
+        assert!(stored.mode.is_none() && stored.lan_direct.is_none());
+        // Следующий запуск после добавления подписки не принимает установку
+        // за обновление: умолчания уже сохранены.
+        actor
+            .routing_repository()
+            .create_source(b"fixture".to_vec())
+            .await
+            .expect("источник");
+        actor.state.routing = crate::editor::Draft::default();
+        actor.routing_revision = Some(0);
+        actor.restore_routing(true).await;
+        defaults(&actor);
+        assert_eq!(actor.routing_revision, Some(1));
+        drop(actor);
+        drop(lock);
+        std::fs::remove_dir_all(path).expect("fixture");
     }
     #[tokio::test]
     async fn routing_simple_сохраняет_выбор_одной_ревизией_и_проверяет_cas() {
@@ -7004,7 +7484,12 @@ mod routing_regressions {
         assert_eq!(actor.state.routing.rules.len(), 1);
         // Правило по программе поддерживается (атрибуцию проверяет helper), но
         // helper не совмещает атрибуцию с исключениями LAN и других VPN.
+        // Черновик прежней версии без выбора LAN подключается как раньше:
+        // LAN по умолчанию для него выключена.
         actor.state.routing = rule(1, serde_json::json!({"executables": ["/fixture/app"]}));
+        assert_eq!(actor.state.routing.lan_direct, None);
+        check(&mut actor, None);
+        actor.state.routing.lan_direct = Some(true);
         check(&mut actor, Some(ConnectBlocker::RoutingExclusionsAppRules));
         assert_eq!(
             serde_json::to_value(actor.state.connect_blocker).expect("dto"),
@@ -7873,7 +8358,8 @@ fn helper_cause(error: ClientError) -> Cause {
         ClientError::InvalidRequest => Cause::HelperInvalidRequest,
         ClientError::InvalidHandle => Cause::HelperInvalidHandle,
         ClientError::Stale => Cause::HelperStale,
-        ClientError::Protocol => Cause::HelperProtocol,
+        // Старый helper отверг поле нового клиента — тот же рассинхрон версий.
+        ClientError::Protocol | ClientError::Outdated => Cause::HelperProtocol,
         ClientError::Unavailable => Cause::HelperUnavailable,
     }
 }
@@ -7905,7 +8391,7 @@ fn system_error(error: ClientError) -> &'static str {
         ClientError::Busy => "busy",
         ClientError::OwnerLost => "system_owner_lost",
         ClientError::Deadline | ClientError::Timeout => "system_timeout",
-        ClientError::Protocol => "system_version_mismatch",
+        ClientError::Protocol | ClientError::Outdated => "system_version_mismatch",
         _ => "system_unavailable",
     }
 }
@@ -7963,6 +8449,35 @@ mod helper_refusal_tests {
         assert_eq!(context.code, "SYSTEM_VERSION_MISMATCH");
         assert_eq!(system_error(ClientError::Unavailable), "system_unavailable");
     }
+
+    /// Helper до исключений отвергает `exclusions` кодом `invalid_request`:
+    /// пользователь получает совет перезапустить помощник, а не проверку
+    /// службы, которая работает (ADR-017, O-16).
+    #[test]
+    fn старый_helper_отвергший_исключения_даёт_рассинхрон_версий() {
+        let context = crate::diagnostics::context::ErrorContext::new(
+            Slot::Error,
+            helper_cause(ClientError::Outdated),
+            None,
+        );
+        assert_eq!(
+            system_error(ClientError::Outdated),
+            "system_version_mismatch"
+        );
+        assert_eq!(context.message_key, system_error(ClientError::Outdated));
+        assert_eq!(context.code, "SYSTEM_VERSION_MISMATCH");
+        // Отказ Prepare ничего не установил: сессия не остаётся.
+        assert!(!flight_may_be_active(
+            true,
+            true,
+            &Err(ClientError::Outdated)
+        ));
+        // Прочие отказы запроса остаются прежними.
+        assert_eq!(
+            system_error(ClientError::InvalidRequest),
+            "system_unavailable"
+        );
+    }
 }
 
 /// Может ли после ошибки мутирующей операции остаться сессия helper. Отказы
@@ -7981,6 +8496,7 @@ fn flight_may_be_active(
         Err(ClientError::Unsupported(_)
             | ClientError::Denied
             | ClientError::InvalidRequest
+            | ClientError::Outdated
             | ClientError::Busy)
     )
 }
@@ -7998,6 +8514,60 @@ pub(crate) enum Operation {
     Stop,
     Unlock,
     State,
+}
+/// Окно, в котором смена сети отменяет подключение: только до отправки Apply.
+/// В Apply helper сам создаёт TUN, маршруты, RPDB-правила и DNS линка, а
+/// NetworkMonitor GUI не отличает эти изменения от внешних. Исходную сеть
+/// helper сверяет сам и на внешнюю смену отвечает ошибкой Apply. Окно
+/// закрывается до отправки Apply, поэтому собственные изменения helper,
+/// наблюдаемые только после неё, уже видят его закрытым.
+#[derive(Clone)]
+struct NetworkCancelWindow(Arc<AtomicBool>);
+impl NetworkCancelWindow {
+    fn new(open: bool) -> Self {
+        Self(Arc::new(AtomicBool::new(open)))
+    }
+    fn close(&self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+    fn is_open(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// Граница Apply; тест подменяет IPC фейковой сессией.
+trait ApplyStep {
+    async fn apply_step(
+        &mut self,
+        revision: ProfileRevision,
+        deadline: tokio::time::Instant,
+        cancel: Cancellation,
+    ) -> std::result::Result<SystemState, ClientError>;
+}
+impl ApplyStep for SystemSession {
+    async fn apply_step(
+        &mut self,
+        revision: ProfileRevision,
+        deadline: tokio::time::Instant,
+        cancel: Cancellation,
+    ) -> std::result::Result<SystemState, ClientError> {
+        self.apply(revision, deadline, cancel).await
+    }
+}
+
+/// Apply после успешного Prepare. Окно отмены по сети закрывается до
+/// отправки Apply; после ошибки Prepare Apply не отправляется.
+async fn apply_after_prepare(
+    session: &mut impl ApplyStep,
+    prepared: std::result::Result<(), ClientError>,
+    window: &NetworkCancelWindow,
+    revision: ProfileRevision,
+    deadline: tokio::time::Instant,
+    cancel: Cancellation,
+) -> std::result::Result<SystemState, ClientError> {
+    prepared?;
+    window.close();
+    session.apply_step(revision, deadline, cancel).await
 }
 pub(crate) struct Flight {
     pub cancel: tokio::sync::watch::Sender<bool>,
@@ -8020,8 +8590,15 @@ pub(crate) struct Flight {
     /// Профиль подключения; после успешного запуска туннеля становится целью
     /// автоподключения (ADR-016).
     pub autoconnect_target: Option<crate::startup_policy::Target>,
+    network_cancel: NetworkCancelWindow,
+    /// Фоновый опрос State: не показывается как занятый helper (`system_busy`).
+    pub background: bool,
 }
 impl Flight {
+    /// Отменять ли этот Flight по событию NetworkMonitor.
+    pub fn cancels_on_network_change(&self) -> bool {
+        self.connecting && self.network_cancel.is_open()
+    }
     pub fn start(
         session: Option<SystemSession>,
         operation: Operation,
@@ -8040,6 +8617,8 @@ impl Flight {
         let stopping = matches!(operation, Operation::Stop);
         let unlocking = matches!(operation, Operation::Unlock);
         let mutating = !matches!(operation, Operation::State);
+        let network_cancel = NetworkCancelWindow::new(connecting);
+        let apply_window = network_cancel.clone();
         let (cancel, cancellation) = Cancellation::new();
         let task = tokio::spawn(async move {
             if matches!(&operation, Operation::FullProfile(request) if yonik_linux::full_profile_request_preflight(yonik_linux::FullProfileMode::System, request).is_err())
@@ -8065,18 +8644,23 @@ impl Flight {
             session.revise(revision);
             let result = match operation {
                 Operation::FullProfile(request) => {
-                    match session
+                    let prepared = session
                         .prepare_full_profile(revision, &request, deadline, cancellation.clone())
-                        .await
-                    {
-                        Ok(()) => session.apply(revision, deadline, cancellation).await,
-                        Err(error) => Err(error),
-                    }
+                        .await;
+                    apply_after_prepare(
+                        &mut session,
+                        prepared,
+                        &apply_window,
+                        revision,
+                        deadline,
+                        cancellation,
+                    )
+                    .await
                 }
                 // Флаг `system_tun` из Capabilities здесь не проверяется:
                 // допустимость политики без атрибуции решает helper.
                 Operation::PolicyConnect(server, engine, policy, exclusions, _) => {
-                    match session
+                    let prepared = session
                         .prepare_policy(
                             revision,
                             &server,
@@ -8086,11 +8670,16 @@ impl Flight {
                             deadline,
                             cancellation.clone(),
                         )
-                        .await
-                    {
-                        Ok(()) => session.apply(revision, deadline, cancellation).await,
-                        Err(error) => Err(error),
-                    }
+                        .await;
+                    apply_after_prepare(
+                        &mut session,
+                        prepared,
+                        &apply_window,
+                        revision,
+                        deadline,
+                        cancellation,
+                    )
+                    .await
                 }
                 Operation::Stop => session.stop(deadline, cancellation).await,
                 Operation::Unlock => session.unlock(deadline, cancellation).await,
@@ -8112,7 +8701,106 @@ impl Flight {
             disconnecting: false,
             mutating,
             autoconnect_target: None,
+            network_cancel,
+            background: false,
         }
+    }
+}
+
+#[cfg(test)]
+mod network_cancel_tests {
+    use super::*;
+
+    /// Сессия без IPC: запоминает, было ли окно открыто в момент Apply.
+    struct RecordingApply<'a> {
+        window: &'a NetworkCancelWindow,
+        open_at_apply: Option<bool>,
+    }
+    impl ApplyStep for RecordingApply<'_> {
+        async fn apply_step(
+            &mut self,
+            _revision: ProfileRevision,
+            _deadline: tokio::time::Instant,
+            _cancel: Cancellation,
+        ) -> std::result::Result<SystemState, ClientError> {
+            self.open_at_apply = Some(self.window.is_open());
+            Ok(SystemState::TunnelStarting)
+        }
+    }
+
+    fn flight(connecting: bool, window: NetworkCancelWindow) -> Flight {
+        Flight {
+            cancel: watch::channel(false).0,
+            task: tokio::spawn(async { (None, Ok(SystemState::Unknown)) }),
+            generation: 0,
+            revision: ProfileRevision {
+                source: 0,
+                profile: 0,
+                generation: 0,
+            },
+            routing_revision: None,
+            request_id: None,
+            source_generation: None,
+            connecting,
+            stopping: false,
+            mutating: connecting,
+            unlocking: false,
+            disconnecting: false,
+            autoconnect_target: None,
+            network_cancel: window,
+            background: !connecting,
+        }
+    }
+
+    /// Собственные TUN, маршруты, RPDB и DNS линка helper создаёт в Apply:
+    /// событие NetworkMonitor после отправки Apply не отменяет подключение.
+    #[tokio::test]
+    async fn смена_сети_отменяет_подключение_только_до_apply() {
+        let revision = ProfileRevision {
+            source: 1,
+            profile: 1,
+            generation: 1,
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let window = NetworkCancelWindow::new(true);
+        let connect = flight(true, window.clone());
+        assert!(connect.cancels_on_network_change(), "Prepare ещё идёт");
+        let mut session = RecordingApply {
+            window: &window,
+            open_at_apply: None,
+        };
+        let (_keep, cancel) = Cancellation::new();
+        let state = apply_after_prepare(&mut session, Ok(()), &window, revision, deadline, cancel)
+            .await
+            .expect("Apply");
+        assert_eq!(state, SystemState::TunnelStarting);
+        assert_eq!(session.open_at_apply, Some(false), "окно закрыто до Apply");
+        assert!(!connect.cancels_on_network_change());
+
+        // Ошибка Prepare: Apply не отправляется, отмена по сети остаётся.
+        let window = NetworkCancelWindow::new(true);
+        let mut session = RecordingApply {
+            window: &window,
+            open_at_apply: None,
+        };
+        let (_keep, cancel) = Cancellation::new();
+        assert_eq!(
+            apply_after_prepare(
+                &mut session,
+                Err(ClientError::Busy),
+                &window,
+                revision,
+                deadline,
+                cancel
+            )
+            .await,
+            Err(ClientError::Busy)
+        );
+        assert_eq!(session.open_at_apply, None);
+        assert!(window.is_open());
+
+        // Фоновый State по сети не отменяется.
+        assert!(!flight(false, NetworkCancelWindow::new(false)).cancels_on_network_change());
     }
 }
 
@@ -8137,6 +8825,7 @@ mod system_recovery_tests {
             ClientError::Unsupported(None),
             ClientError::Denied,
             ClientError::InvalidRequest,
+            ClientError::Outdated,
             ClientError::Busy,
         ] {
             assert!(!flight_may_be_active(true, true, &Err(refusal)));
