@@ -117,6 +117,8 @@ const TUNNEL_DNS_CONFLICTING_TAGS: [&str; 4] = [
 ];
 /// Типы записей A и AAAA (RFC 1035, RFC 3596) в формате списка Xray.
 const XRAY_ADDRESS_QUERY_TYPES: &str = "1,28";
+/// Имя sniffer и протокола DNS в правилах sing-box.
+const SING_BOX_DNS_PROTOCOL: &str = "dns";
 
 /// DNS приложений внутри системного TUN: встроенные публичные резолверы,
 /// запросы к ним идут по TCP через proxy (работает и при прокси без UDP),
@@ -192,6 +194,11 @@ impl TunnelDnsParts {
             // при ipv4_only отвечает пустым ответом. Неявного перехода на
             // следующий сервер у sing-box нет, поэтому задан только основной
             // резолвер; продуктовое ядро — Xray.
+            //
+            // Перехватывается только распознанный sniffing DNS-запрос: иной
+            // трафик на порт 53 (VPN с endpoint на :53) DNS-модуль сбросил
+            // бы, а так он идёт по политике. Xray DNS не распознаёт, у него
+            // перехват по порту (ограничение описано в networking.md).
             Engine::SingBox => Self {
                 dns: json!({
                     "servers": [{"type":"tcp","tag":TUNNEL_DNS_TAG,"server":primary.ip().to_string(),
@@ -201,7 +208,10 @@ impl TunnelDnsParts {
                 }),
                 outbound: None,
                 rules: vec![
-                    json!({"inbound":["system-tun"],"port":[DNS_PORT],"action":"hijack-dns"}),
+                    json!({"inbound":["system-tun"],"port":[DNS_PORT],"action":"sniff",
+                        "sniffer":[SING_BOX_DNS_PROTOCOL]}),
+                    json!({"inbound":["system-tun"],"port":[DNS_PORT],
+                        "protocol":[SING_BOX_DNS_PROTOCOL],"action":"hijack-dns"}),
                 ],
             },
         }
@@ -223,6 +233,11 @@ impl CompiledConfig {
     /// входа system-tun уходит в DNS-модуль ядра, а тот обращается к
     /// встроенным резолверам по TCP через proxy. Хост (`resolv.conf`,
     /// resolved) не меняется, поэтому способ не зависит от менеджера DNS.
+    ///
+    /// sing-box перехватывает только то, что sniffing распознал как DNS;
+    /// остальной трафик на порт 53 идёт по политике. Xray DNS не
+    /// распознаёт: весь порт 53 с system-tun уходит в `dns-out`, а
+    /// не-DNS полезная нагрузка (VPN с endpoint на :53) там сбрасывается.
     ///
     /// Правила перехвата встают ниже служебных правил (probe, guard, sniff)
     /// и Block приватных сетей и зон политики, но выше LAN Direct, правил

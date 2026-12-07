@@ -675,8 +675,24 @@ fn hijack_rule(engine: Engine) -> serde_json::Value {
     match engine {
         Engine::Xray => serde_json::json!({"type":"field","inboundTag":["system-tun"],"port":"53",
             "network":"tcp,udp","outboundTag":"dns-out"}),
+        Engine::SingBox => serde_json::json!({"inbound":["system-tun"],"port":[53],
+            "protocol":["dns"],"action":"hijack-dns"}),
+    }
+}
+
+/// sing-box: sniffing DNS на порту 53 непосредственно перед перехватом.
+fn sing_box_dns_sniff_rule() -> serde_json::Value {
+    serde_json::json!({"inbound":["system-tun"],"port":[53],"action":"sniff","sniffer":["dns"]})
+}
+
+/// Индекс первого из правил, которые вставляет `with_tunnel_dns`, и их число.
+fn tunnel_dns_block(engine: Engine, rules: &[serde_json::Value]) -> (usize, usize) {
+    let hijack = hijack_position(engine, rules);
+    match engine {
+        Engine::Xray => (hijack, 2),
         Engine::SingBox => {
-            serde_json::json!({"inbound":["system-tun"],"port":[53],"action":"hijack-dns"})
+            assert_eq!(rules[hijack - 1], sing_box_dns_sniff_rule());
+            (hijack - 1, 2)
         }
     }
 }
@@ -774,9 +790,10 @@ fn tunnel_dns_intercepts_below_private_blocks_and_above_lan_and_policy() {
             );
             let rules = routing_rules(engine, &config);
             let hijack = hijack_position(engine, &rules);
+            let (start, inserted) = tunnel_dns_block(engine, &rules);
             // Выше перехвата — только служебные правила и Block приватных
             // сетей: запрос к resolver отключённого VPN блокируется.
-            for rule in &rules[..hijack] {
+            for rule in &rules[..start] {
                 assert!(
                     is_service_rule(engine, rule)
                         || is_block(engine, rule)
@@ -789,15 +806,11 @@ fn tunnel_dns_intercepts_below_private_blocks_and_above_lan_and_policy() {
             }
             for private in &policy.private_networks {
                 let index = cidr_position(engine, &rules, &private.network.to_string());
-                assert!(index < hijack, "{name} {engine:?}");
+                assert!(index < start, "{name} {engine:?}");
             }
-            let hijack_rules = match engine {
-                Engine::Xray => 2,
-                Engine::SingBox => 1,
-            };
             // Ниже перехвата — LAN, все правила пользователя и пресета и
             // действие по умолчанию, ни одного служебного или приватного.
-            let below = &rules[hijack + hijack_rules..];
+            let below = &rules[start + inserted..];
             assert_eq!(
                 below.len(),
                 usize::from(!policy.lan.is_empty())
@@ -863,6 +876,46 @@ fn tunnel_dns_intercepts_below_private_blocks_and_above_lan_and_policy() {
     }
 }
 
+/// Не-DNS трафик на порт 53 (WireGuard/OpenVPN с endpoint на :53): sing-box
+/// перехватывает только распознанный sniffing DNS, остальное идёт по
+/// политике. У Xray нет DNS sniffer, перехват по порту, и такой трафик
+/// сбрасывает `dns-out`; ограничение описано в docs/specs/networking.md.
+#[test]
+fn tunnel_dns_leaves_non_dns_port_53_to_policy_only_on_sing_box() {
+    for (name, policy) in tunnel_dns_policies() {
+        for engine in [Engine::Xray, Engine::SingBox] {
+            let rules = routing_rules(
+                engine,
+                &value(
+                    compile_tunnel_policy(engine, &policy)
+                        .with_tunnel_dns(&TunnelDns::builtin())
+                        .unwrap(),
+                ),
+            );
+            let (start, _) = tunnel_dns_block(engine, &rules);
+            match engine {
+                Engine::SingBox => {
+                    // Единственный hijack-dns требует распознанный DNS, а
+                    // sniffer DNS стоит до него; без совпадения запрос идёт
+                    // дальше по правилам политики.
+                    let hijacks: Vec<_> = rules
+                        .iter()
+                        .filter(|rule| rule["action"] == "hijack-dns")
+                        .collect();
+                    assert_eq!(hijacks, [&hijack_rule(engine)], "{name}");
+                    assert_eq!(hijacks[0]["protocol"], serde_json::json!(["dns"]));
+                    assert_eq!(rules[start], sing_box_dns_sniff_rule(), "{name}");
+                }
+                Engine::Xray => {
+                    // Перехват по порту без условия протокола.
+                    assert!(rules[start].get("protocol").is_none(), "{name}");
+                    assert_eq!(rules[start]["port"], "53", "{name}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn tunnel_dns_keeps_private_block_first_and_lan_and_policy_below() {
     let policy = vpn_lan_policy();
@@ -873,14 +926,15 @@ fn tunnel_dns_keeps_private_block_first_and_lan_and_policy_below() {
                 .unwrap(),
         );
         let rules = routing_rules(engine, &config);
-        let hijack = hijack_position(engine, &rules);
+        let (start, inserted) = tunnel_dns_block(engine, &rules);
         let private = cidr_position(engine, &rules, VPN_NETWORK);
         assert!(is_block(engine, &rules[private]));
         let lan = cidr_position(engine, &rules, LAN_NETWORK);
         assert!(is_direct_or_block(engine, &rules[lan]) && !is_block(engine, &rules[lan]));
         let order = [
             private,
-            hijack,
+            start,
+            start + inserted - 1,
             lan,
             cidr_position(engine, &rules, USER_DIRECT),
             cidr_position(engine, &rules, USER_BLOCK),
@@ -894,14 +948,7 @@ fn tunnel_dns_keeps_private_block_first_and_lan_and_policy_below() {
         );
         // Перехват не меняет порядок остальных правил.
         let mut expected = routing_rules(engine, &value(compile_tunnel_policy(engine, &policy)));
-        let inserted = match engine {
-            Engine::Xray => 2,
-            Engine::SingBox => 1,
-        };
-        expected.splice(
-            hijack..hijack,
-            rules[hijack..hijack + inserted].iter().cloned(),
-        );
+        expected.splice(start..start, rules[start..start + inserted].iter().cloned());
         assert_eq!(rules, expected, "{engine:?}");
     }
 }
@@ -989,13 +1036,10 @@ fn tunnel_dns_without_policy_creates_routing() {
             .unwrap(),
         );
         let rules = routing_rules(engine, &config);
-        assert_eq!(rules[0], hijack_rule(engine));
-        match engine {
-            Engine::Xray => assert_eq!(rules.len(), 2),
-            Engine::SingBox => {
-                assert_eq!(rules.len(), 1);
-                assert_eq!(config["route"]["final"], "proxy");
-            }
+        assert_eq!(tunnel_dns_block(engine, &rules), (0, 2));
+        assert_eq!(rules.len(), 2);
+        if engine == Engine::SingBox {
+            assert_eq!(config["route"]["final"], "proxy");
         }
     }
 }
