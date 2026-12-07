@@ -23,7 +23,11 @@ UID, пути, ifindex, argv, policy JSON и сетевые команды кл�
   снимает только собственные подтверждённые правила через durable intent.
 - `State`: `{version:1}` сверяет фактические правила с журналом владельца.
 - `Capabilities`: `{version:1}` сообщает `public_protection:true`,
-  `system_tun:false`, `allow_lan:false`.
+  `system_tun`, `allow_lan:false`. `system_tun` — legacy-флаг: `true` только у
+  standalone helper (OpenRC/runit), под systemd `false`. Клиент не отказывает по
+  нему сам: политику без атрибуции он отправляет в Prepare, и допустимость решает
+  helper. Для политики с атрибуцией клиент дополнительно спрашивает
+  `NativePrepareEligibilityV1` и при отказе показывает `attribution_unavailable`.
 
 ### Ошибки и причина отказа
 
@@ -134,8 +138,12 @@ RuntimeDirectory сохраняется и после Stop: иначе journal �
 
 Prepare принимает отдельный mode `system_profile_policy`: обязательные `version=1`,
 `mode`, `engine`, `kill_switch`, `server`, `policy`. Legacy `system_profile`
-сохраняет пять полей и прежнюю компиляцию. Новый метод SystemClient —
-`prepare_profile_policy`; GUI пока использует legacy метод.
+сохраняет пять полей. Новый метод SystemClient — `prepare_profile_policy`;
+GUI подключает System через inline-политику (`prepare_inline_policy`).
+
+Без Fake DNS и вне пути bundle helper добавляет в конфиг обоих режимов перехват
+DNS приложений ядром: порт 53 с входа TUN уходит к встроенным резолверам
+`1.1.1.1`/`8.8.8.8` по TCP через прокси (см. [networking](networking.md), §4).
 
 `policy` — закрытый объект: `version=1`, `default_action`, `user_rules`,
 `preset_rules`, `lan`, `private_networks`, `private_domains`. Правило — закрытый
