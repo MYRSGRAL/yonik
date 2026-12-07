@@ -621,19 +621,32 @@ mod tests {
     use std::{
         fs::OpenOptions,
         os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt, symlink},
-        sync::atomic::{AtomicU64, Ordering},
+        sync::{
+            Mutex, MutexGuard, PoisonError,
+            atomic::{AtomicU64, Ordering},
+        },
     };
 
     static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
+    /// Ограда предков сравнивает `nlink` каталогов, а создание и удаление
+    /// fixture-каталога меняет `nlink` общего temp_dir. Параллельные fixture
+    /// давали ложный `NetworkChanged`, поэтому они работают по одной.
+    /// Каталоги других модулей в temp_dir при параллельном `--lib`
+    /// по-прежнему могут совпасть по времени; CI запускает тесты в один поток.
+    static FIXTURE_SERIAL: Mutex<()> = Mutex::new(());
 
-    struct FixtureDirectory(PathBuf);
+    struct FixtureDirectory(PathBuf, Option<MutexGuard<'static, ()>>);
     impl FixtureDirectory {
         fn new() -> Self {
+            // Упавший fixture-тест не должен ронять остальные через poison.
+            let serial = FIXTURE_SERIAL
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             let nonce = NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed);
             let path =
                 std::env::temp_dir().join(format!("yonik-plain-{}-{nonce}", std::process::id()));
             fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
-            Self(path)
+            Self(path, Some(serial))
         }
 
         fn file(&self, contents: &[u8]) -> PathBuf {
@@ -645,6 +658,8 @@ mod tests {
     impl Drop for FixtureDirectory {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.0).unwrap();
+            // Следующая fixture создаётся только после удаления этой.
+            drop(self.1.take());
         }
     }
 
