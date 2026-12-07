@@ -132,9 +132,11 @@ otherwise the error says "This source updates only through the VPN. Connect
 first." While connected, such a request follows your routing rules: Russian
 sites and the local network directly, other-VPN exclusions and application
 rules can still send it directly, bypassing the proxy. The DNS setting for updates through the proxy is gone.
-Scheduled refresh requires confirmed power/network/visibility conditions;
-unknown conditions block background work (fail closed). Do not rely on refresh
-while hidden; refresh manually in the open GUI when needed.
+Subscriptions refresh automatically every 24 hours, including in the
+background while the window is hidden; there is no interval or background
+switch. Scheduled refresh requires confirmed power and network conditions: on a
+metered or unknown network and in power saving mode it is deferred (fail
+closed). You can refresh a subscription manually at any time.
 
 ## Status, settings and exit
 
@@ -144,7 +146,9 @@ and verified its rules; internet access is not checked separately. TCP in
 
 Language, login startup and the autoconnect target persist in preferences.
 Preserve the original preferences file on read/write errors and resolve
-permissions/access instead of deleting it.
+permissions/access instead of deleting it. This version switches preferences to
+format 4 on the first settings change; the previous version cannot read such a
+file and starts with default settings without changing it.
 
 **Routing.** The “Routing: …” line on the main screen shows the mode and opens the
 section. **Rule-based** sends Russian sites and services direct (built-in list),
@@ -175,13 +179,15 @@ traffic. The first transport-draft save requires a verified current encrypted ba
 the database to format5; older readers refuse it. Keep a matching backup before
 using an older binary.
 
-In **Settings → Startup and updates**, login startup and autoconnect are separate
-options, both off by default. Confirm the current saved profile and routing
-revision with **Confirm current target**. Saving does not connect. A target
-confirmed by an earlier version for the local proxy does not connect through
-TUN automatically: confirm the target again. A changed
-target or unavailable key blocks the startup attempt; no other profile is selected
-and the keyring is not unlocked automatically. Stop cancels a pending attempt.
+In **Settings → Startup**, start at login and autoconnect are separate
+switches, both off by default. Saving does not connect. Autoconnect connects to
+the server you last connected to successfully: the app remembers it on its own,
+nothing needs confirming. A subscription refresh that keeps this server does not
+reset it. If the server disappears from the subscription, autoconnect does not
+pick another one: the main screen shows the reason, and your next manual
+connection becomes the new target. A target saved by an earlier version for the
+local proxy is not carried over: connect manually once. An unavailable key
+blocks the startup attempt; the keyring is not unlocked automatically. Stop cancels a pending attempt.
 Login startup manages only the user XDG `autostart/yonik.desktop` entry and uses
 `/usr/bin/yonik-desktop --start-hidden`; the menu-entry installer does not place a
 binary there. Normal launches stay visible; hidden launch requires a registered
