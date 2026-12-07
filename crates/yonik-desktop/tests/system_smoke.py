@@ -55,7 +55,10 @@ def fixture(address: str, scenario: str, log: Path) -> None:
         def Prepare(self, request: str, ok: object, error: object) -> None:
             record("Prepare")
             value = json.loads(request)
-            assert set(value) == {"version", "mode", "engine", "kill_switch", "server", "policy"}
+            assert set(value) == {"version", "mode", "engine", "kill_switch", "server", "policy", "exclusions"}
+            # Новая установка: исключения LAN и других VPN включены, GUI
+            # передаёт только намерение, префиксы вычисляет helper.
+            assert value["exclusions"] == {"lan": True, "local_vpn": True}
             assert value["mode"] == "system_profile_policy"
             assert value["policy"]["version"] == 1
             assert value["policy"]["default_action"] == ("block" if scenario == "policy" else "proxy")

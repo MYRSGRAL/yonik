@@ -76,7 +76,18 @@ impl Server {
             assert!(value["kill_switch"].is_boolean());
             yonik_import::ServerIntent::parse_json(&value["server"].to_string()).unwrap();
         } else if value["mode"] == "system_profile_policy" {
-            assert_eq!(value.as_object().unwrap().len(), 6);
+            // Исключения — необязательное поле: без включённых оно не уходит.
+            let exclusions = value.get("exclusions");
+            assert_eq!(
+                value.as_object().unwrap().len(),
+                6 + usize::from(exclusions.is_some())
+            );
+            if let Some(exclusions) = exclusions {
+                assert_eq!(
+                    exclusions,
+                    &serde_json::json!({"lan": true, "local_vpn": false})
+                );
+            }
             let policy =
                 yonik_engine::policy_wire::SystemPolicy::parse(&value["policy"].to_string())
                     .unwrap();
@@ -545,6 +556,7 @@ mod system_session;
 async fn adapter_gate_revision_and_unknown_cleanup() {
     use system_session::{ProfileRevision, SystemSession};
     use yonik_engine::policy_wire::SystemPolicy;
+    use yonik_linux::system_client::LocalExclusions;
     use yonik_linux::system_client::UnsupportedReason;
     use yonik_linux::system_policy::InlinePolicy;
     let policy = |executables: &str| {
@@ -602,6 +614,7 @@ async fn adapter_gate_revision_and_unknown_cleanup() {
                     &intent,
                     yonik_engine::Engine::Xray,
                     &plain,
+                    LocalExclusions::default(),
                     deadline(),
                     cancel.clone()
                 )
@@ -617,6 +630,7 @@ async fn adapter_gate_revision_and_unknown_cleanup() {
                     &intent,
                     yonik_engine::Engine::Xray,
                     &attributed,
+                    LocalExclusions::default(),
                     deadline(),
                     cancel.clone()
                 )
@@ -778,6 +792,7 @@ async fn adapter_retained_policy_can_prepare_without_unlock() {
 #[tokio::test]
 async fn inline_policy_prepare_apply_одноразовый_и_инвалидируется_ревизией() {
     use system_session::{ProfileRevision, SystemSession};
+    use yonik_linux::system_client::LocalExclusions;
     use yonik_linux::system_policy::InlinePolicy;
     let bus = Bus::new();
     let server = bus.connect().await;
@@ -816,6 +831,7 @@ async fn inline_policy_prepare_apply_одноразовый_и_инвалиди�
             &intent,
             yonik_engine::Engine::Xray,
             &policy,
+            LocalExclusions::default(),
             deadline(),
             cancel.clone(),
         )
@@ -829,12 +845,17 @@ async fn inline_policy_prepare_apply_одноразовый_и_инвалиди�
         session.apply(revision, deadline(), cancel.clone()).await,
         Err(ClientError::InvalidHandle)
     );
+    // Намерение исключений доходит до helper полем `exclusions`.
     session
         .prepare_policy(
             revision,
             &intent,
             yonik_engine::Engine::Xray,
             &policy,
+            LocalExclusions {
+                lan: true,
+                local_vpn: false,
+            },
             deadline(),
             cancel.clone(),
         )
