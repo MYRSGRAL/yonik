@@ -240,12 +240,22 @@ def fixture(address: str, scenario: str, log: Path) -> None:
 
 def run(binary: Path, output: Path, scenario: str) -> None:
     output.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="yonik-system-qt-") as temporary:
+    with (
+        tempfile.TemporaryDirectory(prefix="yonik-system-qt-") as temporary,
+        tempfile.TemporaryDirectory(prefix="ysr-") as runtime_name,
+    ):
         root = Path(temporary)
+        # Собственный runtime-каталог 0700: приложение создаёт в нём lock ключа
+        # (tofu-key-creation), а CI проверяет общий XDG_RUNTIME_DIR на пустоту.
+        # Путь короткий: UNIX-сокет приложения с SHA-256 в имени должен
+        # укладываться в 107 байт.
+        runtime = Path(runtime_name)
+        isolated = {**os.environ, "XDG_RUNTIME_DIR": str(runtime)}
         daemon = subprocess.Popen(
             ["dbus-daemon", "--session", "--nofork", "--print-address=1"],
             stdout=subprocess.PIPE,
             text=True,
+            env=isolated,
         )
         address = daemon.stdout.readline().strip()
         service = subprocess.Popen(
@@ -259,6 +269,7 @@ def run(binary: Path, output: Path, scenario: str) -> None:
             ],
             stdout=subprocess.PIPE,
             text=True,
+            env=isolated,
         )
         if service.stdout.readline().strip() != "ready":
             for process in (service, daemon):
@@ -276,6 +287,8 @@ def run(binary: Path, output: Path, scenario: str) -> None:
         thread.start()
         old = os.environ.get("DBUS_SYSTEM_BUS_ADDRESS")
         os.environ["DBUS_SYSTEM_BUS_ADDRESS"] = address
+        old_runtime = os.environ.get("XDG_RUNTIME_DIR")
+        os.environ["XDG_RUNTIME_DIR"] = str(runtime)
         try:
             steps = [
                 {
@@ -776,6 +789,10 @@ def run(binary: Path, output: Path, scenario: str) -> None:
                 os.environ.pop("DBUS_SYSTEM_BUS_ADDRESS", None)
             else:
                 os.environ["DBUS_SYSTEM_BUS_ADDRESS"] = old
+            if old_runtime is None:
+                os.environ.pop("XDG_RUNTIME_DIR", None)
+            else:
+                os.environ["XDG_RUNTIME_DIR"] = old_runtime
             http.shutdown()
             thread.join()
             http.server_close()
