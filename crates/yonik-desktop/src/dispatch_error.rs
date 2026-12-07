@@ -22,6 +22,7 @@ pub fn snapshot(current: &str, request: &str, message: &str) -> String {
                     | "routing_order"
                     | "routing_delete"
                     | "routing_default"
+                    | "routing_simple"
                     | "routing_apply"
             )
         ) {

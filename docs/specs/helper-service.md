@@ -189,7 +189,14 @@ LAN и подсети других VPN из захвата TUN. CIDR в запр
 вычисляет сам ([исключения](helper-session-network.md#исключения-lan-и-других-vpn)).
 Клиент отправляет поле только при включённом исключении
 (`prepare_profile_policy_with_exclusions`, `prepare_inline_policy_with_exclusions`),
-поэтому запрос без исключений не меняется. `system_profile_fake_dns` принимает
+поэтому запрос без исключений не меняется. LAN по умолчанию включена (ADR-014),
+поэтому поле уходит почти в каждом Prepare. Helper до исключений разбирает запрос
+с `deny_unknown_fields` и отвечает `invalid_request`. Корректный запрос клиента
+helper того же пакета не отвергает, поэтому клиент считает такой ответ на запрос
+с исключениями рассинхроном версий (`ClientError::Outdated`), и desktop
+показывает `system_version_mismatch` с советом перезапустить помощник (ADR-017,
+O-16). Лимит размера запроса клиент проверяет до RPC, чтобы локальный отказ не
+выдавался за ответ helper. `system_profile_fake_dns` принимает
 поле, но с исключениями отказывает причиной `policy`; legacy `system_profile`
 его не знает (`invalid_request`).
 

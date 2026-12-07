@@ -61,7 +61,10 @@ def fixture(address: str, scenario: str, log: Path) -> None:
         def Prepare(self, request: str, ok: object, error: object) -> None:
             record("Prepare")
             value = json.loads(request)
-            assert set(value) == {"version", "mode", "engine", "kill_switch", "server", "policy"}
+            assert set(value) == {"version", "mode", "engine", "kill_switch", "server", "policy", "exclusions"}
+            # Новая установка: исключения LAN и других VPN включены, GUI
+            # передаёт только намерение, префиксы вычисляет helper.
+            assert value["exclusions"] == {"lan": True, "local_vpn": True}
             assert value["mode"] == "system_profile_policy"
             assert value["policy"]["version"] == 1
             assert value["policy"]["default_action"] == ("block" if scenario == "policy" else "proxy")
@@ -301,7 +304,10 @@ def run(binary: Path, output: Path, scenario: str) -> None:
                     ui("click", "homeButton", when={"system_tun_available": True, "system_busy": False}),
                     ui("click", "settingsRoutingButton"),
                     {"command": {"command": "routing_default", "expected_revision": 0, "request_id": 91, "action": "block"}},
-                    ui("click", "routingApplyButton", when={"routing_revision": 1}, expect={"routingApplyButton": {"enabled": True}}),
+                    # «Применить к сети» снята: правила действуют при подключении.
+                    ui("click", "homeButton", when={"routing_revision": 1}),
+                    ui("click", "homeButton"),
+                    ui("click", "mainConnectButton", when={"can_connect": True}),
                 ]
             if scenario in ("cancel", "applycancel", "stale", "policy-edit", "shutdown"):
                 steps += [

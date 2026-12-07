@@ -76,7 +76,18 @@ impl Server {
             assert!(value["kill_switch"].is_boolean());
             yonik_import::ServerIntent::parse_json(&value["server"].to_string()).unwrap();
         } else if value["mode"] == "system_profile_policy" {
-            assert_eq!(value.as_object().unwrap().len(), 6);
+            // Исключения — необязательное поле: без включённых оно не уходит.
+            let exclusions = value.get("exclusions");
+            assert_eq!(
+                value.as_object().unwrap().len(),
+                6 + usize::from(exclusions.is_some())
+            );
+            if let Some(exclusions) = exclusions {
+                assert_eq!(
+                    exclusions,
+                    &serde_json::json!({"lan": true, "local_vpn": false})
+                );
+            }
             let policy =
                 yonik_engine::policy_wire::SystemPolicy::parse(&value["policy"].to_string())
                     .unwrap();
@@ -545,6 +556,7 @@ mod system_session;
 async fn adapter_gate_revision_and_unknown_cleanup() {
     use system_session::{ProfileRevision, SystemSession};
     use yonik_engine::policy_wire::SystemPolicy;
+    use yonik_linux::system_client::LocalExclusions;
     use yonik_linux::system_client::UnsupportedReason;
     use yonik_linux::system_policy::InlinePolicy;
     let policy = |executables: &str| {
@@ -602,6 +614,7 @@ async fn adapter_gate_revision_and_unknown_cleanup() {
                     &intent,
                     yonik_engine::Engine::Xray,
                     &plain,
+                    LocalExclusions::default(),
                     deadline(),
                     cancel.clone()
                 )
@@ -617,6 +630,7 @@ async fn adapter_gate_revision_and_unknown_cleanup() {
                     &intent,
                     yonik_engine::Engine::Xray,
                     &attributed,
+                    LocalExclusions::default(),
                     deadline(),
                     cancel.clone()
                 )
@@ -778,6 +792,7 @@ async fn adapter_retained_policy_can_prepare_without_unlock() {
 #[tokio::test]
 async fn inline_policy_prepare_apply_одноразовый_и_инвалидируется_ревизией() {
     use system_session::{ProfileRevision, SystemSession};
+    use yonik_linux::system_client::LocalExclusions;
     use yonik_linux::system_policy::InlinePolicy;
     let bus = Bus::new();
     let server = bus.connect().await;
@@ -816,6 +831,7 @@ async fn inline_policy_prepare_apply_одноразовый_и_инвалиди�
             &intent,
             yonik_engine::Engine::Xray,
             &policy,
+            LocalExclusions::default(),
             deadline(),
             cancel.clone(),
         )
@@ -829,12 +845,17 @@ async fn inline_policy_prepare_apply_одноразовый_и_инвалиди�
         session.apply(revision, deadline(), cancel.clone()).await,
         Err(ClientError::InvalidHandle)
     );
+    // Намерение исключений доходит до helper полем `exclusions`.
     session
         .prepare_policy(
             revision,
             &intent,
             yonik_engine::Engine::Xray,
             &policy,
+            LocalExclusions {
+                lan: true,
+                local_vpn: false,
+            },
             deadline(),
             cancel.clone(),
         )
@@ -853,6 +874,95 @@ async fn inline_policy_prepare_apply_одноразовый_и_инвалиди�
         session.apply(next, deadline(), cancel.clone()).await,
         Err(ClientError::InvalidHandle)
     );
+}
+
+/// Helper до исключений: закрытый DTO `system_profile_policy` без поля
+/// `exclusions` (`deny_unknown_fields`), отказ — `invalid_request`.
+struct LegacyPolicyHelper;
+#[zbus::interface(name = "cloud.highpriority.yonik.Network1")]
+impl LegacyPolicyHelper {
+    async fn prepare(&self, request: &str) -> Result<String, WireError> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code)]
+        struct Request {
+            version: u32,
+            mode: String,
+            engine: String,
+            kill_switch: bool,
+            server: serde_json::Value,
+            policy: serde_json::Value,
+        }
+        serde_json::from_str::<Request>(request)
+            .map_err(|_| WireError::Error(r#"{"version":1,"error":"invalid_request"}"#.into()))?;
+        Ok(serde_json::json!({"version":1,"handle":vec![42;32]}).to_string())
+    }
+}
+
+#[tokio::test]
+async fn старый_helper_отвергший_исключения_даёт_outdated() {
+    use yonik_linux::system_client::LocalExclusions;
+    let bus = Bus::new();
+    let server = bus.connect().await;
+    server
+        .object_server()
+        .at(SERVICE_PATH, LegacyPolicyHelper)
+        .await
+        .unwrap();
+    server.request_name(SERVICE_NAME).await.unwrap();
+    let (_keep, cancel) = Cancellation::new();
+    let mut client = SystemClient::on_connection(bus.connect().await, deadline(), cancel.clone())
+        .await
+        .unwrap();
+    let report = yonik_import::import_bytes(
+        b"vless://11111111-1111-1111-1111-111111111111@example.org:443?security=tls".to_vec(),
+    )
+    .unwrap();
+    let intent = yonik_import::ServerIntent::from_server(&report.servers[0]).unwrap();
+    let policy = yonik_engine::policy_wire::SystemPolicy::parse(r#"{"version":1,"default_action":"proxy","user_rules":[],"preset_rules":[],"lan":[],"private_networks":[],"private_domains":[]}"#).unwrap();
+    async fn prepare(
+        client: &mut SystemClient,
+        intent: &yonik_import::ServerIntent,
+        policy: &yonik_engine::policy_wire::SystemPolicy,
+        exclusions: LocalExclusions,
+        cancel: yonik_linux::Cancellation,
+    ) -> Result<(), ClientError> {
+        client
+            .prepare_profile_policy_with_exclusions(
+                intent,
+                yonik_engine::Engine::Xray,
+                true,
+                policy,
+                exclusions,
+                deadline(),
+                cancel,
+            )
+            .await
+            .map(|_| ())
+    }
+    // Запрос без исключений прежний helper принимает.
+    let plain = LocalExclusions::default();
+    assert_eq!(
+        prepare(&mut client, &intent, &policy, plain, cancel.clone()).await,
+        Ok(())
+    );
+    // LAN по умолчанию включена: отказ старого helper — рассинхрон версий,
+    // а не неверный запрос клиента.
+    for exclusions in [
+        LocalExclusions {
+            lan: true,
+            local_vpn: false,
+        },
+        LocalExclusions {
+            lan: false,
+            local_vpn: true,
+        },
+    ] {
+        assert_eq!(
+            prepare(&mut client, &intent, &policy, exclusions, cancel.clone()).await,
+            Err(ClientError::Outdated)
+        );
+    }
 }
 
 #[tokio::test]

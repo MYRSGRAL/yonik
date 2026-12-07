@@ -4,7 +4,9 @@ use yonik_engine::Engine;
 use yonik_import::ServerIntent;
 use yonik_linux::{
     Cancellation,
-    system_client::{ClientError, PreparedOutput, State, SystemClient, UnsupportedReason},
+    system_client::{
+        ClientError, LocalExclusions, PreparedOutput, State, SystemClient, UnsupportedReason,
+    },
 };
 
 pub(crate) fn ensure_engine_available(engine: Engine) -> Result<(), ClientError> {
@@ -109,6 +111,8 @@ impl SystemSession {
         Ok(())
     }
     /// Inline Prepare привязан к той же ревизии и одноразовому handle.
+    /// `exclusions` — только намерение: префиксы LAN и других VPN helper
+    /// вычисляет сам (ADR-015).
     #[allow(clippy::too_many_arguments)]
     pub async fn prepare_policy(
         &mut self,
@@ -116,6 +120,7 @@ impl SystemSession {
         server: &ServerIntent,
         engine: Engine,
         policy: &yonik_linux::system_policy::InlinePolicy,
+        exclusions: LocalExclusions,
         deadline: Instant,
         cancel: Cancellation,
     ) -> Result<(), ClientError> {
@@ -143,7 +148,9 @@ impl SystemSession {
         }
         let prepared = self
             .client
-            .prepare_inline_policy(server, engine, true, policy, deadline, cancel)
+            .prepare_inline_policy_with_exclusions(
+                server, engine, true, policy, exclusions, deadline, cancel,
+            )
             .await?;
         self.prepared = Some(
             PreparedOutput::bind(prepared, engine, &self.log, revision.generation)

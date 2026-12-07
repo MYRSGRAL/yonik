@@ -35,12 +35,14 @@ pub(crate) enum ConnectBlocker {
     /// Сервер работал только через локальный прокси (устаревший REALITY с
     /// ALPN h2 и отдельным ядром); системное подключение его не поддерживает.
     ServerUnsupportedSystem,
-    RoutingLocalVpnSystem,
     RoutingPresetUnavailable,
     RoutingInvalid,
     RoutingRuleUnsupported {
         rule_id: u64,
     },
+    /// Включённые правила по приложениям требуют атрибуции, а helper не
+    /// совмещает её с исключениями LAN и других VPN (ADR-015).
+    RoutingExclusionsAppRules,
 }
 
 impl ConnectBlocker {
@@ -56,10 +58,10 @@ impl ConnectBlocker {
             Self::ProfileUnavailable => "profile_unavailable",
             Self::FullProfileUnsupported => "full_profile_unsupported",
             Self::ServerUnsupportedSystem => "server_unsupported_system",
-            Self::RoutingLocalVpnSystem => "routing_local_vpn_system",
             Self::RoutingPresetUnavailable => "routing_preset_unavailable",
             Self::RoutingInvalid => "routing_invalid",
             Self::RoutingRuleUnsupported { .. } => "routing_rule_unsupported",
+            Self::RoutingExclusionsAppRules => "routing_exclusions_app_rules",
         }
     }
 
@@ -74,12 +76,10 @@ impl ConnectBlocker {
             | Self::ProfileUnavailable
             | Self::FullProfileUnsupported
             | Self::ServerUnsupportedSystem => Some(BlockerTarget::Servers),
-            Self::RoutingLocalVpnSystem | Self::RoutingPresetUnavailable => {
-                Some(BlockerTarget::RoutingPresets)
-            }
-            Self::RoutingInvalid | Self::RoutingRuleUnsupported { .. } => {
-                Some(BlockerTarget::RoutingRules)
-            }
+            Self::RoutingPresetUnavailable => Some(BlockerTarget::RoutingPresets),
+            Self::RoutingInvalid
+            | Self::RoutingRuleUnsupported { .. }
+            | Self::RoutingExclusionsAppRules => Some(BlockerTarget::RoutingRules),
         }
     }
 
@@ -119,10 +119,10 @@ mod tests {
         ConnectBlocker::ProfileUnavailable,
         ConnectBlocker::FullProfileUnsupported,
         ConnectBlocker::ServerUnsupportedSystem,
-        ConnectBlocker::RoutingLocalVpnSystem,
         ConnectBlocker::RoutingPresetUnavailable,
         ConnectBlocker::RoutingInvalid,
         ConnectBlocker::RoutingRuleUnsupported { rule_id: 7 },
+        ConnectBlocker::RoutingExclusionsAppRules,
     ];
 
     #[test]
@@ -186,8 +186,12 @@ mod tests {
             serde_json::json!({"code": "routing_storage"})
         );
         assert_eq!(
-            ConnectBlocker::RoutingLocalVpnSystem.target(),
+            ConnectBlocker::RoutingPresetUnavailable.target(),
             Some(BlockerTarget::RoutingPresets)
+        );
+        assert_eq!(
+            serde_json::to_value(ConnectBlocker::RoutingExclusionsAppRules.dto()).expect("dto"),
+            serde_json::json!({"code": "routing_exclusions_app_rules", "target": "routing_rules"})
         );
         assert_eq!(
             serde_json::to_value(ConnectBlocker::ServerUnsupportedSystem.dto()).expect("dto"),

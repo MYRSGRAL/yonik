@@ -338,10 +338,14 @@ enum Command {
         request_id: u64,
         action: String,
     },
-    RoutingLocalVpn {
+    /// Полное желаемое состояние простого выбора: одна ревизия на действие.
+    RoutingSimple {
         expected_revision: i64,
         request_id: u64,
-        enabled: bool,
+        mode: crate::editor::RoutingMode,
+        lan: bool,
+        ru_direct: bool,
+        local_vpn: bool,
     },
     RoutingDelete {
         expected_revision: i64,
@@ -503,7 +507,7 @@ impl Command {
             | Self::EditRouting { request_id, .. }
             | Self::RoutingOrder { request_id, .. }
             | Self::RoutingDefault { request_id, .. }
-            | Self::RoutingLocalVpn { request_id, .. }
+            | Self::RoutingSimple { request_id, .. }
             | Self::RoutingDelete { request_id, .. } => Some(*request_id),
             _ => None,
         }
@@ -528,7 +532,7 @@ impl Command {
             Self::EditRouting { .. }
                 | Self::RoutingOrder { .. }
                 | Self::RoutingDefault { .. }
-                | Self::RoutingLocalVpn { .. }
+                | Self::RoutingSimple { .. }
                 | Self::RoutingDelete { .. }
                 | Self::SelectProfile { .. }
                 | Self::SelectCatalog { .. }
@@ -730,6 +734,15 @@ mod engine_availability_tests {
         }
     }
 }
+/// Намерение исключить LAN и сети других VPN из захвата TUN. Действует в
+/// обоих режимах (ADR-014); префиксы helper вычисляет сам (ADR-015).
+fn routing_exclusions(draft: &crate::editor::Draft) -> yonik_linux::system_client::LocalExclusions {
+    yonik_linux::system_client::LocalExclusions {
+        lan: draft.effective_lan(),
+        local_vpn: draft.local_vpn_direct,
+    }
+}
+
 /// Правило, которое системный путь не может исполнить: селектор без
 /// поддержки или транспорт вне возможностей helper.
 fn unsupported_connect_policy(policy: &yonik_domain::Policy) -> Option<u64> {
@@ -1368,7 +1381,12 @@ enum RoutingMutation {
     Order(Vec<u64>),
     Delete(u64),
     Default(String),
-    LocalVpn(bool),
+    Simple {
+        mode: crate::editor::RoutingMode,
+        lan: bool,
+        ru_direct: bool,
+        local_vpn: bool,
+    },
 }
 /// Политика черновика с пресетом, разрешённая для snapshot ссылки.
 /// `policy: None` фиксирует неудачу, чтобы не повторять разбор на каждом emit.
@@ -1407,6 +1425,29 @@ struct Snapshot {
     routing_diagnostics: serde_json::Value,
     routing_explanation: serde_json::Value,
     routing: crate::editor::Draft,
+    /// Действующие значения простого выбора: в `routing` поля режима и LAN
+    /// отсутствуют, пока пользователь их явно не выбрал.
+    routing_mode: crate::editor::RoutingMode,
+    routing_lan_direct: bool,
+    routing_local_vpn_direct: bool,
+    routing_ru_direct: bool,
+    /// Ревизия маршрутизации, с которой подключена текущая сессия; `None` без
+    /// сессии и для полного профиля Xray, маршрутизацию которого задаёт профиль.
+    active_routing_revision: Option<i64>,
+    /// `Draft::effective_fingerprint` черновика, с которым подключена сессия;
+    /// живёт вместе с `active_routing_revision`.
+    #[serde(skip)]
+    active_routing_fingerprint: Option<u64>,
+    /// Подключённая сессия исполняет не ту политику, что задаёт текущий
+    /// черновик: GUI предлагает «Переподключиться». Смена ревизии без смены
+    /// действующей политики (например, правка своих правил в «Всё через VPN»)
+    /// переподключения не требует.
+    routing_reconnect_needed: bool,
+    /// Причина, по которой переподключение с текущим черновиком будет
+    /// отклонено, без учёта самой активной сессии. Вычисляется только при
+    /// `routing_reconnect_needed`: GUI не разрывает сессию, которую не сможет
+    /// восстановить.
+    reconnect_blocker: Option<BlockerDto>,
     /// Полная политика черновика с включённым пресетом для System.
     /// `Draft::policy()` пресет не разрешает (нужен store), поэтому её заранее
     /// разрешает Actor; сбрасывается при каждой замене `routing`.
@@ -1480,9 +1521,10 @@ struct Snapshot {
     tcp_invalidated: bool,
 }
 impl Snapshot {
-    /// Разрешённая политика включённого пресета; `None`, если пресет выключен.
+    /// Разрешённая политика действующего пресета; `None`, если пресет выключен
+    /// или не применяется в режиме «Всё через VPN».
     fn resolved_preset(&self) -> Option<Result<&yonik_domain::Policy>> {
-        let reference = self.routing.ru_direct.as_ref().filter(|r| r.enabled)?;
+        let reference = self.routing.active_preset()?;
         Some(
             self.routing_preset
                 .as_ref()
@@ -1495,6 +1537,14 @@ impl Snapshot {
     /// Пресет готов для System: выключен или его политика уже разрешена.
     fn system_preset_ready(&self) -> bool {
         self.resolved_preset().is_none_or(|policy| policy.is_ok())
+    }
+
+    /// Действующие значения простого выбора для GUI.
+    fn refresh_routing_view(&mut self) {
+        self.routing_mode = self.routing.effective_mode();
+        self.routing_lan_direct = self.routing.effective_lan();
+        self.routing_local_vpn_direct = self.routing.local_vpn_direct;
+        self.routing_ru_direct = self.routing.ru_direct_enabled();
     }
 
     /// Подключение всегда идёт через Xray (ADR-016): sing-box остаётся только
@@ -1513,6 +1563,14 @@ impl Snapshot {
             routing_diagnostics: crate::editor::Draft::default().diagnostics(),
             routing_explanation: serde_json::Value::Null,
             routing: crate::editor::Draft::default(),
+            routing_mode: crate::editor::Draft::default().effective_mode(),
+            routing_lan_direct: crate::editor::Draft::default().effective_lan(),
+            routing_local_vpn_direct: false,
+            routing_ru_direct: false,
+            active_routing_revision: None,
+            active_routing_fingerprint: None,
+            routing_reconnect_needed: false,
+            reconnect_blocker: None,
             routing_preset: None,
             routing_revision: Some(0),
             error_contexts: Contexts::default(),
@@ -1982,22 +2040,30 @@ impl Actor {
         self.state.presets.prepared = false;
         self.state.presets.decision = None;
     }
-    fn preset_policy(&self, draft: &crate::editor::Draft) -> Result<yonik_domain::Policy> {
+    /// Политика, которую исполняет подключение; её же используют проверка
+    /// черновика при сохранении и «Почему такой маршрут». «Всё через VPN»
+    /// отправляет весь трафик в прокси, а сохранённые правила и пресет только
+    /// проверяет, но не применяет и не разрешает (ADR-014).
+    fn effective_policy(&self, draft: &crate::editor::Draft) -> Result<yonik_domain::Policy> {
         let base = draft.base_policy().map_err(DesktopError)?;
-        match &draft.ru_direct {
-            Some(reference)
-                if reference.enabled && reference.snapshot == presets::BUILTIN_SNAPSHOT =>
-            {
+        if draft.effective_mode() == crate::editor::RoutingMode::All {
+            return Ok(yonik_domain::Policy {
+                default_action: yonik_domain::Action::Proxy,
+                ..yonik_domain::Policy::default()
+            });
+        }
+        match draft.active_preset() {
+            Some(reference) if reference.snapshot == presets::BUILTIN_SNAPSHOT => {
                 presets::builtin_policy(base)
                     .map_err(|error| DesktopError(presets::store_error(error)))
             }
-            Some(reference) if reference.enabled => self
+            Some(reference) => self
                 .presets
                 .as_ref()
                 .ok_or(DesktopError("storage"))?
                 .resolve(reference, base)
                 .map_err(|_| DesktopError("storage")),
-            _ => Ok(base),
+            None => Ok(base),
         }
     }
     // Внешний цикл и методы Actor работают только online. Supervisor полностью
@@ -2050,12 +2116,70 @@ impl Actor {
         Ok(())
     }
 
-    /// Обход через локальный VPN пока не исполняется системным путём: подсети
-    /// других VPN исключит helper (ADR-015).
-    fn local_only_routing(&self) -> bool {
-        self.state.routing.local_vpn_direct
+    /// Черновик маршрутизации при запуске (ADR-014, ADR-017).
+    ///
+    /// Без строки черновика новая установка получает значения ADR-014 и сразу
+    /// их сохраняет: иначе следующий запуск, когда появятся подписки, принял
+    /// бы её за обновление. Установка прежней версии (есть файл настроек или
+    /// источники) держит в памяти прежний черновик по умолчанию и ничего не
+    /// пишет: обновление не включает RU Direct и исключения сетей VPN без
+    /// согласия и не мешает откату.
+    async fn restore_routing(&mut self, preferences_found: bool) {
+        const STORAGE_TIMEOUT: Duration = Duration::from_secs(5);
+        let stored =
+            tokio::time::timeout(STORAGE_TIMEOUT, self.routing_repository().routing_draft())
+                .await
+                .unwrap_or(Err(yonik_linux::RepositoryError::Storage));
+        let draft = match stored {
+            Ok(None) => {
+                // Ошибка чтения источников — тоже признак прежней установки:
+                // молча менять маршрутизацию хуже, чем не включить умолчания.
+                let existing = preferences_found
+                    || !matches!(
+                        tokio::time::timeout(STORAGE_TIMEOUT, self.routing_repository().list_ids()).await,
+                        Ok(Ok(ids)) if ids.is_empty()
+                    );
+                if existing {
+                    crate::editor::Draft::default()
+                } else {
+                    let draft = crate::editor::Draft::new_install(presets::BUILTIN_SNAPSHOT);
+                    // Сбой записи оставляет черновик в памяти: его сохранит
+                    // первое изменение маршрутизации.
+                    if let Ok(Ok(revision)) = tokio::time::timeout(
+                        STORAGE_TIMEOUT,
+                        self.routing_repository()
+                            .save_routing_draft(0, draft.json().into_bytes()),
+                    )
+                    .await
+                    {
+                        self.routing_revision = Some(revision);
+                    }
+                    draft
+                }
+            }
+            Ok(Some((revision, raw))) => match std::str::from_utf8(&raw)
+                .ok()
+                .and_then(|s| crate::editor::Draft::parse(s).ok())
+            {
+                Some(draft) => {
+                    self.routing_revision = Some(revision);
+                    draft
+                }
+                None => return self.routing_storage_failed(),
+            },
+            Err(_) => return self.routing_storage_failed(),
+        };
+        self.state.routing = draft;
+        self.state.routing_preset = None;
+        self.refresh_routing_preset();
     }
-
+    fn routing_storage_failed(&mut self) {
+        self.routing_revision = None;
+        self.state
+            .error_contexts
+            .clear(crate::diagnostics::context::Slot::Error);
+        self.state.error = Some("routing_storage");
+    }
     /// Разрешает политику с пресетом один раз на черновик, а не на каждый
     /// emit. Замена `routing` сбрасывает кеш. Неудача повторяется не чаще
     /// `PRESET_RETRY`: временно недоступный пресет не блокирует System до
@@ -2064,9 +2188,7 @@ impl Actor {
         let Some(snapshot) = self
             .state
             .routing
-            .ru_direct
-            .as_ref()
-            .filter(|reference| reference.enabled)
+            .active_preset()
             .map(|reference| reference.snapshot.clone())
         else {
             self.state.routing_preset = None;
@@ -2081,7 +2203,10 @@ impl Actor {
         }) {
             return;
         }
-        let policy = self.preset_policy(&self.state.routing).ok().map(Arc::new);
+        let policy = self
+            .effective_policy(&self.state.routing)
+            .ok()
+            .map(Arc::new);
         let failed_at = policy.is_none().then(std::time::Instant::now);
         self.state.routing_preset = Some(ResolvedPreset {
             snapshot,
@@ -2095,10 +2220,7 @@ impl Actor {
         let revision = self
             .routing_revision
             .ok_or(DesktopError("routing_storage"))?;
-        if self.local_only_routing() {
-            return Err(DesktopError("routing_local_vpn_system"));
-        }
-        let policy = self.preset_policy(&self.state.routing)?;
+        let policy = self.effective_policy(&self.state.routing)?;
         let inline = inline_policy_conversion::inline_policy(&policy)
             .map_err(|_| DesktopError("routing_rule_unsupported"))?;
         Ok((inline, revision))
@@ -2110,7 +2232,7 @@ impl Actor {
         request_id: u64,
     ) -> Result<()> {
         self.invalidate_preset();
-        self.preset_policy(&candidate)?;
+        self.effective_policy(&candidate)?;
         let expected = self
             .routing_revision
             .ok_or(DesktopError("routing_storage"))?;
@@ -2222,7 +2344,30 @@ impl Actor {
                     candidate.rules.remove(index);
                 }
                 RoutingMutation::Default(action) => candidate.default_action = action,
-                RoutingMutation::LocalVpn(enabled) => candidate.local_vpn_direct = enabled,
+                RoutingMutation::Simple {
+                    mode,
+                    lan,
+                    ru_direct,
+                    local_vpn,
+                } => {
+                    candidate.mode = Some(mode);
+                    candidate.lan_direct = Some(lan);
+                    candidate.local_vpn_direct = local_vpn;
+                    // Включение сохраняет уже действующий список, в том числе
+                    // свой: смена другого переключателя не подменяет его
+                    // встроенным. Выключение оставляет ссылку для «Расширенных».
+                    match (&mut candidate.ru_direct, ru_direct) {
+                        (Some(reference), true) if reference.enabled => {}
+                        (reference, true) => {
+                            *reference = Some(crate::editor::PresetReference {
+                                snapshot: presets::BUILTIN_SNAPSHOT.to_owned(),
+                                enabled: true,
+                            });
+                        }
+                        (Some(reference), false) => reference.enabled = false,
+                        (None, false) => {}
+                    }
+                }
             }
             self.save_routing(candidate, request_id).await
         }
@@ -2383,21 +2528,41 @@ impl Actor {
             self.state.status = "Stopping";
             self.state.can_stop = true;
         }
+        self.state.refresh_routing_view();
         let blocker = self.connect_blocker();
         self.state.connect_blocker = blocker.map(ConnectBlocker::dto);
         self.state.can_connect = blocker.is_none();
+        // Отпечаток считается, только пока ревизии расходятся: обычный emit
+        // подключённой сессии черновик не сериализует.
+        self.state.routing_reconnect_needed = self.state.can_stop
+            && self.state.active_routing_revision.is_some()
+            && self.state.active_routing_revision != self.routing_revision
+            && self
+                .state
+                .active_routing_fingerprint
+                .is_some_and(|active| active != self.state.routing.effective_fingerprint());
+        self.state.reconnect_blocker = if self.state.routing_reconnect_needed {
+            self.blocker(true).map(ConnectBlocker::dto)
+        } else {
+            None
+        };
         self.state.emit(&self.callback);
     }
     /// Первая причина, по которой Connect сейчас недоступен. Порядок: сначала
     /// то, что пройдёт само, затем выбор профиля и сервера, маршрутизация,
     /// чтобы пользователь не чинил правила, пока идёт импорт.
     fn connect_blocker(&self) -> Option<ConnectBlocker> {
+        self.blocker(false)
+    }
+    /// `after_stop` — оценка для «Переподключиться»: активная сессия будет
+    /// остановлена и сама Connect не блокирует, остальные причины те же.
+    fn blocker(&self, after_stop: bool) -> Option<ConnectBlocker> {
         let state = &self.state;
         if !state.ready {
             return Some(ConnectBlocker::Initializing);
         }
         // Активная сессия: кнопка работает как Stop, повторный Connect — «занято».
-        if state.can_stop || state.busy {
+        if (state.can_stop && !after_stop) || state.busy {
             return Some(ConnectBlocker::Busy);
         }
         if state.system_busy {
@@ -2433,9 +2598,6 @@ impl Actor {
         if self.routing_revision.is_none() {
             return Some(ConnectBlocker::RoutingStorage);
         }
-        if self.local_only_routing() {
-            return Some(ConnectBlocker::RoutingLocalVpnSystem);
-        }
         // Базовая политика проверяется до пресета: разрешение пресета строится
         // поверх неё, и при сломанных правилах кеш пресета пуст, хотя чинить
         // нужно правила. `invalid_input` у base_policy — только битая ссылка на
@@ -2448,8 +2610,21 @@ impl Actor {
         if !state.system_preset_ready() {
             return Some(ConnectBlocker::RoutingPresetUnavailable);
         }
-        unsupported_connect_policy(&policy)
-            .map(|rule_id| ConnectBlocker::RoutingRuleUnsupported { rule_id })
+        // «Всё через VPN» сохранённые правила не применяет и не проверяет.
+        if state.routing.effective_mode() == crate::editor::RoutingMode::All {
+            return None;
+        }
+        if let Some(rule_id) = unsupported_connect_policy(&policy) {
+            return Some(ConnectBlocker::RoutingRuleUnsupported { rule_id });
+        }
+        // Helper отказывает в исключениях вместе с атрибуцией приложений:
+        // причина называется до Prepare, а не общим `system_policy_unsupported`.
+        let attribution = policy
+            .user_rules
+            .iter()
+            .any(|rule| rule.enabled && !rule.conditions.executables.is_empty());
+        (attribution && !routing_exclusions(&state.routing).is_empty())
+            .then_some(ConnectBlocker::RoutingExclusionsAppRules)
     }
     async fn native_connect_preflight(
         &self,
@@ -3310,12 +3485,13 @@ impl Actor {
                 target,
             } => {
                 let result = if self.routing_revision == Some(expected_revision) {
-                    self.preset_policy(&self.state.routing).and_then(|policy| {
-                        self.state
-                            .routing
-                            .explain_with_policy(&target, policy)
-                            .map_err(DesktopError)
-                    })
+                    self.effective_policy(&self.state.routing)
+                        .and_then(|policy| {
+                            self.state
+                                .routing
+                                .explain_with_policy(&target, policy)
+                                .map_err(DesktopError)
+                        })
                 } else {
                     Err(DesktopError("routing_stale"))
                 };
@@ -3408,15 +3584,23 @@ impl Actor {
                 self.mutate_routing(expected_revision, request_id, RoutingMutation::Delete(id))
                     .await
             }
-            Command::RoutingLocalVpn {
+            Command::RoutingSimple {
                 expected_revision,
                 request_id,
-                enabled,
+                mode,
+                lan,
+                ru_direct,
+                local_vpn,
             } => {
                 self.mutate_routing(
                     expected_revision,
                     request_id,
-                    RoutingMutation::LocalVpn(enabled),
+                    RoutingMutation::Simple {
+                        mode,
+                        lan,
+                        ru_direct,
+                        local_vpn,
+                    },
                 )
                 .await
             }
@@ -4369,6 +4553,7 @@ async fn run(
     };
     config.startup_observer.emit(StartupPhase::Preferences);
     let (preferences_store, preferences, warning) = Store::open(&config.data_dir);
+    let preferences_found = preferences_store.found_on_open();
     state.language = preferences.language.clone();
     state.subscription_interval_seconds = preferences.subscription_interval_seconds;
     state.subscription_background = preferences.subscription_background;
@@ -4420,42 +4605,7 @@ async fn run(
     if let Some(controller) = &actor.presets {
         actor.state.presets = controller.status();
     }
-    match tokio::time::timeout(
-        Duration::from_secs(5),
-        actor.routing_repository().routing_draft(),
-    )
-    .await
-    .unwrap_or(Err(yonik_linux::RepositoryError::Storage))
-    {
-        Ok(None) => {}
-        Ok(Some((revision, raw))) => match std::str::from_utf8(&raw)
-            .ok()
-            .and_then(|s| crate::editor::Draft::parse(s).ok())
-        {
-            Some(draft) => {
-                actor.state.routing = draft;
-                actor.state.routing_preset = None;
-                actor.routing_revision = Some(revision);
-                actor.refresh_routing_preset();
-            }
-            None => {
-                actor.routing_revision = None;
-                actor
-                    .state
-                    .error_contexts
-                    .clear(crate::diagnostics::context::Slot::Error);
-                actor.state.error = Some("routing_storage");
-            }
-        },
-        Err(_) => {
-            actor.routing_revision = None;
-            actor
-                .state
-                .error_contexts
-                .clear(crate::diagnostics::context::Slot::Error);
-            actor.state.error = Some("routing_storage");
-        }
-    }
+    actor.restore_routing(preferences_found).await;
     actor.state.startup.custody = config.startup_custody.take();
     actor.state.startup.xdg_root = config.startup_xdg_root.clone();
     actor.state.startup.owner = tokio::time::timeout(
@@ -4868,7 +5018,7 @@ async fn run(
                     }
                     actor.state.system_busy = disconnect_unlock;
                     actor.state.can_stop = system_active || system_stop;
-                    if !actor.state.can_stop { actor.state.active_name = None; actor.state.active_engine = None; }
+                    if !actor.state.can_stop { actor.state.active_name = None; actor.state.active_engine = None; actor.state.active_routing_revision = None; actor.state.active_routing_fingerprint = None; }
                     actor.emit();
                 }
             }
@@ -5595,13 +5745,15 @@ async fn run(
                                 Ok((server, policy, routing_revision)) => {
                                     cancel_startup_probe(&mut system_flight);
                                     reconnect_hold = false;
-                                    system_flight = Some(Flight::start(system_session.take(), Operation::PolicyConnect(Box::new(server), actor.state.connection_engine().engine(), Box::new(policy), routing_revision), system_revision(&actor), envelope.generation, actor.event_log.clone()));
+                                    system_flight = Some(Flight::start(system_session.take(), Operation::PolicyConnect(Box::new(server), actor.state.connection_engine().engine(), Box::new(policy), routing_exclusions(&actor.state.routing), routing_revision), system_revision(&actor), envelope.generation, actor.event_log.clone()));
                                     if let Some(flight) = &mut system_flight { flight.request_id = request_id; flight.source_generation = actor.state.source_generation; }
                                     actor.state.system_tun_available = false;
                                     actor.state.routing_ack = None;
                                     actor.state.can_stop = true; system_active = true;
                                     actor.state.active_name = Some(profile.profile.name.clone());
                                     actor.state.active_engine = Some(actor.state.connection_engine());
+                                    actor.state.active_routing_revision = Some(routing_revision);
+                                    actor.state.active_routing_fingerprint = Some(actor.state.routing.effective_fingerprint());
                                     actor.state.system_state = "Unknown"; actor.state.status = "Preparing"; Ok(())
                                 }
                                 Err(error) => Err(error.into()),
@@ -6489,47 +6641,263 @@ mod routing_regressions {
             assert!(super::validate(&command).is_err());
         }
     }
-    #[tokio::test]
-    async fn local_vpn_toggle_is_global_and_revision_checked() {
-        let (mut actor, lock, path) = fixture().await;
-        assert!(!actor.state.routing.local_vpn_direct);
-        send(
-            &mut actor,
-            serde_json::json!({"command":"routing_local_vpn","enabled":true,
-                "expected_revision":0,"request_id":1}),
-        )
-        .await
-        .expect("сохранить пресет");
+    fn simple(
+        mode: &str,
+        lan: bool,
+        ru: bool,
+        vpn: bool,
+        revision: i64,
+        request: u64,
+    ) -> serde_json::Value {
+        serde_json::json!({"command":"routing_simple","mode":mode,"lan":lan,"ru_direct":ru,
+            "local_vpn":vpn,"expected_revision":revision,"request_id":request})
+    }
+    async fn stored_draft(actor: &Actor) -> crate::editor::Draft {
         let (_, raw) = actor
             .routing_repository()
             .routing_draft()
             .await
             .expect("хранилище")
             .expect("черновик");
-        let saved = crate::editor::Draft::parse(std::str::from_utf8(&raw).expect("UTF-8"))
-            .expect("черновик");
-        assert!(saved.local_vpn_direct);
-        assert_eq!(
-            actor
-                .current_inline_policy()
-                .err()
-                .expect("System недоступен")
-                .0,
-            "routing_local_vpn_system"
-        );
+        crate::editor::Draft::parse(std::str::from_utf8(&raw).expect("UTF-8")).expect("черновик")
+    }
+    #[tokio::test]
+    async fn обновление_без_черновика_сохраняет_прежнюю_маршрутизацию() {
+        use crate::editor::RoutingMode;
+        let (mut actor, lock, path) = fixture().await;
+        let previous = |actor: &Actor| {
+            let routing = &actor.state.routing;
+            assert_eq!(routing.effective_mode(), RoutingMode::All);
+            assert!(!routing.ru_direct_enabled() && !routing.local_vpn_direct);
+            assert_eq!(
+                routing_exclusions(routing),
+                yonik_linux::system_client::LocalExclusions {
+                    lan: true,
+                    local_vpn: false
+                }
+            );
+            // Черновик не записывается: откат читает БД как прежде.
+            assert_eq!(actor.routing_revision, Some(0));
+        };
+        // Настройки v3 прежней версии без строки routing_draft.
+        actor.restore_routing(true).await;
+        previous(&actor);
         assert!(
-            send(
-                &mut actor,
-                serde_json::json!({"command":"routing_local_vpn","enabled":false,
-                "expected_revision":0,"request_id":2}),
-            )
-            .await
-            .is_err()
+            actor
+                .routing_repository()
+                .routing_draft()
+                .await
+                .expect("хранилище")
+                .is_none()
         );
-        assert!(actor.state.routing.local_vpn_direct);
+        // Подписка без файла настроек — тоже установка прежней версии.
+        actor
+            .routing_repository()
+            .create_source(b"fixture".to_vec())
+            .await
+            .expect("источник");
+        actor.state.routing = crate::editor::Draft::new_install(presets::BUILTIN_SNAPSHOT);
+        actor.restore_routing(false).await;
+        previous(&actor);
+        assert!(
+            actor
+                .routing_repository()
+                .routing_draft()
+                .await
+                .expect("хранилище")
+                .is_none()
+        );
         drop(actor);
         drop(lock);
         std::fs::remove_dir_all(path).expect("fixture");
+    }
+    #[tokio::test]
+    async fn новая_установка_сохраняет_умолчания_при_первом_запуске() {
+        use crate::editor::RoutingMode;
+        let (mut actor, lock, path) = fixture().await;
+        let defaults = |actor: &Actor| {
+            let routing = &actor.state.routing;
+            assert_eq!(routing.effective_mode(), RoutingMode::Rules);
+            assert!(routing.effective_lan() && routing.local_vpn_direct);
+            assert_eq!(
+                routing.active_preset().map(|r| r.snapshot.as_str()),
+                Some(presets::BUILTIN_SNAPSHOT)
+            );
+        };
+        actor.restore_routing(false).await;
+        defaults(&actor);
+        assert_eq!(actor.routing_revision, Some(1));
+        let stored = stored_draft(&actor).await;
+        assert_eq!(stored.json(), actor.state.routing.json());
+        assert!(stored.mode.is_none() && stored.lan_direct.is_none());
+        // Следующий запуск после добавления подписки не принимает установку
+        // за обновление: умолчания уже сохранены.
+        actor
+            .routing_repository()
+            .create_source(b"fixture".to_vec())
+            .await
+            .expect("источник");
+        actor.state.routing = crate::editor::Draft::default();
+        actor.routing_revision = Some(0);
+        actor.restore_routing(true).await;
+        defaults(&actor);
+        assert_eq!(actor.routing_revision, Some(1));
+        drop(actor);
+        drop(lock);
+        std::fs::remove_dir_all(path).expect("fixture");
+    }
+    #[tokio::test]
+    async fn routing_simple_сохраняет_выбор_одной_ревизией_и_проверяет_cas() {
+        use crate::editor::RoutingMode;
+        let (mut actor, lock, path) = fixture().await;
+        actor.presets = None;
+        // Черновик без явного выбора и без правил отправлял всё в прокси.
+        assert_eq!(actor.state.routing.effective_mode(), RoutingMode::All);
+        send(&mut actor, simple("rules", false, true, true, 0, 1))
+            .await
+            .expect("простой выбор");
+        assert_eq!(actor.routing_revision, Some(1));
+        let ack = actor.state.routing_ack.as_ref().expect("ACK");
+        assert_eq!((ack.request_id, ack.error), (1, None));
+        let saved = stored_draft(&actor).await;
+        assert_eq!(saved.mode, Some(RoutingMode::Rules));
+        assert_eq!(saved.lan_direct, Some(false));
+        assert!(saved.local_vpn_direct);
+        let reference = saved.ru_direct.as_ref().expect("RU Direct");
+        assert!(reference.enabled && reference.snapshot == presets::BUILTIN_SNAPSHOT);
+        actor.emit();
+        assert_eq!(actor.state.routing_mode, RoutingMode::Rules);
+        assert!(!actor.state.routing_lan_direct);
+        assert!(actor.state.routing_local_vpn_direct && actor.state.routing_ru_direct);
+        assert_eq!(
+            routing_exclusions(&actor.state.routing),
+            yonik_linux::system_client::LocalExclusions {
+                lan: false,
+                local_vpn: true
+            }
+        );
+
+        // Чужая ревизия отклоняется без записи.
+        assert_eq!(
+            send(&mut actor, simple("all", true, true, true, 0, 2))
+                .await
+                .expect_err("устаревшая ревизия")
+                .0,
+            "routing_stale"
+        );
+        assert_eq!(actor.routing_revision, Some(1));
+        assert_eq!(actor.state.routing.mode, Some(RoutingMode::Rules));
+        let ack = actor.state.routing_ack.as_ref().expect("ACK");
+        assert_eq!((ack.request_id, ack.error), (2, Some("routing_stale")));
+
+        // Выключение RU Direct оставляет ссылку, «Всё через VPN» её не трогает.
+        send(&mut actor, simple("all", true, false, false, 1, 3))
+            .await
+            .expect("всё через VPN");
+        assert_eq!(actor.routing_revision, Some(2));
+        let saved = stored_draft(&actor).await;
+        assert_eq!(saved.mode, Some(RoutingMode::All));
+        assert!(saved.ru_direct.as_ref().is_some_and(|r| !r.enabled));
+        assert_eq!(
+            routing_exclusions(&actor.state.routing),
+            yonik_linux::system_client::LocalExclusions {
+                lan: true,
+                local_vpn: false
+            }
+        );
+
+        // Включение при уже действующем своём списке не подменяет его встроенным.
+        let custom = "b".repeat(64);
+        actor.state.routing.ru_direct = Some(crate::editor::PresetReference {
+            snapshot: custom.clone(),
+            enabled: true,
+        });
+        send(&mut actor, simple("all", false, true, false, 2, 4))
+            .await
+            .expect("свой список сохраняется");
+        let saved = stored_draft(&actor).await;
+        assert_eq!(
+            saved.ru_direct.as_ref().map(|r| r.snapshot.as_str()),
+            Some(custom.as_str())
+        );
+        // Своего списка без store нет: в «Всё через VPN» он не разрешается и не
+        // блокирует, в «По правилам» сохранение отклоняется.
+        actor.state.ready = true;
+        actor.emit();
+        assert!(actor.state.routing_preset.is_none());
+        assert_eq!(
+            send(&mut actor, simple("rules", false, true, false, 3, 5))
+                .await
+                .expect_err("пресет недоступен")
+                .0,
+            "storage"
+        );
+        assert_eq!(actor.routing_revision, Some(3));
+        drop(actor);
+        drop(lock);
+        std::fs::remove_dir_all(path).expect("fixture");
+    }
+    #[tokio::test]
+    async fn всё_через_vpn_не_применяет_и_не_удаляет_свои_правила() {
+        use crate::editor::RoutingMode;
+        let (mut actor, lock, path) = fixture().await;
+        actor.presets = None;
+        send(
+            &mut actor,
+            serde_json::json!({"command":"edit_routing","expected_revision":0,"request_id":1,
+                "create":true,"confirm_broad":false,"rule":{"id":1,"enabled":true,
+                "executables":[],"domains":[],"destinations":["192.0.2.0/24"],"action":"direct"}}),
+        )
+        .await
+        .expect("правило");
+        assert_eq!(actor.state.routing.effective_mode(), RoutingMode::Rules);
+        let explain = |actor: &Actor| {
+            actor
+                .state
+                .routing
+                .explain_with_policy(
+                    "192.0.2.7",
+                    actor
+                        .effective_policy(&actor.state.routing)
+                        .expect("политика"),
+                )
+                .expect("объяснение")
+        };
+        assert_eq!(explain(&actor)["action"], "Direct");
+        send(&mut actor, simple("all", false, false, false, 1, 2))
+            .await
+            .expect("всё через VPN");
+        let policy = actor
+            .effective_policy(&actor.state.routing)
+            .expect("политика");
+        assert!(policy.user_rules.is_empty() && policy.preset_rules.is_empty());
+        assert_eq!(policy.default_action, yonik_domain::Action::Proxy);
+        assert_eq!(explain(&actor)["action"], "Proxy");
+        let (inline, revision) = actor.current_inline_policy().expect("политика System");
+        assert_eq!(revision, 2);
+        assert!(inline.policy().policy().user_rules.is_empty());
+        assert_eq!(
+            stored_draft(&actor).await.rules.len(),
+            1,
+            "правило сохранено"
+        );
+        send(&mut actor, simple("rules", false, false, false, 2, 3))
+            .await
+            .expect("по правилам");
+        assert_eq!(explain(&actor)["action"], "Direct");
+        drop(actor);
+        drop(lock);
+        std::fs::remove_dir_all(path).expect("fixture");
+    }
+    #[test]
+    fn routing_simple_отклоняет_неизвестный_режим() {
+        let mut command = simple("rules", true, true, true, 0, 1);
+        assert!(serde_json::from_value::<Command>(command.clone()).is_ok());
+        command["mode"] = serde_json::json!("global");
+        assert!(serde_json::from_value::<Command>(command.clone()).is_err());
+        let legacy = serde_json::json!({"command":"routing_local_vpn","enabled":true,
+            "expected_revision":0,"request_id":1});
+        assert!(serde_json::from_value::<Command>(legacy).is_err());
     }
     #[tokio::test]
     async fn builtin_ru_direct_connects_in_system_mode_with_the_full_policy() {
@@ -6600,28 +6968,21 @@ mod routing_regressions {
         .to_string();
         assert!(request.len() < 64 * 1024, "{}", request.len());
 
-        // Обход через локальный VPN системное подключение пока не поддерживает.
-        send(
-            &mut actor,
-            serde_json::json!({"command":"routing_local_vpn","enabled":true,
-                "expected_revision":1,"request_id":2}),
-        )
-        .await
-        .expect("локальный VPN");
+        // Сети других VPN и LAN исключает helper: подключение доступно, в
+        // запрос уходит только намерение, и он остаётся в лимите D-Bus.
+        send(&mut actor, simple("rules", true, true, true, 1, 2))
+            .await
+            .expect("исключения");
         actor.emit();
-        assert!(!actor.state.can_connect);
-        assert_eq!(
-            actor.connect_blocker(),
-            Some(ConnectBlocker::RoutingLocalVpnSystem)
-        );
-        assert_eq!(
-            actor
-                .current_inline_policy()
-                .err()
-                .expect("System недоступен")
-                .0,
-            "routing_local_vpn_system"
-        );
+        assert!(actor.state.can_connect);
+        assert!(actor.current_inline_policy().is_ok());
+        let exclusions = routing_exclusions(&actor.state.routing);
+        assert!(exclusions.lan && exclusions.local_vpn);
+        let request = serde_json::json!({"version":1,"mode":"system_profile_policy",
+            "engine":"xray","kill_switch":true,"server":server,"policy":wire,
+            "exclusions":exclusions})
+        .to_string();
+        assert!(request.len() < 64 * 1024, "{}", request.len());
         drop(actor);
         drop(lock);
         std::fs::remove_dir_all(path).expect("fixture");
@@ -6734,20 +7095,40 @@ mod routing_regressions {
         );
         actor.routing_revision = revision;
 
-        // Транспортное условие не поддерживается системным подключением,
-        // правило по программе — поддерживается (атрибуцию проверяет helper).
+        // Транспортное условие не поддерживается системным подключением.
         check(
             &mut actor,
             Some(ConnectBlocker::RoutingRuleUnsupported { rule_id: 3 }),
         );
-        actor.state.routing = rule(1, serde_json::json!({"executables": ["/fixture/app"]}));
+        // «Всё через VPN» сохранённое правило не применяет, поэтому оно не
+        // блокирует подключение и не удаляется.
+        actor.state.routing.mode = Some(crate::editor::RoutingMode::All);
         check(&mut actor, None);
+        assert_eq!(actor.state.routing.rules.len(), 1);
+        // Правило по программе поддерживается (атрибуцию проверяет helper), но
+        // helper не совмещает атрибуцию с исключениями LAN и других VPN.
+        // Черновик прежней версии без выбора LAN подключается как раньше:
+        // LAN по умолчанию для него выключена.
+        actor.state.routing = rule(1, serde_json::json!({"executables": ["/fixture/app"]}));
+        assert_eq!(actor.state.routing.lan_direct, None);
+        check(&mut actor, None);
+        actor.state.routing.lan_direct = Some(true);
+        check(&mut actor, Some(ConnectBlocker::RoutingExclusionsAppRules));
+        assert_eq!(
+            serde_json::to_value(actor.state.connect_blocker).expect("dto"),
+            serde_json::json!({"code": "routing_exclusions_app_rules", "target": "routing_rules"})
+        );
+        actor.state.routing.lan_direct = Some(false);
+        check(&mut actor, None);
+        actor.state.routing.local_vpn_direct = true;
+        check(&mut actor, Some(ConnectBlocker::RoutingExclusionsAppRules));
         actor.state.routing = crate::editor::Draft::default();
         actor.state.routing.version = 0;
         check(&mut actor, Some(ConnectBlocker::RoutingInvalid));
+        // Сети других VPN исключает helper: пункт больше не блокирует Connect.
         actor.state.routing = crate::editor::Draft::default();
         actor.state.routing.local_vpn_direct = true;
-        check(&mut actor, Some(ConnectBlocker::RoutingLocalVpnSystem));
+        check(&mut actor, None);
         actor.state.routing = crate::editor::Draft {
             ru_direct: Some(crate::editor::PresetReference {
                 snapshot: "a".repeat(64),
@@ -6804,6 +7185,108 @@ mod routing_regressions {
         drop(lock);
         std::fs::remove_dir_all(path).expect("fixture");
     }
+    /// «Переподключиться» предлагается только при смене действующей политики
+    /// и заранее называет причину, по которой новая сессия будет отклонена:
+    /// GUI не разрывает сессию, которую не сможет восстановить.
+    #[tokio::test]
+    async fn переподключение_следует_действующей_политике_и_называет_блокер() {
+        let (mut actor, lock, path) = fixture().await;
+        actor.presets = None;
+        actor
+            .source_command(
+                serde_json::from_value(serde_json::json!({
+                    "command": "add_source", "name": "reconnect", "url": "https://example.org/uri",
+                    "local_exception": false, "route": "direct", "hwid_enabled": false
+                }))
+                .expect("источник"),
+            )
+            .await
+            .expect("добавить без fetch");
+        let source = actor.state.source_id.expect("источник");
+        actor.routing_repository().commit_snapshot(source, 1, 0, yonik_linux::SnapshotInput {
+            body: b"vless://00000000-0000-0000-0000-000000000001@example.org:443?security=tls&sni=edge.example#reconnect".to_vec(),
+            metadata: b"{}".to_vec(), validators: None,
+        }).await.expect("snapshot");
+        actor.page().await.expect("проекция");
+        let profile = actor
+            .service()
+            .select_profile(actor.state.profiles[0].id, actor.state.revision)
+            .await
+            .expect("цель");
+        actor.startup_select_profile(profile).await.expect("выбор");
+        actor.state.ready = true;
+        send(&mut actor, simple("all", true, false, false, 0, 1))
+            .await
+            .expect("всё через VPN");
+        // Сессию отмечает так же Connect: ревизия и отпечаток черновика.
+        actor.state.can_stop = true;
+        actor.state.active_routing_revision = actor.routing_revision;
+        actor.state.active_routing_fingerprint = Some(actor.state.routing.effective_fingerprint());
+        actor.emit();
+        assert!(!actor.state.routing_reconnect_needed);
+        assert!(actor.state.reconnect_blocker.is_none());
+
+        // Своё правило в «Всё через VPN» не действует: ревизия новая, а
+        // политика сессии прежняя.
+        send(
+            &mut actor,
+            serde_json::json!({"command":"edit_routing","expected_revision":1,"request_id":2,
+                "create":true,"confirm_broad":false,"rule":{"id":1,"enabled":true,
+                "executables":["/fixture/app"],"domains":[],"destinations":[],"action":"direct"}}),
+        )
+        .await
+        .expect("правило");
+        actor.emit();
+        assert_ne!(actor.state.active_routing_revision, actor.routing_revision);
+        assert!(!actor.state.routing_reconnect_needed);
+
+        // «По правилам» включает правило по приложению вместе с LAN: helper
+        // такую сессию отклонит, причина видна до Stop.
+        send(&mut actor, simple("rules", true, false, false, 2, 3))
+            .await
+            .expect("по правилам");
+        actor.emit();
+        assert!(actor.state.routing_reconnect_needed);
+        assert_eq!(
+            actor.state.connect_blocker,
+            Some(ConnectBlocker::Busy.dto())
+        );
+        assert_eq!(
+            actor.state.reconnect_blocker,
+            Some(ConnectBlocker::RoutingExclusionsAppRules.dto())
+        );
+        let snapshot = serde_json::to_value(&actor.state).expect("снимок");
+        assert_eq!(snapshot["routing_reconnect_needed"], true);
+        assert_eq!(
+            snapshot["reconnect_blocker"]["code"],
+            "routing_exclusions_app_rules"
+        );
+
+        // Без исключений переподключиться можно.
+        send(&mut actor, simple("rules", false, false, false, 3, 4))
+            .await
+            .expect("без LAN");
+        actor.emit();
+        assert!(actor.state.routing_reconnect_needed);
+        assert!(actor.state.reconnect_blocker.is_none());
+
+        // Возврат к применённой политике снимает предложение, без сессии его нет.
+        send(&mut actor, simple("all", true, false, false, 4, 5))
+            .await
+            .expect("обратно");
+        actor.emit();
+        assert!(!actor.state.routing_reconnect_needed);
+        send(&mut actor, simple("rules", false, false, false, 5, 6))
+            .await
+            .expect("по правилам");
+        actor.state.can_stop = false;
+        actor.emit();
+        assert!(!actor.state.routing_reconnect_needed);
+        assert!(actor.state.reconnect_blocker.is_none());
+        drop(actor);
+        drop(lock);
+        std::fs::remove_dir_all(path).expect("fixture");
+    }
     #[tokio::test]
     async fn builtin_ru_direct_activates_without_a_custom_snapshot() {
         let (mut actor, lock, path) = fixture().await;
@@ -6815,7 +7298,9 @@ mod routing_regressions {
         )
         .await
         .expect("включение встроенного источника");
-        let policy = actor.preset_policy(&actor.state.routing).expect("политика");
+        let policy = actor
+            .effective_policy(&actor.state.routing)
+            .expect("политика");
         assert_eq!(policy.preset_rules.len(), 2);
         assert!(inline_policy_conversion::inline_policy(&policy).is_ok());
         let domain = "api.gosuslugi.ru".parse().expect("домен");
@@ -6846,7 +7331,7 @@ mod routing_regressions {
         .expect("выключение встроенного источника");
         assert!(
             actor
-                .preset_policy(&actor.state.routing)
+                .effective_policy(&actor.state.routing)
                 .expect("политика")
                 .preset_rules
                 .is_empty()
@@ -6910,7 +7395,7 @@ mod routing_regressions {
         );
         assert!(actor.state.routing.policy().is_err());
         let policy = actor
-            .preset_policy(&actor.state.routing)
+            .effective_policy(&actor.state.routing)
             .expect("trusted resolve");
         assert_eq!(policy.preset_rules.len(), 2);
         assert_eq!(policy.user_rules[0].id, 1);
@@ -7617,7 +8102,8 @@ fn helper_cause(error: ClientError) -> Cause {
         ClientError::InvalidRequest => Cause::HelperInvalidRequest,
         ClientError::InvalidHandle => Cause::HelperInvalidHandle,
         ClientError::Stale => Cause::HelperStale,
-        ClientError::Protocol => Cause::HelperProtocol,
+        // Старый helper отверг поле нового клиента — тот же рассинхрон версий.
+        ClientError::Protocol | ClientError::Outdated => Cause::HelperProtocol,
         ClientError::Unavailable | ClientError::NotInstalled => Cause::HelperUnavailable,
     }
 }
@@ -7649,7 +8135,7 @@ fn system_error(error: ClientError) -> &'static str {
         ClientError::Busy => "busy",
         ClientError::OwnerLost => "system_owner_lost",
         ClientError::Deadline | ClientError::Timeout => "system_timeout",
-        ClientError::Protocol => "system_version_mismatch",
+        ClientError::Protocol | ClientError::Outdated => "system_version_mismatch",
         _ => "system_unavailable",
     }
 }
@@ -7717,6 +8203,35 @@ mod helper_refusal_tests {
             helper_cause(ClientError::Unavailable)
         );
     }
+
+    /// Helper до исключений отвергает `exclusions` кодом `invalid_request`:
+    /// пользователь получает совет перезапустить помощник, а не проверку
+    /// службы, которая работает (ADR-017, O-16).
+    #[test]
+    fn старый_helper_отвергший_исключения_даёт_рассинхрон_версий() {
+        let context = crate::diagnostics::context::ErrorContext::new(
+            Slot::Error,
+            helper_cause(ClientError::Outdated),
+            None,
+        );
+        assert_eq!(
+            system_error(ClientError::Outdated),
+            "system_version_mismatch"
+        );
+        assert_eq!(context.message_key, system_error(ClientError::Outdated));
+        assert_eq!(context.code, "SYSTEM_VERSION_MISMATCH");
+        // Отказ Prepare ничего не установил: сессия не остаётся.
+        assert!(!flight_may_be_active(
+            true,
+            true,
+            &Err(ClientError::Outdated)
+        ));
+        // Прочие отказы запроса остаются прежними.
+        assert_eq!(
+            system_error(ClientError::InvalidRequest),
+            "system_unavailable"
+        );
+    }
 }
 
 /// Может ли после ошибки мутирующей операции остаться сессия helper. Отказы
@@ -7735,6 +8250,7 @@ fn flight_may_be_active(
         Err(ClientError::Unsupported(_)
             | ClientError::Denied
             | ClientError::InvalidRequest
+            | ClientError::Outdated
             | ClientError::Busy)
     )
 }
@@ -7746,6 +8262,7 @@ pub(crate) enum Operation {
         Box<yonik_import::ServerIntent>,
         Engine,
         Box<yonik_linux::system_policy::InlinePolicy>,
+        yonik_linux::system_client::LocalExclusions,
         i64,
     ),
     Stop,
@@ -7848,7 +8365,7 @@ impl Flight {
             Operation::PolicyConnect(..) | Operation::FullProfile(..)
         );
         let routing_revision = match &operation {
-            Operation::PolicyConnect(_, _, _, revision) => Some(*revision),
+            Operation::PolicyConnect(_, _, _, _, revision) => Some(*revision),
             _ => None,
         };
         let stopping = matches!(operation, Operation::Stop);
@@ -7896,13 +8413,14 @@ impl Flight {
                 }
                 // Флаг `system_tun` из Capabilities здесь не проверяется:
                 // допустимость политики без атрибуции решает helper.
-                Operation::PolicyConnect(server, engine, policy, _) => {
+                Operation::PolicyConnect(server, engine, policy, exclusions, _) => {
                     let prepared = session
                         .prepare_policy(
                             revision,
                             &server,
                             engine,
                             &policy,
+                            exclusions,
                             deadline,
                             cancellation.clone(),
                         )
@@ -8061,6 +8579,7 @@ mod system_recovery_tests {
             ClientError::Unsupported(None),
             ClientError::Denied,
             ClientError::InvalidRequest,
+            ClientError::Outdated,
             ClientError::Busy,
         ] {
             assert!(!flight_may_be_active(true, true, &Err(refusal)));

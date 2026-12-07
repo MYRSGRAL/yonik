@@ -147,6 +147,31 @@ fn трей_отключает_и_разблокирует_по_правилу_b
     assert!(tray.contains("Сеть заблокирована"));
 }
 
+/// «Переподключиться» останавливает сессию `stop` с `reconnect` (Stop без
+/// Unlock): явный `stop` снял бы блокировку kill switch и до новой сессии
+/// трафик шёл бы мимо VPN. Сценарий с fake helper — шаг 5 ниже.
+#[test]
+fn переподключение_останавливает_без_снятия_блокировки() {
+    let source = include_str!("../qml/Main.qml");
+    let reconnect = source
+        .split("function reconnectRouting() {")
+        .nth(1)
+        .and_then(|rest| rest.split("\n    }\n").next())
+        .expect("reconnectRouting");
+    assert!(
+        reconnect.contains(r#"JSON.stringify({command: "stop", reconnect: true})"#),
+        "{reconnect}"
+    );
+    assert!(!reconnect.contains(r#"command: "stop"}"#), "{reconnect}");
+    let continuation = source
+        .split("function continueReconnect(next) {")
+        .nth(1)
+        .and_then(|rest| rest.split("\n    }\n").next())
+        .expect("continueReconnect");
+    assert!(continuation.contains(r#"command: "routing_apply""#));
+    assert!(!continuation.contains("system_unlock"), "{continuation}");
+}
+
 /// Главный экран во время Stop явного отключения (`Stopping` при
 /// `system_busy`, сценарий 12): кнопка «Отключение…» недоступна, а не
 /// «Отключить» рядом с «Состояние сети неизвестно» (user-flow-11).
@@ -519,6 +544,7 @@ fn явное_отключение_снимает_блокировку_в_доч
     probe.select_saved_profile();
     probe.connect();
     let calls = helper.calls().len();
+    let snapshots = probe.mark();
     probe.send(json!({"command":"stop", "reconnect":true}));
     let held = probe.wait(
         "переподключение держит блокировку",
@@ -529,6 +555,13 @@ fn явное_отключение_снимает_блокировку_в_доч
     assert_eq!(effects(&helper, calls), ["Stop"], "без Unlock");
     assert_eq!(held["can_unlock"], true, "{held}");
     assert_eq!(held["network_lock"], "network_locked", "{held}");
+    assert!(held["connection_error"].is_null(), "не обрыв: {held}");
+    for snapshot in probe.since(snapshots) {
+        assert!(
+            !matches!(snapshot["status"].as_str(), Some("NoManagedPolicy")),
+            "блокировка не снималась: {snapshot}"
+        );
+    }
     probe.send(json!({
         "command":"routing_apply", "request_id":4242,
         "expected_revision":held["routing_revision"],

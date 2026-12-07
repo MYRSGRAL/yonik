@@ -173,15 +173,22 @@ ApplicationWindow {
     // Connect. Раздел приходит из backend (connect_blocker.target).
     property int routingTabRequest: -1
     property double routingRuleRequest: 0
+    // «Свои правила» свёрнуты по умолчанию; переход к причине в правилах их раскрывает.
+    property bool routingAdvancedRequest: false
     onSettingsSectionChanged: if (settingsSection !== "routing") routingRuleRequest = 0
+    function openRouting() {
+        settingsOrigin = page
+        page = 2
+        settingsSection = "routing"
+    }
     function openBlockerTarget(blocker) {
         if (!blocker || !blocker.target) return
         if (blocker.target === "servers") { page = 1; return }
-        settingsOrigin = page
-        page = 2
         routingRuleRequest = blocker.rule_id || 0
-        routingTabRequest = blocker.target === "routing_presets" ? 2 : blocker.target === "routing_rules" ? 0 : -1
-        settingsSection = "routing"
+        // Встроенный список RU Direct переключается в простом выборе, правила — в «Свои правила».
+        routingAdvancedRequest = blocker.target === "routing_rules"
+        routingTabRequest = blocker.target === "routing_rules" ? 0 : -1
+        openRouting()
     }
     function blockerText(blocker) {
         return errorText(blocker.code) + (blocker.rule_id ? tr(" Правило #%1.", " Rule #%1.").arg(blocker.rule_id) : "")
@@ -213,6 +220,12 @@ ApplicationWindow {
         commandContext = sourceCommands.indexOf(command.command) >= 0 ? "source" : "connection"
         // Итог прошлого импорта не должен выглядеть результатом нового.
         if (["import_text", "import_file", "import_source", "refresh", "set_source_hwid"].indexOf(command.command) >= 0) importNotice = ""
+        // Ручное подключение или отключение отменяет незавершённое «Переподключиться».
+        // Прошлый отказ переподключения тоже снимается: он больше не о текущей сессии.
+        if (command.command === "stop" || command.command === "connect") {
+            routingReconnectPending = false
+            if (routingCommand === "routing_apply" && !routingPending) routingFeedback = null
+        }
         if (!state.closed) backend.dispatch(JSON.stringify(command))
     }
     // Общий для всех жизней routing Loader; ID используется только для correlation.
@@ -222,8 +235,63 @@ ApplicationWindow {
         catalogRequestSequence += 1
         return catalogRequestSequence
     }
-    // Обход через локальный VPN системное подключение пока не поддерживает.
-    readonly property bool routingLocalVpnSystem: !!state.routing && state.routing.local_vpn_direct === true
+    // Полный профиль Xray задаёт маршрутизацию сам (ADR-014).
+    readonly property bool profileRouting: state.selected_kind === "xray"
+    function routingSummary() {
+        if (profileRouting) return tr("Маршрутизация: задана профилем", "Routing: set by profile")
+        if (state.routing_mode === "all") return tr("Маршрутизация: Всё через VPN", "Routing: Everything through VPN")
+        return state.routing_ru_direct === true ? tr("Маршрутизация: По правилам · РФ напрямую", "Routing: Rule-based · Russia direct")
+            : tr("Маршрутизация: По правилам", "Routing: Rule-based")
+    }
+    // Описание «По правилам» следует фактическому выбору: RU Direct и «Остальной трафик».
+    function routingRulesDescription() {
+        const rest = state.routing ? state.routing.default_action : "proxy"
+        return (state.routing_ru_direct === true ? tr("Российские сайты — напрямую. ", "Russian sites go direct. ") : "")
+            + (rest === "direct" ? tr("Остальной трафик — напрямую.", "Other traffic goes direct.")
+                : rest === "block" ? tr("Остальной трафик блокируется.", "Other traffic is blocked.")
+                : tr("Остальной трафик — через VPN.", "Other traffic goes through VPN."))
+            + tr(" Свои правила тоже действуют.", " Custom rules apply too.")
+    }
+    // Простой выбор отправляет полное желаемое состояние одной командой с CAS.
+    function sendRoutingSimple(changes) {
+        return sendRouting(Object.assign({command: "routing_simple", mode: state.routing_mode === "all" ? "all" : "rules",
+            lan: state.routing_lan_direct === true, ru_direct: state.routing_ru_direct === true,
+            local_vpn: state.routing_local_vpn_direct === true}, changes))
+    }
+    // Сессия исполняет не ту политику, что задаёт черновик: изменения ждут
+    // переподключения. Правка, не меняющая действующую политику, его не требует.
+    readonly property bool routingReconnectNeeded: state.can_stop === true && state.routing_reconnect_needed === true
+    // Отказ «Переподключиться» виден и после отключения, до следующей команды.
+    readonly property bool routingReconnectFailed: routingCommand === "routing_apply" && !routingPending
+        && !!(routingFeedback && routingFeedback.error)
+    // «Переподключиться»: `stop` с `reconnect: true` (Stop без Unlock), затем
+    // routing_apply с проверкой текущей ревизии и выбора. Блокировка kill switch
+    // держится до новой сессии: окна, когда трафик идёт мимо VPN, нет (ADR-018).
+    property bool routingReconnectPending: false
+    function reconnectRouting() {
+        // Причину отказа новой сессии backend называет до Stop: сессию, которую
+        // нельзя восстановить с текущим черновиком, кнопка не разрывает.
+        if (routingReconnectPending || !routingReconnectNeeded || state.reconnect_blocker || state.system_busy || routingPending || state.closed) return
+        // Флаг ставится до dispatch: синхронный отказ передачи успевает его снять.
+        routingReconnectPending = true
+        commandContext = "connection"
+        backend.dispatch(JSON.stringify({command: "stop", reconnect: true}))
+    }
+    function continueReconnect(next) {
+        if (!routingReconnectPending) return
+        if (next.connection_error) { routingReconnectPending = false; return }
+        if (next.can_stop || next.system_busy || next.busy) return
+        routingReconnectPending = false
+        // Причина, появившаяся уже после Stop, не теряется молча: routing_apply
+        // вернёт её в routing_ack, а без выбора сервера её берём из снимка.
+        if (typeof next.selected_profile !== "number" || typeof next.source_generation !== "number") {
+            routingCommand = "routing_apply"
+            routingFeedback = {error: next.connect_blocker ? next.connect_blocker.code : "profile_required"}
+            return
+        }
+        sendRouting({command: "routing_apply", source_generation: next.source_generation, snapshot_revision: next.revision, selected_profile_id: next.selected_profile})
+    }
+    property string routingCommand: ""
     property bool routingPending: false
     property double routingRequestId: 0
     property double routingExpectedSavedId: 0
@@ -243,6 +311,7 @@ ApplicationWindow {
         routingExpectedSavedId = command.command === "edit_routing" ? command.rule.id : 0
         routingFeedback = null
         routingPending = true
+        routingCommand = command.command
         commandContext = "routing"
         backend.dispatch(JSON.stringify(command))
         return routingRequestId
@@ -274,6 +343,7 @@ ApplicationWindow {
             if (next && Object.keys(next).length === 0) return
             if (next && typeof next.error === "string" && !Array.isArray(next.sources) && !Array.isArray(next.profiles)) {
                 if (commandContext === "routing") completeRouting({request_id: routingRequestId, error: next.error, saved_id: null})
+                routingReconnectPending = false
                 const update = commandContext === "source" ? {error: next.error, source_error: next.error} : {error: next.error, connection_error: next.error}
                 if (next.maintenance_ack && typeof next.maintenance_ack === "object") update.maintenance_ack = next.maintenance_ack
                 if (next.logs && typeof next.logs === "object" && !Array.isArray(next.logs) && typeof next.logs.request_id === "string") update.logs = next.logs
@@ -309,6 +379,7 @@ ApplicationWindow {
             state = next
             if (next.startup && next.startup.request_id === startupPending && next.startup.save !== "pending") startupPending = ""
             completeRouting(next.routing_ack)
+            continueReconnect(next)
             if (searchQueued && !next.busy && !next.pending) searchDelay.restart()
             parseError = ""
             if (window.localImportActive && next.busy) window.localImportObserved = true
@@ -485,14 +556,14 @@ ApplicationWindow {
             system_local_exclusion_too_broad: ["Подсеть другого VPN слишком широкая, чтобы пустить её мимо туннеля. Выключите «Сети других VPN напрямую» или сузьте маршруты этого VPN.", "Another VPN's subnet is too broad to bypass the tunnel. Turn off “Other VPN networks direct” or narrow that VPN's routes."],
             system_local_exclusion_overlap: ["Подсеть другого VPN пересекает адрес прокси, его DNS или туннеля. Выключите «Сети других VPN напрямую» или отключите этот VPN.", "Another VPN's subnet overlaps the proxy, its DNS or the tunnel address. Turn off “Other VPN networks direct” or disconnect that VPN."],
             system_local_exclusion_limit: ["Слишком много локальных сетей или сетей других VPN, чтобы пустить их мимо туннеля. Выключите «Локальная сеть напрямую» или «Сети других VPN напрямую».", "Too many local or other VPN networks to bypass the tunnel. Turn off “Local network direct” or “Other VPN networks direct”."],
-            routing_local_vpn_system: ["«IP-подсети локальных VPN напрямую» пока не работает с системным подключением. Выключите пункт в «Маршрутизация → Пресеты».", "“Route local VPN IP subnets directly” does not work with the system connection yet. Turn it off in Routing → Presets."],
-            routing_preset_unavailable: ["Список «Российские сервисы напрямую» недоступен. Проверьте его в «Маршрутизация → Пресеты» или выключите.", "The “Russian services direct” list is unavailable. Check it in Routing → Presets or turn it off."],
+            routing_preset_unavailable: ["Список «Российские сайты и сервисы напрямую» недоступен. Выключите этот пункт в разделе «Маршрутизация» или проверьте свой список в «Свои правила».", "The “Russian sites and services direct” list is unavailable. Turn it off in Routing or check your custom list under Custom rules."],
             routing_invalid: ["Правила маршрутизации повреждены или превышают лимит. Проверьте их в разделе «Маршрутизация».", "Routing rules are damaged or exceed the limit. Review them in Routing."],
             full_profile_unsupported: ["Этот полный профиль Xray нельзя подключить. Выберите другой сервер.", "This full Xray profile cannot be connected. Choose another server."],
             full_profile_runtime_missing: ["Компонент Xray для полных профилей не установлен системным пакетом или не подходит к нему. Переустановите пакет yonik.", "The Xray component for full profiles is missing from the system package or does not match it. Reinstall the yonik package."],
             server_unsupported_system: ["Сервер работал только через локальный прокси (устаревший REALITY с ALPN h2) и не поддерживается системным подключением. Выберите другой сервер.", "This server only worked through the local proxy (legacy REALITY with ALPN h2) and is not supported by the system connection. Choose another server."],
             helper_busy: ["Системный помощник выполняет операцию. Подождите.", "The system helper is busy. Please wait."],
-            routing_rule_unsupported: ["Правило маршрутизации нельзя применить: условие не поддерживается. Выключите или измените правило в «Маршрутизация → Правила».", "A routing rule cannot be applied: its condition is unsupported. Disable or edit the rule in Routing → Rules."],
+            routing_rule_unsupported: ["Правило маршрутизации нельзя применить: условие не поддерживается. Выключите или измените правило в «Маршрутизация → Свои правила».", "A routing rule cannot be applied: its condition is unsupported. Disable or edit the rule in Routing → Custom rules."],
+            routing_exclusions_app_rules: ["Правила по приложениям пока нельзя совмещать с исключениями «Локальная сеть напрямую» и «Сети других VPN напрямую». Выключите эти исключения или правила по приложениям в разделе «Маршрутизация».", "Per-application rules can’t be combined with the “Local network direct” and “Other VPN networks direct” exceptions yet. Turn off these exceptions or the per-application rules in Routing."],
             system_denied: ["Нет разрешения на системное подключение.", "System connection authorization denied."],
             system_owner_lost: ["Helper перезапущен. Проверьте состояние сети.", "Helper restarted. Check network state."],
             system_timeout: ["Время ожидания helper истекло. Исход неизвестен.", "Helper timed out. Outcome unknown."],
@@ -526,7 +597,6 @@ ApplicationWindow {
             routing_storage: ["Черновик не сохранён: повреждение или конфликт БД. Исходник сохранён; перезапустите приложение.", "Draft not saved: damaged database or conflict. Original preserved; restart the application."],
             domain: ["Некорректный домен", "Invalid domain"], cidr: ["Некорректный IP/CIDR: проверьте биты сети", "Invalid IP/CIDR: check network bits"],
             executable: ["Введите абсолютный путь без . и .. или точное имя с префиксом name:", "Enter an absolute path without . and .. or an exact name with the name: prefix"],
-            routing_vpn_topology: ["Не удалось прочитать маршруты локальных VPN", "Could not read local VPN routes"],
             broad: ["Подтвердите правило для любого трафика", "Confirm matching all traffic"],
             ports: ["Порты назначения: 1–65535, до 16 непустых диапазонов.", "Destination ports: 1–65535, up to 16 nonempty ranges."],
             ports_overlap: ["Диапазоны портов пересекаются или повторяются.", "Port ranges overlap or repeat."],
@@ -956,6 +1026,40 @@ ApplicationWindow {
                         text: window.tr("Разблокировать сеть", "Unblock network")
                         onClicked: window.send({command: "system_unlock"})
                     }
+                    // Одна строка текущего режима: главный экран не превращается в настройки.
+                    ActionButton {
+                        objectName: "mainRoutingChip"
+                        Layout.alignment: Qt.AlignHCenter
+                        Layout.maximumWidth: homeScroll.availableWidth
+                        Layout.topMargin: window.height < 720 ? 10 : 14
+                        implicitHeight: 34
+                        leftPadding: 14; rightPadding: 14
+                        font.pixelSize: 13
+                        visible: window.state.ready && typeof window.state.routing_mode === "string"
+                        enabled: !window.state.closed && !window.profileRouting
+                        text: window.routingSummary()
+                        onClicked: window.openRouting()
+                    }
+                    // Строка показывает выбор, а сессия ещё работает с прежним:
+                    // без подсказки режим на главном экране расходился бы с трафиком.
+                    SmallLabel {
+                        objectName: "mainRoutingReconnectHint"
+                        Layout.fillWidth: true; horizontalAlignment: Text.AlignHCenter
+                        visible: window.routingReconnectNeeded || window.routingReconnectPending
+                        Layout.topMargin: visible ? 8 : 0
+                        text: window.tr("Новые настройки маршрутизации применятся после переподключения", "New routing settings apply after reconnecting")
+                    }
+                    // С причиной отказа новой сессии кнопки нет: причину показывает раздел.
+                    ActionButton {
+                        objectName: "mainRoutingReconnectButton"
+                        Layout.alignment: Qt.AlignHCenter
+                        Layout.maximumWidth: homeScroll.availableWidth
+                        Layout.topMargin: visible ? 6 : 0
+                        visible: window.routingReconnectPending || (window.routingReconnectNeeded && !window.state.reconnect_blocker)
+                        text: window.routingReconnectPending ? window.tr("Переподключение…", "Reconnecting…") : window.tr("Переподключиться", "Reconnect")
+                        enabled: window.routingReconnectNeeded && !window.state.reconnect_blocker && !window.routingReconnectPending && !window.routingPending && !window.state.system_busy
+                        onClicked: window.reconnectRouting()
+                    }
                     SmallLabel {
                         objectName: "selectedNextServerLabel"
                         Layout.fillWidth: true; horizontalAlignment: Text.AlignHCenter
@@ -1180,7 +1284,7 @@ ApplicationWindow {
                     ColumnLayout {
                         width: settingsIndexScroll.availableWidth
                         spacing: 5
-                        SettingsRow { objectName: "settingsRoutingButton"; text: window.tr("Маршрутизация", "Routing"); description: window.tr("Сохранённые личные правила", "Saved personal rules"); symbol: "⇄"; onClicked: window.settingsSection = "routing" }
+                        SettingsRow { objectName: "settingsRoutingButton"; text: window.tr("Маршрутизация", "Routing"); description: window.state.routing_mode === "all" ? window.tr("Всё через VPN", "Everything through VPN") : window.tr("По правилам", "Rule-based"); symbol: "⇄"; onClicked: window.settingsSection = "routing" }
                         SettingsRow { objectName: "settingsConnectionButton"; text: window.tr("Подключение", "Connection"); description: window.tr("Системный помощник и блокировка сети", "System helper and network lock"); symbol: "◎"; network: true; onClicked: window.settingsSection = "connection" }
                         SettingsRow { objectName: "settingsDiagnosticsButton"; text: window.tr("Диагностика", "Diagnostics"); description: window.tr("Доступность TCP и журнал", "TCP reachability and logs"); symbol: "≋"; network: true; onClicked: window.settingsSection = "diagnostics" }
                         SettingsRow { objectName: "settingsMaintenanceButton"; text: window.tr("Резервная копия", "Backup"); description: window.tr("Зашифрованная копия и восстановление в новый файл", "Encrypted backup and restore to a new file"); symbol: "⇩"; onClicked: window.settingsSection = "maintenance" }
@@ -1221,295 +1325,417 @@ ApplicationWindow {
     Component {
         id: routingPanel
         ColumnLayout {
+            id: routingRoot
             spacing: 10
-            Component.onCompleted: if (window.routingTabRequest >= 0) { routingTabs.currentIndex = window.routingTabRequest; window.routingTabRequest = -1 }
-            SectionTitle { Layout.fillWidth: true; text: window.tr("Маршрутизация", "Routing") }
-            SettingsTabs {
-                id: routingTabs
-                pages: [
-                    {id: "routingRulesTab", label: window.tr("Правила", "Rules")},
-                    {id: "routingEditorTab", label: window.tr("Редактор", "Editor")},
-                    {id: "routingListsTab", label: window.tr("Пресеты", "Presets")},
-                    {id: "routingCheckTab", label: window.tr("Проверка", "Check")}
-                ]
-                onCurrentIndexChanged: if (routingScroll.contentItem) routingScroll.contentItem.contentY = 0
+            // «Свои правила» свёрнуты по умолчанию (ADR-014).
+            property bool advancedOpen: false
+            readonly property bool rulesMode: window.state.routing_mode !== "all"
+            Component.onCompleted: {
+                if (window.routingAdvancedRequest) { advancedOpen = true; window.routingAdvancedRequest = false }
+                if (window.routingTabRequest >= 0) { routingTabs.currentIndex = window.routingTabRequest; window.routingTabRequest = -1 }
             }
+            SectionTitle { Layout.fillWidth: true; text: window.tr("Маршрутизация", "Routing") }
             PanelScroll {
                 id: routingScroll
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 objectName: "routingScroll"
                 ColumnLayout {
-                    id: editor
-                    Layout.minimumWidth: 0
-                    objectName: "routingEditor"
-                    enabled: window.state.selected_kind !== "xray" && window.state.ready && !window.state.closed && !window.routingPending
-                    property double catalogExpectedId: 0
-                    property bool catalogRequestLimit: false
-                    readonly property var displayedCatalog: catalogExpectedId > 0 && window.state.routing_catalog && window.state.routing_catalog.request_id === catalogExpectedId ? window.state.routing_catalog : null
-                    function invalidateCatalog() { catalogExpectedId = 0 }
-                    function requestCatalog(offset) {
-                        invalidateCatalog()
-                        const id = window.nextCatalogRequestId()
-                        catalogRequestLimit = id === 0
-                        if (!id) return
-                        catalogExpectedId = id
-                        window.send({command: "routing_catalog", request_id: id, processes: processCatalog.checked, query: catalogQuery.text, offset: offset})
-                    }
-                    property var formRevision: window.state.routing_revision
-                    property double pendingRequest: 0
-                    property string saveError: ""
-                    function settle() {
-                        const ack = window.routingFeedback
-                        if (!pendingRequest || !ack || ack.request_id !== pendingRequest) return
-                        pendingRequest = 0
-                        saveError = ack.error || ""
-                        if (!saveError) {
-                            selectedId = ack.saved_id
-                            formRevision = window.state.routing_revision
-                        }
-                    }
-                    Connections { target: window; function onRoutingFeedbackChanged() { editor.settle() } }
                     width: routingScroll.availableWidth
                     spacing: 12
-                    property bool advanced: false
-                    property double selectedId: 0
-                    property var transport: undefined
-                    property var platformSources: undefined
-                    function newRule() {
-                        resetPlatformSources()
-                        transport = undefined
-                        selectedId = 0
-                        formRevision = window.state.routing_revision
-                        saveError = ""
-                        executableInput.clear()
-                        domainInput.clear()
-                        cidrInput.clear()
-                        protocolInput.clear()
-                        portInput.clear()
-                        actionInput.currentIndex = 1
-                        domainSubdomains.checked = true
-                        editor.simpleGroup = 1
-                        enabledInput.checked = true
-                        broadInput.checked = false
-                    }
-                    function resetPlatformSources() { platformSources = undefined }
-                    property int simpleGroup: 0
-                    function values(text) { return text.split("\n").map(s => s.trim()).filter(s => s.length > 0) }
-                    function load(rule) {
-                        transport = rule.transport === undefined ? undefined : JSON.parse(JSON.stringify(rule.transport))
-                        protocolInput.text = transport && transport.transport_protocols ? transport.transport_protocols.join(",") : ""
-                        portInput.text = transport && transport.destination_ports ? transport.destination_ports.map(p => p[0] === p[1] ? String(p[0]) : p[0] + "-" + p[1]).join(",") : ""
-                        platformSources = rule.platform_sources === undefined ? undefined : JSON.parse(JSON.stringify(rule.platform_sources))
-                        selectedId = rule.id
-                        formRevision = window.state.routing_revision
-                        saveError = ""
-                        executableInput.text = rule.executables.join("\n")
-                        const suffixesOnly = rule.domains.length > 0 && rule.domains.every(value => value.startsWith("*."))
-                        domainSubdomains.checked = suffixesOnly
-                        domainInput.text = rule.domains.map(value => suffixesOnly ? value.slice(2) : value).join("\n")
-                        const groups = [rule.executables, rule.domains, rule.destinations]
-                        const activeGroups = groups.map((values, index) => values.length ? index : -1).filter(index => index >= 0)
-                        editor.simpleGroup = activeGroups.length ? activeGroups[0] : 1
-                        cidrInput.text = rule.destinations.join("\n")
-                        actionInput.currentIndex = ["proxy", "direct", "block"].indexOf(rule.action)
-                        enabledInput.checked = rule.enabled
-                        broadInput.checked = false
-                    }
-                    function order(id, delta, remove) {
-                        let ids = window.state.routing.rules.map(r => r.id)
-                        let index = ids.indexOf(id)
-                        if (remove) {
-                            window.sendRouting({command: "routing_delete", id: id})
-                            return
-                        }
-                        if (index + delta >= 0 && index + delta < ids.length) {
-                            let other = ids[index + delta]; ids[index + delta] = id; ids[index] = other
-                        }
-                        window.sendRouting({command: "routing_order", ids: ids})
+                    SmallLabel {
+                        objectName: "routingProfileNote"
+                        Layout.fillWidth: true
+                        visible: window.profileRouting
+                        color: window.warning
+                        text: window.tr("Маршрутизация задана профилем: полный профиль Xray применяет собственные правила. Настройки ниже действуют для остальных серверов.", "Routing is set by the profile: a full Xray profile applies its own rules. The settings below apply to other servers.")
                     }
                     ColumnLayout {
-                        visible: routingTabs.currentIndex === 0
+                        id: routingSimple
+                        objectName: "routingSimple"
                         Layout.fillWidth: true
                         Layout.minimumWidth: 0
                         spacing: 8
-                        SmallLabel { Layout.fillWidth: true; text: window.tr("Один набор правил для серверных профилей всех подписок. Изменения действуют при следующем подключении.", "One rule list for server profiles from all subscriptions. Changes take effect on the next connection.") }
-                        ActionButton { Layout.fillWidth: true; text: window.tr("Новое правило", "New rule"); highlighted: true; onClicked: { editor.newRule(); routingTabs.currentIndex = 1 } }
+                        enabled: !window.profileRouting && window.state.ready && !window.state.closed && !window.routingPending && !window.routingReconnectPending && typeof window.state.routing_revision === "number"
                         RowLayout {
-                            objectName: "routingDefaultRow"
-                            PlainLabel { text: window.tr("Остальной трафик", "Other traffic") }
-                            ChoiceBox { model: ["Proxy", "Direct", "Block"]; currentIndex: window.state.routing ? ["proxy", "direct", "block"].indexOf(window.state.routing.default_action) : 0; onActivated: window.sendRouting({command: "routing_default", action: ["proxy", "direct", "block"][currentIndex]}) }
-                        }
-                        Repeater {
-                            model: window.state.routing ? window.state.routing.rules : []
-                            delegate: ColumnLayout {
-                                id: ruleRow
-                                required property var modelData
+                            Layout.fillWidth: true
+                            spacing: 5
+                            ActionButton {
+                                objectName: "routingModeRules"
                                 Layout.fillWidth: true
-                                PlainLabel { objectName: "routingRuleTitle" + ruleRow.modelData.id; Layout.fillWidth: true; color: window.routingRuleRequest === ruleRow.modelData.id ? window.warning : window.ink; text: "#" + ruleRow.modelData.id + " · " + ruleRow.modelData.action + (ruleRow.modelData.enabled ? "" : window.tr(" · выключено", " · disabled")) }
-                                SmallLabel { Layout.fillWidth: true; text: (ruleRow.modelData.transport ? window.tr("Транспортное условие (активация недоступна) · ", "Transport condition (activation unavailable) · ") : "") + (ruleRow.modelData.platform_sources && ruleRow.modelData.platform_sources.length ? window.tr("Платформенный селектор неприменим на Linux", "Platform selector is unsupported on Linux") : (ruleRow.modelData.executables.concat(ruleRow.modelData.domains, ruleRow.modelData.destinations).join(" ∧/∨ ") || window.tr("Любой трафик: перекрывает последующие правила", "Any traffic: shadows following rules"))) }
-                                RowLayout {
-                                    ActionButton { objectName: "routingEdit" + ruleRow.modelData.id; text: window.tr("Изменить", "Edit"); onClicked: { editor.load(ruleRow.modelData); routingTabs.currentIndex = 1 } }
-                                    ActionButton { objectName: "routingUp" + ruleRow.modelData.id; text: "↑"; Accessible.name: window.tr("Выше", "Move up"); onClicked: editor.order(ruleRow.modelData.id, -1, false) }
-                                    ActionButton { text: "↓"; Accessible.name: window.tr("Ниже", "Move down"); onClicked: editor.order(ruleRow.modelData.id, 1, false) }
-                                    ActionButton { text: "×"; Accessible.name: window.tr("Удалить", "Delete"); onClicked: editor.order(ruleRow.modelData.id, 0, true) }
-                                }
-                                ActionButton { objectName: "routingDuplicate" + ruleRow.modelData.id; text: window.tr("Дублировать", "Duplicate"); onClicked: { editor.load(ruleRow.modelData); editor.selectedId = 0; editor.formRevision = window.state.routing_revision; routingTabs.currentIndex = 1 } }
-                                Divider {}
+                                Layout.minimumWidth: 0
+                                text: window.tr("По правилам", "Rule-based")
+                                highlighted: routingRoot.rulesMode
+                                Accessible.checkable: true
+                                Accessible.checked: highlighted
+                                onClicked: if (!routingRoot.rulesMode) window.sendRoutingSimple({mode: "rules"})
+                            }
+                            ActionButton {
+                                objectName: "routingModeAll"
+                                Layout.fillWidth: true
+                                Layout.minimumWidth: 0
+                                text: window.tr("Всё через VPN", "Everything through VPN")
+                                highlighted: !routingRoot.rulesMode
+                                Accessible.checkable: true
+                                Accessible.checked: highlighted
+                                onClicked: if (routingRoot.rulesMode) window.sendRoutingSimple({mode: "all"})
                             }
                         }
-                        ActionButton {
-                            objectName: "routingApplyButton"
-                            text: window.tr("Применить к сети", "Apply to network")
-                            enabled: window.state.selected_kind !== "xray" && !window.routingPending && !window.state.connect_blocker && !window.state.system_recovery_pending && !!window.state.selected_profile && window.state.source_generation !== null
-                            onClicked: window.sendRouting({command: "routing_apply", source_generation: window.state.source_generation, snapshot_revision: window.state.revision, selected_profile_id: window.state.selected_profile})
+                        SmallLabel {
+                            objectName: "routingModeDescription"
+                            Layout.fillWidth: true
+                            text: routingRoot.rulesMode
+                                ? window.routingRulesDescription()
+                                : window.tr("Весь интернет-трафик идёт через сервер. Свои правила и российские сайты не применяются, но сохраняются.", "All internet traffic goes through the server. Custom rules and Russian sites are not applied but are kept.")
+                        }
+                        PlainLabel { Layout.topMargin: 4; text: window.tr("Исключения", "Exceptions"); font.weight: Font.Medium }
+                        CheckBox {
+                            objectName: "routingRuDirect"
+                            Layout.fillWidth: true
+                            text: window.tr("Российские сайты и сервисы напрямую", "Russian sites and services direct")
+                            enabled: routingRoot.rulesMode
+                            checked: window.state.routing_ru_direct === true
+                            nextCheckState: function() { return checkState }
+                            onClicked: window.sendRoutingSimple({ru_direct: !checked})
                         }
                         SmallLabel {
                             Layout.fillWidth: true
-                            visible: window.routingLocalVpnSystem
-                            color: window.warning
-                            text: window.errorText("routing_local_vpn_system")
+                            text: (routingRoot.rulesMode ? window.tr("Банки, Госуслуги, маркетплейсы и сервисы, которые не открываются из-за рубежа, работают без VPN.", "Banks, government and shopping services that block foreign traffic work without VPN.")
+                                : window.tr("Действует только в режиме «По правилам».", "Applies only in Rule-based mode."))
+                                + (window.state.presets && window.state.presets.builtin ? window.tr(" Встроенный список от ", " Built-in list from ") + window.state.presets.builtin.date + "." : "")
                         }
-                        SmallLabel { Layout.fillWidth: true; text: window.tr("Для применения правил системный помощник должен подтвердить доступ. Проверка правил сама по себе не проверяет подключение и привязку приложений.", "The system helper must confirm access before applying rules. Rule validation alone does not verify connectivity or application attribution.") }
-                    }
-                    ColumnLayout {
-                        visible: routingTabs.currentIndex === 1
-                        Layout.fillWidth: true
-                        Layout.minimumWidth: 0
-                        spacing: 8
-                        ActionButton { objectName: "routingModeButton"; text: editor.advanced ? window.tr("Простой режим", "Simple mode") : window.tr("Расширенный режим", "Advanced mode"); onClicked: editor.advanced = !editor.advanced }
-                        SmallLabel { visible: editor.advanced; Layout.fillWidth: true; text: window.tr("Совпасть должны все группы. Внутри группы достаточно одной строки.", "All groups must match. Within each group, one matching line is enough.") }
-                        ChoiceBox { visible: !editor.advanced; model: [window.tr("Программа", "Executable"), window.tr("Домен", "Domain"), "IP / CIDR"]; currentIndex: editor.simpleGroup; onActivated: editor.simpleGroup = currentIndex }
-                        PlainLabel { objectName: "routingRuleIdentity"; text: editor.selectedId ? window.tr("Редактирование #", "Editing #") + editor.selectedId : window.tr("Новое правило", "New rule") }
-                        SmallLabel { visible: editor.advanced || editor.simpleGroup === 0; Layout.fillWidth: true; text: window.tr("Путь или точное имя процесса", "Path or exact process name") }
-                        TextArea { visible: editor.advanced || editor.simpleGroup === 0; id: executableInput; objectName: "routingExecutable"; Layout.fillWidth: true; placeholderText: "/usr/bin/browser\nname:browser"; wrapMode: TextEdit.Wrap; selectByMouse: true }
-                        SmallLabel { visible: editor.advanced || editor.simpleGroup === 0; Layout.fillWidth: true; text: window.tr("Для правил по процессам требуется системная атрибуция. Частичные имена ядро Xray не поддерживает.", "Process rules require system attribution. Xray does not support partial names.") }
-                        ActionButton {
-                            id: catalogToggle
-                            objectName: "routingCatalogToggle"
-                            visible: editor.advanced || editor.simpleGroup === 0
-                            checkable: true
-                            text: checked ? window.tr("Скрыть каталог программ", "Hide applications")
-                                          : window.tr("Выбрать программу…", "Choose an application…")
+                        CheckBox {
+                            objectName: "routingLanDirect"
+                            Layout.fillWidth: true
+                            text: window.tr("Локальная сеть напрямую", "Local network direct")
+                            checked: window.state.routing_lan_direct === true
+                            nextCheckState: function() { return checkState }
+                            onClicked: window.sendRoutingSimple({lan: !checked})
                         }
-                        SettingsGroup {
-                            visible: catalogToggle.visible && catalogToggle.checked
-                            TextField { id: catalogQuery; objectName: "routingCatalogQuery"; onTextChanged: editor.invalidateCatalog(); Layout.fillWidth: true; placeholderText: window.tr("Поиск программы", "Search applications") }
-                            CheckBox { id: processCatalog; objectName: "routingCatalogProcesses"; onCheckedChanged: editor.invalidateCatalog(); text: window.tr("Запущенные процессы", "Running processes") }
-                            ActionButton { objectName: "routingCatalogLoad"; text: window.tr("Загрузить каталог", "Load catalog"); onClicked: editor.requestCatalog(0) }
-                            SmallLabel { objectName: "routingCatalogLimit"; Layout.fillWidth: true; visible: editor.catalogRequestLimit; text: window.tr("Исчерпан счётчик запросов каталога. Перезапустите приложение.", "Catalog request counter exhausted. Restart the application.") }
-                            SmallLabel { Layout.fillWidth: true; text: window.tr("Выберите программу, чтобы подставить её путь. PID нужен только для справки.", "Select an application to insert its path. The PID is shown for reference only.") }
-                            SmallLabel { Layout.fillWidth: true; visible: !!editor.displayedCatalog && editor.displayedCatalog.incomplete; text: window.tr("Каталог неполный: достигнут лимит или нет доступа", "Incomplete catalog: limit reached or access denied") }
-                            Repeater {
-                                objectName: "routingCatalogRows"
-                                model: editor.displayedCatalog ? editor.displayedCatalog.items : []
-                                delegate: ActionButton {
-                                    required property var modelData
-                                    Layout.fillWidth: true
-                                    text: modelData.name + (modelData.pid ? " · PID " + modelData.pid : "") + (modelData.executable ? " · " + modelData.executable : window.tr(" · не поддерживается: ", " · unsupported: ") + modelData.unsupported)
-                                    enabled: !!modelData.executable
-                                    onClicked: { executableInput.text = modelData.executable; catalogToggle.checked = false }
-                                }
-                            }
-                            RowLayout {
-                                visible: !!editor.displayedCatalog && editor.displayedCatalog.total > 32
-                                ActionButton { objectName: "routingCatalogPrevious"; text: window.tr("Назад", "Previous"); enabled: !!editor.displayedCatalog && editor.displayedCatalog.offset > 0; onClicked: editor.requestCatalog(Math.max(0, editor.displayedCatalog.offset - 32)) }
-                                ActionButton { objectName: "routingCatalogNext"; text: window.tr("Далее", "Next"); enabled: !!editor.displayedCatalog && editor.displayedCatalog.offset + 32 < editor.displayedCatalog.total; onClicked: editor.requestCatalog(editor.displayedCatalog.offset + 32) }
-                            }
-                        }
-                        SmallLabel { visible: editor.advanced || editor.simpleGroup === 1; text: window.tr("Домен", "Domain") }
-                        TextArea { visible: editor.advanced || editor.simpleGroup === 1; id: domainInput; objectName: "routingDomain"; Layout.fillWidth: true; placeholderText: "example.org"; wrapMode: TextEdit.Wrap; selectByMouse: true }
-                        CheckBox { id: domainSubdomains; objectName: "routingDomainSubdomains"; visible: editor.advanced || editor.simpleGroup === 1; text: window.tr("Включая поддомены", "Include subdomains") }
-                        SmallLabel { visible: editor.advanced || editor.simpleGroup === 2; text: window.tr("IP или канонический CIDR", "IP or canonical CIDR") }
-                        TextArea { visible: editor.advanced || editor.simpleGroup === 2; id: cidrInput; objectName: "routingCidr"; Layout.fillWidth: true; placeholderText: "192.0.2.0/24"; wrapMode: TextEdit.Wrap; selectByMouse: true }
-                        SmallLabel { visible: editor.advanced; Layout.fillWidth: true; text: window.tr("По одному значению на строку. Префикс *. включает поддомены для отдельной строки.", "One value per line. Prefix a domain with *. to include its subdomains.") }
-                        SettingsGroup {
-                            visible: editor.advanced || editor.transport !== undefined
-                            SmallLabel { Layout.fillWidth: true; text: window.tr("Транспорт: TCP или UDP. До 16 диапазонов портов назначения (1–65535). Активация пока недоступна.", "Transport: TCP or UDP. Up to 16 destination port ranges (1–65535). Activation is unavailable.") }
-                            TextField { id: protocolInput; objectName: "routingProtocols"; Layout.fillWidth: true; maximumLength: 7; placeholderText: "tcp,udp" }
-                            TextField { id: portInput; objectName: "routingPorts"; Layout.fillWidth: true; maximumLength: 191; placeholderText: "443,8000-8080" }
-                        }
-                        ChoiceBox { id: actionInput; model: ["Proxy", "Direct", "Block"] }
-                        CheckBox { id: enabledInput; objectName: "routingEnabled"; checked: true; text: window.tr("Правило включено", "Rule enabled") }
-                        CheckBox { id: broadInput; text: window.tr("Разрешить для всего трафика", "Confirm matching all traffic") }
-                        RowLayout {
-                            ActionButton {
-                                objectName: "routingSaveRule"
-                                text: window.tr("Подтвердить", "Confirm")
-                                onClicked: {
-                                    const protocols = protocolInput.text.trim()
-                                    const ports = portInput.text.trim()
-                                    if (protocols.length > 7 || ports.length > 191 || (protocols && !/^(tcp|udp)(,(tcp|udp))?$/.test(protocols)) || (ports && !/^\d{1,5}(-\d{1,5})?(,\d{1,5}(-\d{1,5})?)*$/.test(ports))) { editor.saveError = "transport_input"; return }
-                                    editor.transport = protocols || ports || editor.transport !== undefined ? {} : undefined
-                                    if (protocols) editor.transport.transport_protocols = protocols.split(",")
-                                    if (ports) editor.transport.destination_ports = ports.split(",").map(s => { const p = s.split("-").map(Number); return [p[0], p.length === 1 ? p[0] : p[1]] })
-                                    const rules = window.state.routing.rules
-                                    const id = editor.selectedId || (rules.reduce((n, r) => Math.max(n, r.id), 0) + 1)
-                                    const domains = editor.values(domainInput.text).map(value => domainSubdomains.checked && !value.startsWith("*.") ? "*." + value : value)
-                                    editor.saveError = ""
-                                    editor.pendingRequest = window.sendRouting({command: "edit_routing", expected_revision: editor.formRevision, create: editor.selectedId === 0, confirm_broad: broadInput.checked, rule: {id: id, transport: editor.transport, platform_sources: editor.platformSources, enabled: enabledInput.checked, executables: editor.values(executableInput.text), domains: domains, destinations: editor.values(cidrInput.text), action: ["proxy", "direct", "block"][actionInput.currentIndex]}})
-                                    editor.settle()
-                                }
-                            }
-                            ActionButton { text: window.tr("Как новое", "As new"); onClicked: { editor.resetPlatformSources(); editor.selectedId = 0; editor.formRevision = window.state.routing_revision; editor.saveError = "" } }
-                        }
-                        PlainLabel { objectName: "routingSaveError"; Layout.fillWidth: true; visible: !!editor.saveError || !!(window.routingFeedback && window.routingFeedback.error); text: window.errorText(editor.saveError || (window.routingFeedback ? window.routingFeedback.error : "")) }
-                    }
-                    ColumnLayout {
-                        visible: routingTabs.currentIndex === 2
-                        Layout.fillWidth: true
-                        Layout.minimumWidth: 0
-                        spacing: 8
+                        SmallLabel { Layout.fillWidth: true; text: window.tr("Роутер, принтер, NAS и другие устройства вашей сети. DNS-запросы к ним всё равно идут через VPN.", "Router, printers, NAS and other devices on your network. DNS queries to them still go through the VPN.") }
                         CheckBox {
                             objectName: "routingLocalVpnDirect"
-                            text: window.tr("IP-подсети локальных VPN напрямую", "Route local VPN IP subnets directly")
-                            checked: !!window.state.routing && window.state.routing.local_vpn_direct === true
+                            Layout.fillWidth: true
+                            text: window.tr("Сети других VPN напрямую", "Other VPN networks direct")
+                            checked: window.state.routing_local_vpn_direct === true
                             nextCheckState: function() { return checkState }
-                            onClicked: window.sendRouting({command: "routing_local_vpn", enabled: !checked})
+                            onClicked: window.sendRoutingSimple({local_vpn: !checked})
                         }
-                        SmallLabel {
-                            objectName: "routingLocalVpnSystemWarning"
+                        SmallLabel { Layout.fillWidth: true; text: window.tr("Рабочий WireGuard или OpenVPN, запущенный до подключения, продолжит работать вместе с Yonik.", "A work WireGuard or OpenVPN started before connecting keeps working alongside Yonik.") }
+                        PlainLabel {
+                            objectName: "routingSimpleError"
                             Layout.fillWidth: true
-                            visible: window.routingLocalVpnSystem
+                            visible: window.routingCommand === "routing_simple" && !!(window.routingFeedback && window.routingFeedback.error)
                             color: window.warning
-                            text: window.errorText("routing_local_vpn_system")
-                        }
-                        PlainLabel { Layout.fillWidth: true; visible: !!(window.routingFeedback && window.routingFeedback.error); text: window.errorText(window.routingFeedback ? window.routingFeedback.error : "") }
-                        PresetPanel {
-                            Layout.fillWidth: true
-                            Layout.minimumWidth: 0
-                            snapshot: window.state.presets || ({})
-                            routing: window.state.routing || ({})
-                            routingRevision: window.state.routing_revision
-                            language: window.language
-                            onCommand: payload => window.send(payload)
+                            text: window.errorText(window.routingFeedback ? window.routingFeedback.error || "" : "")
                         }
                     }
+                    SettingsGroup {
+                        objectName: "routingReconnectBanner"
+                        visible: window.routingReconnectNeeded || window.routingReconnectPending || window.routingReconnectFailed
+                        SmallLabel { Layout.fillWidth: true; visible: window.routingReconnectNeeded || window.routingReconnectPending; text: window.tr("Подключение работает с прежними настройками маршрутизации.", "The connection still uses the previous routing settings.") }
+                        ActionButton {
+                            objectName: "routingReconnectButton"
+                            Layout.fillWidth: true
+                            visible: window.routingReconnectNeeded || window.routingReconnectPending
+                            highlighted: true
+                            text: window.routingReconnectPending ? window.tr("Переподключение…", "Reconnecting…") : window.tr("Переподключиться, чтобы применить", "Reconnect to apply")
+                            enabled: window.routingReconnectNeeded && !window.state.reconnect_blocker && !window.routingReconnectPending && !window.routingPending && !window.state.system_busy
+                            onClicked: window.reconnectRouting()
+                        }
+                        PlainLabel {
+                            objectName: "routingReconnectBlocker"
+                            Layout.fillWidth: true
+                            visible: window.routingReconnectNeeded && !window.routingReconnectPending && !!window.state.reconnect_blocker
+                            color: window.warning
+                            text: window.state.reconnect_blocker ? window.blockerText(window.state.reconnect_blocker) : ""
+                        }
+                        PlainLabel {
+                            objectName: "routingReconnectError"
+                            Layout.fillWidth: true
+                            visible: window.routingReconnectFailed
+                            color: window.warning
+                            text: window.errorText(window.routingFeedback ? window.routingFeedback.error || "" : "")
+                        }
+                    }
+                    ActionButton {
+                        objectName: "routingAdvancedToggle"
+                        Layout.fillWidth: true
+                        text: routingRoot.advancedOpen ? window.tr("Скрыть свои правила", "Hide custom rules")
+                            : window.tr("Свои правила (%1) ›", "Custom rules (%1) ›").arg(window.state.routing && window.state.routing.rules ? window.state.routing.rules.length : 0)
+                        Accessible.checkable: true
+                        Accessible.checked: routingRoot.advancedOpen
+                        onClicked: routingRoot.advancedOpen = !routingRoot.advancedOpen
+                    }
                     ColumnLayout {
-                        visible: routingTabs.currentIndex === 3
+                        objectName: "routingAdvanced"
+                        visible: routingRoot.advancedOpen
                         Layout.fillWidth: true
                         Layout.minimumWidth: 0
-                        spacing: 8
-                        SmallLabel { objectName: "routingDiagnosticsScope"; Layout.fillWidth: true; text: window.tr("Ограниченная диагностика сохранённой ревизии ", "Limited diagnostics for saved revision ") + window.state.routing_revision + window.tr(". Отсутствие предупреждений не доказывает совместимость. VPN/LAN здесь не настроены.", ". No warnings does not prove compatibility. VPN/LAN are not configured here.") }
-                        SmallLabel { objectName: "routingDiagnosticsIncomplete"; Layout.fillWidth: true; visible: !!window.state.routing_diagnostics && window.state.routing_diagnostics.incomplete; text: window.state.routing_diagnostics && window.isUnsupportedSelector(window.state.routing_diagnostics.error) ? window.tr("Правило #", "Rule #") + window.state.routing_diagnostics.rule_id + window.tr(": селектор неприменим на Linux", ": selector is unsupported on Linux") : window.state.routing_diagnostics && window.state.routing_diagnostics.stale ? window.tr("Отчёт устарел: черновик изменился. Требуется актуальный снимок.", "Report is stale: the draft changed. A current snapshot is required.") : window.tr("Анализ неполный: достигнут лимит или вход не поддерживается.", "Analysis is incomplete: a limit was reached or input is unsupported.") }
-                        Repeater {
-                            model: window.state.routing_diagnostics ? window.state.routing_diagnostics.warnings : []
-                            delegate: SmallLabel {
-                                required property var modelData
+                        spacing: 10
+                        SmallLabel {
+                            objectName: "routingAdvancedModeBanner"
+                            Layout.fillWidth: true
+                            visible: !routingRoot.rulesMode
+                            color: window.warning
+                            text: window.tr("Свои правила действуют только в режиме «По правилам».", "Custom rules apply only in Rule-based mode.")
+                        }
+                        SettingsTabs {
+                            id: routingTabs
+                            pages: [
+                                {id: "routingRulesTab", label: window.tr("Правила", "Rules")},
+                                {id: "routingEditorTab", label: window.tr("Редактор", "Editor")},
+                                {id: "routingListsTab", label: window.tr("Свой список", "Custom list")},
+                                {id: "routingCheckTab", label: window.tr("Проверка", "Check")}
+                            ]
+                        }
+                        ColumnLayout {
+                            id: editor
+                            Layout.minimumWidth: 0
+                            objectName: "routingEditor"
+                            enabled: window.state.selected_kind !== "xray" && window.state.ready && !window.state.closed && !window.routingPending
+                            property double catalogExpectedId: 0
+                            property bool catalogRequestLimit: false
+                            readonly property var displayedCatalog: catalogExpectedId > 0 && window.state.routing_catalog && window.state.routing_catalog.request_id === catalogExpectedId ? window.state.routing_catalog : null
+                            function invalidateCatalog() { catalogExpectedId = 0 }
+                            function requestCatalog(offset) {
+                                invalidateCatalog()
+                                const id = window.nextCatalogRequestId()
+                                catalogRequestLimit = id === 0
+                                if (!id) return
+                                catalogExpectedId = id
+                                window.send({command: "routing_catalog", request_id: id, processes: processCatalog.checked, query: catalogQuery.text, offset: offset})
+                            }
+                            property var formRevision: window.state.routing_revision
+                            property double pendingRequest: 0
+                            property string saveError: ""
+                            function settle() {
+                                const ack = window.routingFeedback
+                                if (!pendingRequest || !ack || ack.request_id !== pendingRequest) return
+                                pendingRequest = 0
+                                saveError = ack.error || ""
+                                if (!saveError) {
+                                    selectedId = ack.saved_id
+                                    formRevision = window.state.routing_revision
+                                }
+                            }
+                            Connections { target: window; function onRoutingFeedbackChanged() { editor.settle() } }
+                            Layout.fillWidth: true
+                            spacing: 12
+                            property bool advanced: false
+                            property double selectedId: 0
+                            property var transport: undefined
+                            property var platformSources: undefined
+                            function newRule() {
+                                resetPlatformSources()
+                                transport = undefined
+                                selectedId = 0
+                                formRevision = window.state.routing_revision
+                                saveError = ""
+                                executableInput.clear()
+                                domainInput.clear()
+                                cidrInput.clear()
+                                protocolInput.clear()
+                                portInput.clear()
+                                actionInput.currentIndex = 1
+                                domainSubdomains.checked = true
+                                editor.simpleGroup = 1
+                                enabledInput.checked = true
+                                broadInput.checked = false
+                            }
+                            function resetPlatformSources() { platformSources = undefined }
+                            property int simpleGroup: 0
+                            function values(text) { return text.split("\n").map(s => s.trim()).filter(s => s.length > 0) }
+                            function load(rule) {
+                                transport = rule.transport === undefined ? undefined : JSON.parse(JSON.stringify(rule.transport))
+                                protocolInput.text = transport && transport.transport_protocols ? transport.transport_protocols.join(",") : ""
+                                portInput.text = transport && transport.destination_ports ? transport.destination_ports.map(p => p[0] === p[1] ? String(p[0]) : p[0] + "-" + p[1]).join(",") : ""
+                                platformSources = rule.platform_sources === undefined ? undefined : JSON.parse(JSON.stringify(rule.platform_sources))
+                                selectedId = rule.id
+                                formRevision = window.state.routing_revision
+                                saveError = ""
+                                executableInput.text = rule.executables.join("\n")
+                                const suffixesOnly = rule.domains.length > 0 && rule.domains.every(value => value.startsWith("*."))
+                                domainSubdomains.checked = suffixesOnly
+                                domainInput.text = rule.domains.map(value => suffixesOnly ? value.slice(2) : value).join("\n")
+                                const groups = [rule.executables, rule.domains, rule.destinations]
+                                const activeGroups = groups.map((values, index) => values.length ? index : -1).filter(index => index >= 0)
+                                editor.simpleGroup = activeGroups.length ? activeGroups[0] : 1
+                                cidrInput.text = rule.destinations.join("\n")
+                                actionInput.currentIndex = ["proxy", "direct", "block"].indexOf(rule.action)
+                                enabledInput.checked = rule.enabled
+                                broadInput.checked = false
+                            }
+                            function order(id, delta, remove) {
+                                let ids = window.state.routing.rules.map(r => r.id)
+                                let index = ids.indexOf(id)
+                                if (remove) {
+                                    window.sendRouting({command: "routing_delete", id: id})
+                                    return
+                                }
+                                if (index + delta >= 0 && index + delta < ids.length) {
+                                    let other = ids[index + delta]; ids[index + delta] = id; ids[index] = other
+                                }
+                                window.sendRouting({command: "routing_order", ids: ids})
+                            }
+                            ColumnLayout {
+                                visible: routingTabs.currentIndex === 0
                                 Layout.fillWidth: true
-                                text: "#" + modelData.rule_id + " ← " + modelData.earlier + (modelData.kind === "shadowed" ? window.tr(" · условия перекрыты старшим правилом", " · conditions shadowed by an earlier rule") : window.tr(" · возможное пересечение; существование потока не доказано", " · possible overlap; existence of a flow is unproven"))
+                                Layout.minimumWidth: 0
+                                spacing: 8
+                                SmallLabel { Layout.fillWidth: true; text: window.tr("Один набор правил для серверных профилей всех подписок. Изменения действуют при следующем подключении.", "One rule list for server profiles from all subscriptions. Changes take effect on the next connection.") }
+                                ActionButton { Layout.fillWidth: true; text: window.tr("Новое правило", "New rule"); highlighted: true; onClicked: { editor.newRule(); routingTabs.currentIndex = 1 } }
+                                RowLayout {
+                                    objectName: "routingDefaultRow"
+                                    PlainLabel { text: window.tr("Остальной трафик", "Other traffic") }
+                                    ChoiceBox { model: ["Proxy", "Direct", "Block"]; currentIndex: window.state.routing ? ["proxy", "direct", "block"].indexOf(window.state.routing.default_action) : 0; onActivated: window.sendRouting({command: "routing_default", action: ["proxy", "direct", "block"][currentIndex]}) }
+                                }
+                                Repeater {
+                                    model: window.state.routing ? window.state.routing.rules : []
+                                    delegate: ColumnLayout {
+                                        id: ruleRow
+                                        required property var modelData
+                                        Layout.fillWidth: true
+                                        PlainLabel { objectName: "routingRuleTitle" + ruleRow.modelData.id; Layout.fillWidth: true; color: window.routingRuleRequest === ruleRow.modelData.id ? window.warning : window.ink; text: "#" + ruleRow.modelData.id + " · " + ruleRow.modelData.action + (ruleRow.modelData.enabled ? "" : window.tr(" · выключено", " · disabled")) }
+                                        SmallLabel { Layout.fillWidth: true; text: (ruleRow.modelData.transport ? window.tr("Транспортное условие (активация недоступна) · ", "Transport condition (activation unavailable) · ") : "") + (ruleRow.modelData.platform_sources && ruleRow.modelData.platform_sources.length ? window.tr("Платформенный селектор неприменим на Linux", "Platform selector is unsupported on Linux") : (ruleRow.modelData.executables.concat(ruleRow.modelData.domains, ruleRow.modelData.destinations).join(" ∧/∨ ") || window.tr("Любой трафик: перекрывает последующие правила", "Any traffic: shadows following rules"))) }
+                                        RowLayout {
+                                            ActionButton { objectName: "routingEdit" + ruleRow.modelData.id; text: window.tr("Изменить", "Edit"); onClicked: { editor.load(ruleRow.modelData); routingTabs.currentIndex = 1 } }
+                                            ActionButton { objectName: "routingUp" + ruleRow.modelData.id; text: "↑"; Accessible.name: window.tr("Выше", "Move up"); onClicked: editor.order(ruleRow.modelData.id, -1, false) }
+                                            ActionButton { text: "↓"; Accessible.name: window.tr("Ниже", "Move down"); onClicked: editor.order(ruleRow.modelData.id, 1, false) }
+                                            ActionButton { objectName: "routingDelete" + ruleRow.modelData.id; text: "×"; Accessible.name: window.tr("Удалить", "Delete"); onClicked: editor.order(ruleRow.modelData.id, 0, true) }
+                                        }
+                                        ActionButton { objectName: "routingDuplicate" + ruleRow.modelData.id; text: window.tr("Дублировать", "Duplicate"); onClicked: { editor.load(ruleRow.modelData); editor.selectedId = 0; editor.formRevision = window.state.routing_revision; routingTabs.currentIndex = 1 } }
+                                        Divider {}
+                                    }
+                                }
+                                SmallLabel { Layout.fillWidth: true; text: window.tr("Для применения правил системный помощник должен подтвердить доступ. Проверка правил сама по себе не проверяет подключение и привязку приложений.", "The system helper must confirm access before applying rules. Rule validation alone does not verify connectivity or application attribution.") }
+                            }
+                            ColumnLayout {
+                                visible: routingTabs.currentIndex === 1
+                                Layout.fillWidth: true
+                                Layout.minimumWidth: 0
+                                spacing: 8
+                                ActionButton { objectName: "routingModeButton"; text: editor.advanced ? window.tr("Простой режим", "Simple mode") : window.tr("Расширенный режим", "Advanced mode"); onClicked: editor.advanced = !editor.advanced }
+                                SmallLabel { visible: editor.advanced; Layout.fillWidth: true; text: window.tr("Совпасть должны все группы. Внутри группы достаточно одной строки.", "All groups must match. Within each group, one matching line is enough.") }
+                                ChoiceBox { visible: !editor.advanced; model: [window.tr("Программа", "Executable"), window.tr("Домен", "Domain"), "IP / CIDR"]; currentIndex: editor.simpleGroup; onActivated: editor.simpleGroup = currentIndex }
+                                PlainLabel { objectName: "routingRuleIdentity"; text: editor.selectedId ? window.tr("Редактирование #", "Editing #") + editor.selectedId : window.tr("Новое правило", "New rule") }
+                                SmallLabel { visible: editor.advanced || editor.simpleGroup === 0; Layout.fillWidth: true; text: window.tr("Путь или точное имя процесса", "Path or exact process name") }
+                                TextArea { visible: editor.advanced || editor.simpleGroup === 0; id: executableInput; objectName: "routingExecutable"; Layout.fillWidth: true; placeholderText: "/usr/bin/browser\nname:browser"; wrapMode: TextEdit.Wrap; selectByMouse: true }
+                                SmallLabel { visible: editor.advanced || editor.simpleGroup === 0; Layout.fillWidth: true; text: window.tr("Для правил по процессам требуется системная атрибуция. Частичные имена ядро Xray не поддерживает.", "Process rules require system attribution. Xray does not support partial names.") }
+                                ActionButton {
+                                    id: catalogToggle
+                                    objectName: "routingCatalogToggle"
+                                    visible: editor.advanced || editor.simpleGroup === 0
+                                    checkable: true
+                                    text: checked ? window.tr("Скрыть каталог программ", "Hide applications")
+                                                  : window.tr("Выбрать программу…", "Choose an application…")
+                                }
+                                SettingsGroup {
+                                    visible: catalogToggle.visible && catalogToggle.checked
+                                    TextField { id: catalogQuery; objectName: "routingCatalogQuery"; onTextChanged: editor.invalidateCatalog(); Layout.fillWidth: true; placeholderText: window.tr("Поиск программы", "Search applications") }
+                                    CheckBox { id: processCatalog; objectName: "routingCatalogProcesses"; onCheckedChanged: editor.invalidateCatalog(); text: window.tr("Запущенные процессы", "Running processes") }
+                                    ActionButton { objectName: "routingCatalogLoad"; text: window.tr("Загрузить каталог", "Load catalog"); onClicked: editor.requestCatalog(0) }
+                                    SmallLabel { objectName: "routingCatalogLimit"; Layout.fillWidth: true; visible: editor.catalogRequestLimit; text: window.tr("Исчерпан счётчик запросов каталога. Перезапустите приложение.", "Catalog request counter exhausted. Restart the application.") }
+                                    SmallLabel { Layout.fillWidth: true; text: window.tr("Выберите программу, чтобы подставить её путь. PID нужен только для справки.", "Select an application to insert its path. The PID is shown for reference only.") }
+                                    SmallLabel { Layout.fillWidth: true; visible: !!editor.displayedCatalog && editor.displayedCatalog.incomplete; text: window.tr("Каталог неполный: достигнут лимит или нет доступа", "Incomplete catalog: limit reached or access denied") }
+                                    Repeater {
+                                        objectName: "routingCatalogRows"
+                                        model: editor.displayedCatalog ? editor.displayedCatalog.items : []
+                                        delegate: ActionButton {
+                                            required property var modelData
+                                            Layout.fillWidth: true
+                                            text: modelData.name + (modelData.pid ? " · PID " + modelData.pid : "") + (modelData.executable ? " · " + modelData.executable : window.tr(" · не поддерживается: ", " · unsupported: ") + modelData.unsupported)
+                                            enabled: !!modelData.executable
+                                            onClicked: { executableInput.text = modelData.executable; catalogToggle.checked = false }
+                                        }
+                                    }
+                                    RowLayout {
+                                        visible: !!editor.displayedCatalog && editor.displayedCatalog.total > 32
+                                        ActionButton { objectName: "routingCatalogPrevious"; text: window.tr("Назад", "Previous"); enabled: !!editor.displayedCatalog && editor.displayedCatalog.offset > 0; onClicked: editor.requestCatalog(Math.max(0, editor.displayedCatalog.offset - 32)) }
+                                        ActionButton { objectName: "routingCatalogNext"; text: window.tr("Далее", "Next"); enabled: !!editor.displayedCatalog && editor.displayedCatalog.offset + 32 < editor.displayedCatalog.total; onClicked: editor.requestCatalog(editor.displayedCatalog.offset + 32) }
+                                    }
+                                }
+                                SmallLabel { visible: editor.advanced || editor.simpleGroup === 1; text: window.tr("Домен", "Domain") }
+                                TextArea { visible: editor.advanced || editor.simpleGroup === 1; id: domainInput; objectName: "routingDomain"; Layout.fillWidth: true; placeholderText: "example.org"; wrapMode: TextEdit.Wrap; selectByMouse: true }
+                                CheckBox { id: domainSubdomains; objectName: "routingDomainSubdomains"; visible: editor.advanced || editor.simpleGroup === 1; text: window.tr("Включая поддомены", "Include subdomains") }
+                                SmallLabel { visible: editor.advanced || editor.simpleGroup === 2; text: window.tr("IP или канонический CIDR", "IP or canonical CIDR") }
+                                TextArea { visible: editor.advanced || editor.simpleGroup === 2; id: cidrInput; objectName: "routingCidr"; Layout.fillWidth: true; placeholderText: "192.0.2.0/24"; wrapMode: TextEdit.Wrap; selectByMouse: true }
+                                SmallLabel { visible: editor.advanced; Layout.fillWidth: true; text: window.tr("По одному значению на строку. Префикс *. включает поддомены для отдельной строки.", "One value per line. Prefix a domain with *. to include its subdomains.") }
+                                SettingsGroup {
+                                    visible: editor.advanced || editor.transport !== undefined
+                                    SmallLabel { Layout.fillWidth: true; text: window.tr("Транспорт: TCP или UDP. До 16 диапазонов портов назначения (1–65535). Активация пока недоступна.", "Transport: TCP or UDP. Up to 16 destination port ranges (1–65535). Activation is unavailable.") }
+                                    TextField { id: protocolInput; objectName: "routingProtocols"; Layout.fillWidth: true; maximumLength: 7; placeholderText: "tcp,udp" }
+                                    TextField { id: portInput; objectName: "routingPorts"; Layout.fillWidth: true; maximumLength: 191; placeholderText: "443,8000-8080" }
+                                }
+                                ChoiceBox { id: actionInput; model: ["Proxy", "Direct", "Block"] }
+                                CheckBox { id: enabledInput; objectName: "routingEnabled"; checked: true; text: window.tr("Правило включено", "Rule enabled") }
+                                CheckBox { id: broadInput; text: window.tr("Разрешить для всего трафика", "Confirm matching all traffic") }
+                                RowLayout {
+                                    ActionButton {
+                                        objectName: "routingSaveRule"
+                                        text: window.tr("Подтвердить", "Confirm")
+                                        onClicked: {
+                                            const protocols = protocolInput.text.trim()
+                                            const ports = portInput.text.trim()
+                                            if (protocols.length > 7 || ports.length > 191 || (protocols && !/^(tcp|udp)(,(tcp|udp))?$/.test(protocols)) || (ports && !/^\d{1,5}(-\d{1,5})?(,\d{1,5}(-\d{1,5})?)*$/.test(ports))) { editor.saveError = "transport_input"; return }
+                                            editor.transport = protocols || ports || editor.transport !== undefined ? {} : undefined
+                                            if (protocols) editor.transport.transport_protocols = protocols.split(",")
+                                            if (ports) editor.transport.destination_ports = ports.split(",").map(s => { const p = s.split("-").map(Number); return [p[0], p.length === 1 ? p[0] : p[1]] })
+                                            const rules = window.state.routing.rules
+                                            const id = editor.selectedId || (rules.reduce((n, r) => Math.max(n, r.id), 0) + 1)
+                                            const domains = editor.values(domainInput.text).map(value => domainSubdomains.checked && !value.startsWith("*.") ? "*." + value : value)
+                                            editor.saveError = ""
+                                            editor.pendingRequest = window.sendRouting({command: "edit_routing", expected_revision: editor.formRevision, create: editor.selectedId === 0, confirm_broad: broadInput.checked, rule: {id: id, transport: editor.transport, platform_sources: editor.platformSources, enabled: enabledInput.checked, executables: editor.values(executableInput.text), domains: domains, destinations: editor.values(cidrInput.text), action: ["proxy", "direct", "block"][actionInput.currentIndex]}})
+                                            editor.settle()
+                                        }
+                                    }
+                                    ActionButton { text: window.tr("Как новое", "As new"); onClicked: { editor.resetPlatformSources(); editor.selectedId = 0; editor.formRevision = window.state.routing_revision; editor.saveError = "" } }
+                                }
+                                PlainLabel { objectName: "routingSaveError"; Layout.fillWidth: true; visible: !!editor.saveError || !!(window.routingFeedback && window.routingFeedback.error); text: window.errorText(editor.saveError || (window.routingFeedback ? window.routingFeedback.error : "")) }
+                            }
+                            ColumnLayout {
+                                visible: routingTabs.currentIndex === 2
+                                Layout.fillWidth: true
+                                Layout.minimumWidth: 0
+                                spacing: 8
+                                PlainLabel { Layout.fillWidth: true; visible: !!(window.routingFeedback && window.routingFeedback.error); text: window.errorText(window.routingFeedback ? window.routingFeedback.error : "") }
+                                PresetPanel {
+                                    Layout.fillWidth: true
+                                    Layout.minimumWidth: 0
+                                    snapshot: window.state.presets || ({})
+                                    routing: window.state.routing || ({})
+                                    routingRevision: window.state.routing_revision
+                                    language: window.language
+                                    onCommand: payload => window.send(payload)
+                                }
+                            }
+                            ColumnLayout {
+                                visible: routingTabs.currentIndex === 3
+                                Layout.fillWidth: true
+                                Layout.minimumWidth: 0
+                                spacing: 8
+                                SmallLabel { objectName: "routingDiagnosticsScope"; Layout.fillWidth: true; text: window.tr("Ограниченная диагностика сохранённой ревизии ", "Limited diagnostics for saved revision ") + window.state.routing_revision + window.tr(". Отсутствие предупреждений не доказывает совместимость. Исключения LAN и других VPN применяет системный помощник, здесь они не учитываются.", ". No warnings does not prove compatibility. LAN and other VPN exceptions are applied by the system helper and are not modeled here.") }
+                                SmallLabel { objectName: "routingDiagnosticsIncomplete"; Layout.fillWidth: true; visible: !!window.state.routing_diagnostics && window.state.routing_diagnostics.incomplete; text: window.state.routing_diagnostics && window.isUnsupportedSelector(window.state.routing_diagnostics.error) ? window.tr("Правило #", "Rule #") + window.state.routing_diagnostics.rule_id + window.tr(": селектор неприменим на Linux", ": selector is unsupported on Linux") : window.state.routing_diagnostics && window.state.routing_diagnostics.stale ? window.tr("Отчёт устарел: черновик изменился. Требуется актуальный снимок.", "Report is stale: the draft changed. A current snapshot is required.") : window.tr("Анализ неполный: достигнут лимит или вход не поддерживается.", "Analysis is incomplete: a limit was reached or input is unsupported.") }
+                                Repeater {
+                                    model: window.state.routing_diagnostics ? window.state.routing_diagnostics.warnings : []
+                                    delegate: SmallLabel {
+                                        required property var modelData
+                                        Layout.fillWidth: true
+                                        text: "#" + modelData.rule_id + " ← " + modelData.earlier + (modelData.kind === "shadowed" ? window.tr(" · условия перекрыты старшим правилом", " · conditions shadowed by an earlier rule") : window.tr(" · возможное пересечение; существование потока не доказано", " · possible overlap; existence of a flow is unproven"))
+                                    }
+                                }
+                                TextField { id: explainTarget; objectName: "routingExplainTarget"; Layout.fillWidth: true; placeholderText: window.tr("IP или домен", "IP or domain"); maximumLength: 253 }
+                                ActionButton { objectName: "routingExplainButton"; text: window.tr("Проверить правило", "Explain saved draft"); onClicked: window.sendRouting({command: "routing_explain", target: explainTarget.text}) }
+                                PlainLabel {
+                                    objectName: "routingExplanation"
+                                    Layout.fillWidth: true
+                                    property var explanation: window.state.routing_explanation
+                                    visible: !!explanation && explanation.revision === window.state.routing_revision && explanation.request_id === window.routingRequestId
+                                    text: !explanation ? "" : explanation.result.status === "fixture" ? window.tr("Предварительный расчёт: ", "Preliminary evaluation: ") + explanation.result.action + " · " + explanation.result.origin + (explanation.result.caveat === "local_vpn_exclusion" ? window.tr(" (если подсеть адреса маршрутизирует другой VPN, системный помощник выведет его из туннеля)", " (if another VPN routes this address's subnet, the system helper takes it out of the tunnel)") : "") : window.tr("Неизвестно: ", "Unknown: ") + (explanation.result.reason === "application_witness_missing" ? window.tr("нет подтверждённой атрибуции приложения", "no verified application attribution") : (explanation.result.reason === "dns_witness_missing" || explanation.result.reason === "dns_missing") ? window.tr("нет подтверждённых DNS-данных", "no verified DNS evidence") : window.isUnsupportedSelector(explanation.result.reason) ? window.tr("неприменимый селектор правила #", "unsupported selector in rule #") + explanation.result.rule_id : explanation.result.reason === "helper_exclusion" ? window.tr("адрес может идти мимо туннеля по исключению локальной сети или другого VPN, его применяет системный помощник", "the address may bypass the tunnel through a local network or other VPN exception applied by the system helper") : explanation.result.reason === "evaluation_rejected" ? window.tr("вход отклонён вычислителем", "input rejected by evaluator") : window.tr("причина недоступна", "reason unavailable")) + window.tr(". Это не проверка применения.", ". This does not verify application of routing.")
+                                }
+                                // Конец блока проверки маршрутов.
                             }
                         }
-                        TextField { id: explainTarget; objectName: "routingExplainTarget"; Layout.fillWidth: true; placeholderText: window.tr("IP или домен", "IP or domain"); maximumLength: 253 }
-                        ActionButton { objectName: "routingExplainButton"; text: window.tr("Проверить правило", "Explain saved draft"); onClicked: window.sendRouting({command: "routing_explain", target: explainTarget.text}) }
-                        PlainLabel {
-                            objectName: "routingExplanation"
-                            Layout.fillWidth: true
-                            property var explanation: window.state.routing_explanation
-                            visible: !!explanation && explanation.revision === window.state.routing_revision && explanation.request_id === window.routingRequestId
-                            text: !explanation ? "" : explanation.result.status === "fixture" ? window.tr("Предварительный расчёт: ", "Preliminary evaluation: ") + explanation.result.action + " · " + explanation.result.origin : window.tr("Неизвестно: ", "Unknown: ") + (explanation.result.reason === "application_witness_missing" ? window.tr("нет подтверждённой атрибуции приложения", "no verified application attribution") : (explanation.result.reason === "dns_witness_missing" || explanation.result.reason === "dns_missing") ? window.tr("нет подтверждённых DNS-данных", "no verified DNS evidence") : window.isUnsupportedSelector(explanation.result.reason) ? window.tr("неприменимый селектор правила #", "unsupported selector in rule #") + explanation.result.rule_id : explanation.result.reason === "vpn_topology_required" ? window.tr("нужен снимок маршрутов VPN", "VPN route snapshot required") : explanation.result.reason === "evaluation_rejected" ? window.tr("вход отклонён вычислителем", "input rejected by evaluator") : window.tr("причина недоступна", "reason unavailable")) + window.tr(". Это не проверка применения.", ". This does not verify application of routing.")
-                        }
-                        // Конец блока проверки маршрутов.
                     }
                 }
             }

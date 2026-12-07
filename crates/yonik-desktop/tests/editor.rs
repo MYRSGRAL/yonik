@@ -355,12 +355,10 @@ fn p07_closed_v2_preserves_disabled_and_rejects_enabled_before_witness() {
             .len(),
         1
     );
-    assert!(draft.system_policy().is_ok());
+    // Выключенное правило не мешает активации, включённое называет селектор.
+    assert_eq!(draft.policy().unwrap().unsupported_selector(), None);
     let enabled = Draft::parse(&raw.replace("false", "true")).unwrap();
-    assert!(matches!(
-        enabled.system_policy(),
-        Err(yonik_engine::policy_input::PolicyInputError::UnsupportedSelector(41))
-    ));
+    assert_eq!(enabled.policy().unwrap().unsupported_selector(), Some(41));
     assert_eq!(
         enabled.explain("1.1.1.1").unwrap()["reason"],
         "unsupported_selector"
@@ -488,11 +486,10 @@ fn p07_bounds_and_v2_required_field() {
         ),
     };
     let mut draft = Draft {
-        ru_direct: None,
-        local_vpn_direct: false,
         version: 2,
         rules: vec![rule.clone()],
         default_action: "direct".into(),
+        ..Draft::default()
     };
     assert!(draft.policy().is_ok());
     draft.rules[0]
@@ -568,22 +565,243 @@ fn транспорт_v3_редактор_roundtrip_и_отказ_активац
     let mut rule = draft.rules[0].clone();
     rule.domains = vec!["other.example".into()];
     draft.put(rule, false).unwrap();
-    let wire = draft.system_policy().unwrap();
-    assert!(
-        wire.policy().user_rules[0]
-            .conditions
-            .transport
-            .constrained()
-    );
+    let policy = draft.policy().unwrap();
+    assert!(policy.user_rules[0].conditions.transport.constrained());
+    assert_eq!(policy.unsupported_transport(), None);
     let after = Draft::parse(&draft.json()).unwrap();
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&after.json()).unwrap()["rules"][0]["transport"],
         before["rules"][0]["transport"]
     );
     draft.rules[0].enabled = true;
-    assert!(matches!(
-        draft.system_policy(),
-        Err(yonik_engine::policy_input::PolicyInputError::UnsupportedTransport(1))
-    ));
+    assert_eq!(draft.policy().unwrap().unsupported_transport(), Some(1));
     assert!(Draft::parse(&raw.replace("\"version\":3", "\"version\":2")).is_err());
+}
+
+#[test]
+fn режим_старого_черновика_сохраняет_его_поведение() {
+    use yonik_desktop::editor::{PresetReference, RoutingMode};
+    let parse = |enabled: &str| {
+        Draft::parse(&format!(
+            r#"{{"version":1,"rules":[{{"id":1,"enabled":{enabled},"executables":[],"domains":["example.org"],"destinations":[],"action":"direct"}}],"default_action":"proxy"}}"#
+        ))
+        .expect("черновик")
+    };
+    // Пустой черновик и выключенные правила отправляли всё в прокси.
+    assert_eq!(Draft::default().effective_mode(), RoutingMode::All);
+    assert_eq!(parse("false").effective_mode(), RoutingMode::All);
+    // Включённое правило, RU Direct, сети VPN или другой «Остальной трафик» —
+    // «По правилам».
+    assert_eq!(parse("true").effective_mode(), RoutingMode::Rules);
+    let mut draft = Draft {
+        ru_direct: Some(PresetReference {
+            snapshot: "a".repeat(64),
+            enabled: true,
+        }),
+        ..Draft::default()
+    };
+    assert_eq!(draft.effective_mode(), RoutingMode::Rules);
+    assert!(draft.active_preset().is_some());
+    draft.ru_direct.as_mut().expect("ссылка").enabled = false;
+    assert_eq!(draft.effective_mode(), RoutingMode::All);
+    let draft = Draft {
+        local_vpn_direct: true,
+        ..Draft::default()
+    };
+    assert_eq!(draft.effective_mode(), RoutingMode::Rules);
+    let mut draft = Draft {
+        default_action: "direct".into(),
+        ..Draft::default()
+    };
+    assert_eq!(draft.effective_mode(), RoutingMode::Rules);
+    // Явный выбор сильнее вывода; LAN без выбора включена.
+    draft.mode = Some(RoutingMode::All);
+    assert_eq!(draft.effective_mode(), RoutingMode::All);
+    assert!(Draft::default().effective_lan());
+}
+
+#[test]
+fn lan_без_выбора_выключена_у_черновика_с_правилом_по_программе() {
+    let parse = |enabled: bool| {
+        Draft::parse(&format!(
+            r#"{{"version":1,"rules":[{{"id":1,"enabled":{enabled},"executables":["/usr/bin/firefox"],"domains":[],"destinations":[],"action":"direct"}}],"default_action":"proxy","ru_direct":null}}"#
+        ))
+        .expect("черновик")
+    };
+    // До обновления такой черновик подключался без исключений: LAN по
+    // умолчанию закрыла бы Connect причиной routing_exclusions_app_rules.
+    let mut draft = parse(true);
+    assert_eq!(draft.lan_direct, None);
+    assert!(draft.has_app_rules());
+    assert!(!draft.effective_lan());
+    // Выключенное правило атрибуции не требует.
+    assert!(parse(false).effective_lan());
+    assert!(Draft::default().effective_lan());
+    // Явный выбор главнее умолчания.
+    draft.lan_direct = Some(true);
+    assert!(draft.effective_lan());
+    let plain = Draft {
+        lan_direct: Some(false),
+        ..Draft::default()
+    };
+    assert!(!plain.effective_lan());
+}
+
+#[test]
+fn черновик_без_выбора_пишется_без_новых_полей() {
+    let raw = r#"{"version":1,"rules":[],"default_action":"proxy","ru_direct":null}"#;
+    let draft = Draft::parse(raw).expect("черновик");
+    assert_eq!(draft.json(), raw);
+    assert_eq!(draft.mode, None);
+    assert_eq!(draft.lan_direct, None);
+    let mut chosen = draft.clone();
+    chosen.mode = Some(yonik_desktop::editor::RoutingMode::All);
+    chosen.lan_direct = Some(false);
+    let value: serde_json::Value = serde_json::from_str(&chosen.json()).expect("JSON");
+    assert_eq!(value["mode"], "all");
+    assert_eq!(value["lan_direct"], false);
+    assert_eq!(
+        Draft::parse(&chosen.json()).expect("roundtrip").json(),
+        chosen.json()
+    );
+    let unknown = raw.replace("\"ru_direct\"", "\"mode\":\"global\",\"ru_direct\"");
+    assert!(Draft::parse(&unknown).is_err());
+}
+
+#[test]
+fn новая_установка_по_правилам_с_ru_direct_и_исключениями() {
+    use yonik_desktop::editor::RoutingMode;
+    let snapshot = "c".repeat(64);
+    let draft = Draft::new_install(&snapshot);
+    assert_eq!(draft.effective_mode(), RoutingMode::Rules);
+    assert!(draft.effective_lan() && draft.local_vpn_direct);
+    let reference = draft.active_preset().expect("RU Direct");
+    assert!(reference.enabled && reference.snapshot == snapshot);
+    assert_eq!(draft.default_action, "proxy");
+    assert!(draft.rules.is_empty());
+    assert!(Draft::parse(&draft.json()).is_ok());
+    // Новых полей нет: черновик, сохранённый при первом запуске, читают и
+    // прежние сборки.
+    let value: serde_json::Value = serde_json::from_str(&draft.json()).expect("JSON");
+    assert!(value.get("mode").is_none() && value.get("lan_direct").is_none());
+    // «Всё через VPN» не применяет список, но не стирает ссылку.
+    let mut all = draft.clone();
+    all.mode = Some(RoutingMode::All);
+    assert!(all.active_preset().is_none());
+    assert!(all.ru_direct_enabled());
+}
+
+#[test]
+fn адрес_возможного_исключения_не_объясняется_политикой() {
+    // LAN по умолчанию включена, сети других VPN выключены: helper исключает
+    // только диапазоны LAN, а CGNAT идёт по политике (ADR-015).
+    let mut draft = Draft::default();
+    for address in [
+        "192.168.1.10",
+        "10.1.2.3",
+        "169.254.1.1",
+        "fd00::1",
+        "fe80::1",
+    ] {
+        assert_eq!(
+            draft.explain(address).expect("IP")["reason"],
+            "helper_exclusion",
+            "{address}"
+        );
+    }
+    for address in ["100.64.0.1", "8.8.8.8"] {
+        let explained = draft.explain(address).expect("IP");
+        assert_eq!(explained["origin"], "Default", "{address}");
+        assert!(explained.get("caveat").is_none(), "{address}");
+    }
+    draft.lan_direct = Some(false);
+    assert_eq!(
+        draft.explain("192.168.1.10").expect("IP")["origin"],
+        "Default"
+    );
+    // Сети других VPN: непубличные диапазоны с CGNAT не доказаны, link-local
+    // подсетью VPN не бывает, а публичная подсеть другого VPN возможна.
+    draft.local_vpn_direct = true;
+    for address in ["10.1.2.3", "100.64.0.1", "fd00::1"] {
+        assert_eq!(
+            draft.explain(address).expect("IP")["reason"],
+            "helper_exclusion",
+            "{address}"
+        );
+    }
+    let link_local = draft.explain("169.254.1.1").expect("IP");
+    assert_eq!(link_local["origin"], "Default");
+    assert!(link_local.get("caveat").is_none());
+    let public = draft.explain("198.51.100.5").expect("IP");
+    assert_eq!(public["status"], "fixture");
+    assert_eq!(public["origin"], "Default");
+    assert_eq!(public["caveat"], "local_vpn_exclusion");
+    assert!(
+        draft
+            .explain("example.org")
+            .expect("имя")
+            .get("caveat")
+            .is_none(),
+        "имя без DNS не объясняется"
+    );
+}
+
+#[test]
+fn отпечаток_меняется_только_с_действующей_политикой() {
+    use yonik_desktop::editor::{PresetReference, RoutingMode};
+    let mut draft = Draft {
+        mode: Some(RoutingMode::Rules),
+        ..Draft::default()
+    };
+    draft
+        .put(
+            RuleInput {
+                transport: None,
+                platform_sources: None,
+                id: 7,
+                enabled: true,
+                executables: vec![],
+                domains: vec![],
+                destinations: vec!["192.0.2.0/24".into()],
+                action: "direct".into(),
+            },
+            false,
+        )
+        .expect("правило");
+    let rules = draft.effective_fingerprint();
+    assert_eq!(draft.clone().effective_fingerprint(), rules);
+    // Выключенное правило не действует: его правка политику не меняет.
+    let mut disabled = draft.clone();
+    disabled.rules[0].enabled = false;
+    let without = disabled.effective_fingerprint();
+    assert_ne!(without, rules);
+    disabled.rules[0].destinations = vec!["198.51.100.0/24".into()];
+    assert_eq!(disabled.effective_fingerprint(), without);
+    // «Остальной трафик», RU Direct и исключения действуют.
+    let mut changed = draft.clone();
+    changed.default_action = "block".into();
+    assert_ne!(changed.effective_fingerprint(), rules);
+    let mut changed = draft.clone();
+    changed.ru_direct = Some(PresetReference {
+        snapshot: "c".repeat(64),
+        enabled: true,
+    });
+    assert_ne!(changed.effective_fingerprint(), rules);
+    let mut changed = draft.clone();
+    changed.lan_direct = Some(false);
+    assert_ne!(changed.effective_fingerprint(), rules);
+    // «Всё через VPN» не применяет правила и RU Direct, но исключения — да.
+    let mut all = draft.clone();
+    all.mode = Some(RoutingMode::All);
+    let everything = all.effective_fingerprint();
+    assert_ne!(everything, rules);
+    all.rules.clear();
+    all.ru_direct = Some(PresetReference {
+        snapshot: "c".repeat(64),
+        enabled: true,
+    });
+    all.default_action = "direct".into();
+    assert_eq!(all.effective_fingerprint(), everything);
+    all.local_vpn_direct = true;
+    assert_ne!(all.effective_fingerprint(), everything);
 }

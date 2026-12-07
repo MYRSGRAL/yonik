@@ -26,6 +26,16 @@ pub struct PresetReference {
     pub snapshot: String,
     pub enabled: bool,
 }
+/// Простой выбор маршрутизации (ADR-014).
+///
+/// «Всё через VPN» не применяет свои правила и RU Direct, но не удаляет их:
+/// возврат к «По правилам» восстанавливает прежнюю политику.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutingMode {
+    All,
+    Rules,
+}
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Draft {
@@ -36,6 +46,13 @@ pub struct Draft {
     pub ru_direct: Option<PresetReference>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub local_vpn_direct: bool,
+    /// `None` — черновик до простого выбора; режим выводит `effective_mode`.
+    /// Поля режима и LAN пишутся только после явного выбора, поэтому
+    /// нетронутый черновик остаётся читаемым прежними сборками.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<RoutingMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lan_direct: Option<bool>,
 }
 impl Default for Draft {
     fn default() -> Self {
@@ -45,7 +62,38 @@ impl Default for Draft {
             default_action: "proxy".into(),
             ru_direct: None,
             local_vpn_direct: false,
+            mode: None,
+            lan_direct: None,
         }
+    }
+}
+/// Адрес из диапазонов, внутри которых helper ищет LAN (ADR-015): RFC 1918,
+/// link-local и ULA. CGNAT не входит: на uplink это сегмент провайдера.
+/// Точный набор префиксов helper вычисляет из маршрутов хоста.
+fn in_lan_ranges(address: std::net::IpAddr) -> bool {
+    match address {
+        std::net::IpAddr::V4(v4) => v4.is_private() || v4.is_link_local(),
+        std::net::IpAddr::V6(v6) => {
+            let first = v6.segments()[0];
+            first & 0xfe00 == 0xfc00 || first & 0xffc0 == 0xfe80
+        }
+    }
+}
+/// Непубличный адрес, обычный для подсетей других VPN: RFC 1918, CGNAT и ULA.
+fn in_vpn_private_ranges(address: std::net::IpAddr) -> bool {
+    match address {
+        std::net::IpAddr::V4(v4) => {
+            let [first, second, ..] = v4.octets();
+            v4.is_private() || (first == 100 && second & 0xc0 == 64)
+        }
+        std::net::IpAddr::V6(v6) => v6.segments()[0] & 0xfe00 == 0xfc00,
+    }
+}
+/// Link-local относится к самому линку: helper не берёт его подсетью VPN.
+fn is_link_local(address: std::net::IpAddr) -> bool {
+    match address {
+        std::net::IpAddr::V4(v4) => v4.is_link_local(),
+        std::net::IpAddr::V6(v6) => v6.segments()[0] & 0xffc0 == 0xfe80,
     }
 }
 fn action(value: &str) -> Result<Action, &'static str> {
@@ -57,6 +105,105 @@ fn action(value: &str) -> Result<Action, &'static str> {
     }
 }
 impl Draft {
+    /// Черновик новой установки (ADR-014): «По правилам», встроенный список
+    /// RU Direct, локальная сеть и сети других VPN напрямую. Режим и LAN
+    /// выводятся (`effective_mode`, `effective_lan`), а не записываются:
+    /// сохранённый при первом запуске черновик читают и прежние сборки.
+    pub fn new_install(builtin_snapshot: &str) -> Self {
+        Self {
+            ru_direct: Some(PresetReference {
+                snapshot: builtin_snapshot.to_owned(),
+                enabled: true,
+            }),
+            local_vpn_direct: true,
+            ..Self::default()
+        }
+    }
+    /// Режим черновика. Без явного выбора «Всё через VPN» получает только
+    /// черновик, который и так отправлял весь трафик в прокси, поэтому
+    /// обновление не меняет поведение существующих пользователей.
+    pub fn effective_mode(&self) -> RoutingMode {
+        self.mode.unwrap_or_else(|| {
+            let everything_proxied = self.default_action == "proxy"
+                && self.rules.iter().all(|rule| !rule.enabled)
+                && !self.ru_direct_enabled()
+                && !self.local_vpn_direct;
+            if everything_proxied {
+                RoutingMode::All
+            } else {
+                RoutingMode::Rules
+            }
+        })
+    }
+    /// Без явного выбора локальная сеть идёт напрямую: в системном
+    /// подключении она раньше не работала вовсе (ADR-014). Исключение —
+    /// черновик с включённым правилом по программе: helper не совмещает
+    /// атрибуцию с исключениями, и LAN по умолчанию закрыла бы подключение,
+    /// которое до обновления работало.
+    pub fn effective_lan(&self) -> bool {
+        self.lan_direct.unwrap_or_else(|| !self.has_app_rules())
+    }
+    /// Есть ли включённое правило по программе (нужна атрибуция helper).
+    pub fn has_app_rules(&self) -> bool {
+        self.rules
+            .iter()
+            .any(|rule| rule.enabled && !rule.executables.is_empty())
+    }
+    /// Включён ли RU Direct (встроенный или свой список) в черновике.
+    pub fn ru_direct_enabled(&self) -> bool {
+        self.ru_direct
+            .as_ref()
+            .is_some_and(|reference| reference.enabled)
+    }
+    /// Ссылка на список RU Direct, который действует в текущем режиме.
+    pub fn active_preset(&self) -> Option<&PresetReference> {
+        self.ru_direct
+            .as_ref()
+            .filter(|reference| reference.enabled)
+            .filter(|_| self.effective_mode() == RoutingMode::Rules)
+    }
+    /// Отпечаток того, что подключение реально исполняет: действующие правила,
+    /// «Остальной трафик», RU Direct и исключения. Сохранённые, но не
+    /// действующие части (выключенные правила, правила и RU Direct в «Всё через
+    /// VPN») в него не входят: их правка не требует переподключения.
+    pub fn effective_fingerprint(&self) -> u64 {
+        #[derive(Serialize)]
+        struct Effective<'a> {
+            lan: bool,
+            local_vpn: bool,
+            rules: Option<Rules<'a>>,
+        }
+        #[derive(Serialize)]
+        struct Rules<'a> {
+            default_action: &'a str,
+            preset: Option<&'a str>,
+            rules: Vec<&'a RuleInput>,
+        }
+        struct Hashing(std::hash::DefaultHasher);
+        impl std::io::Write for Hashing {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                std::hash::Hasher::write(&mut self.0, bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let effective = Effective {
+            lan: self.effective_lan(),
+            local_vpn: self.local_vpn_direct,
+            rules: (self.effective_mode() == RoutingMode::Rules).then(|| Rules {
+                default_action: &self.default_action,
+                preset: self
+                    .active_preset()
+                    .map(|reference| reference.snapshot.as_str()),
+                rules: self.rules.iter().filter(|rule| rule.enabled).collect(),
+            }),
+        };
+        let mut hashing = Hashing(std::hash::DefaultHasher::new());
+        serde_json::to_writer(&mut hashing, &effective).expect("DTO без fallible полей");
+        std::hash::Hasher::finish(&hashing.0)
+    }
     /// Ограниченный отчёт без исходных селекторов и персональных данных.
     pub fn diagnostics(&self) -> serde_json::Value {
         if let Ok(policy) = self.policy() {
@@ -80,7 +227,7 @@ impl Draft {
             .and_then(|p| diagnose(&p, Limits::default()).ok())
         {
             Some(report) => {
-                serde_json::json!({"incomplete": report.truncated || self.local_vpn_direct || self.ru_direct.as_ref().is_some_and(|r| r.enabled),
+                serde_json::json!({"incomplete": report.truncated || self.ru_direct_enabled(),
                 "warnings": report.warnings.iter().map(|w| serde_json::json!({
                     "rule_id": w.rule_id, "earlier": format!("{:?}", w.earlier),
                     "kind": match w.kind { WarningKind::Shadowed => "shadowed", WarningKind::PotentialOverlap => "potential_overlap" }
@@ -120,16 +267,26 @@ impl Draft {
                 serde_json::json!({"status":"unknown", "reason":"application_witness_missing"}),
             );
         }
-        if self.local_vpn_direct {
-            return Ok(serde_json::json!({"status":"unknown", "reason":"vpn_topology_required"}));
+        // Исключения LAN и других VPN применяет helper по своему снимку сети,
+        // а не политика: для адреса из их диапазонов решение здесь не доказано.
+        let address = target.parse::<std::net::IpAddr>().ok();
+        if address.is_some_and(|address| {
+            (self.effective_lan() && in_lan_ranges(address))
+                || (self.local_vpn_direct && in_vpn_private_ranges(address))
+        }) {
+            return Ok(serde_json::json!({"status":"unknown", "reason":"helper_exclusion"}));
         }
+        // Подсеть другого VPN бывает и публичной: решение политики верно, только
+        // если эту подсеть не маршрутизирует другой VPN.
+        let vpn_caveat =
+            self.local_vpn_direct && address.is_some_and(|address| !is_link_local(address));
         let name;
-        let destination = match target.parse() {
-            Ok(address) => Destination::Ip {
+        let destination = match address {
+            Some(address) => Destination::Ip {
                 address,
                 name: None,
             },
-            Err(_) => {
+            None => {
                 name = target.parse::<DomainName>().map_err(|_| "domain")?;
                 Destination::Name {
                     name: &name,
@@ -145,11 +302,15 @@ impl Draft {
                 },
                 &EvaluationContext::default(),
             ) {
-                Evaluation::Decided { .. } if target.parse::<std::net::IpAddr>().is_err() => {
+                Evaluation::Decided { .. } if address.is_none() => {
                     serde_json::json!({"status":"unknown", "reason":"dns_witness_missing"})
                 }
                 Evaluation::Decided { decision, .. } => {
-                    serde_json::json!({"status":"fixture", "action":format!("{:?}", decision.action), "origin":format!("{:?}", decision.origin)})
+                    let mut value = serde_json::json!({"status":"fixture", "action":format!("{:?}", decision.action), "origin":format!("{:?}", decision.origin)});
+                    if vpn_caveat {
+                        value["caveat"] = "local_vpn_exclusion".into();
+                    }
+                    value
                 }
                 Evaluation::NeedResolution(_) => {
                     serde_json::json!({"status":"unknown", "reason":"dns_missing"})
@@ -159,32 +320,6 @@ impl Draft {
                 }
             },
         )
-    }
-    /// Граница активации: storage validation не запрещает сохранение V2.
-    pub fn system_policy(
-        &self,
-    ) -> Result<yonik_engine::policy_wire::SystemPolicy, yonik_engine::policy_input::PolicyInputError>
-    {
-        use yonik_engine::policy_input::PolicyInputError;
-        if self.local_vpn_direct {
-            return Err(PolicyInputError::InvalidPolicy);
-        }
-        let policy = self.policy().map_err(|_| PolicyInputError::InvalidPolicy)?;
-        if let Some(id) = policy.unsupported_selector() {
-            return Err(PolicyInputError::UnsupportedSelector(id));
-        }
-        let rules = self.rules.iter().zip(&policy.user_rules).map(|(r, typed)| {
-            let (suffixes, exact): (Vec<_>, Vec<_>) = r.domains.iter().partition(|s| s.starts_with("*."));
-            let mut row = serde_json::json!({"id":r.id,"enabled":r.enabled,"action":r.action,
-                "domain":exact,"domain_suffix":suffixes.iter().map(|s| &s[2..]).collect::<Vec<_>>(),
-                "ip_cidr":typed.conditions.destinations.iter().map(ToString::to_string).collect::<Vec<_>>(),
-                "executable_paths":r.executables});
-            if let Some(transport) = &r.transport { row["transport"] = serde_json::json!(transport); }
-            if let Some(sources) = &r.platform_sources { row["platform_sources"] = serde_json::json!(sources); }
-            row
-        }).collect::<Vec<_>>();
-        yonik_engine::policy_wire::SystemPolicy::parse(&serde_json::json!({"version":self.version,
-            "default_action":self.default_action,"user_rules":rules,"preset_rules":[],"lan":[],"private_networks":[],"private_domains":[]}).to_string())
     }
     pub fn json(&self) -> String {
         serde_json::to_string(self).expect("DTO без fallible полей")

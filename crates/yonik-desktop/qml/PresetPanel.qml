@@ -28,21 +28,13 @@ ColumnLayout {
     signal command(var payload)
     spacing: 10
     function tr(ru, en) { return language === "ru" ? ru : en }
-    CheckBox {
-        objectName: "presetBuiltinActivate"
-        text: panel.tr("Российские сервисы напрямую", "Russian services direct")
-        checked: panel.builtinSelected && panel.routing.ru_direct.enabled
-        enabled: !panel.snapshot.busy && panel.pendingRequest === 0 && panel.routingRevision !== null
-        nextCheckState: function() { return checkState }
-        onClicked: panel.command({command: "preset_activate", builtin: true, enabled: !checked,
-            expected_revision: panel.routingRevision, request_id: panel.nextRequest()})
-    }
+    // Встроенный список включается в простом выборе раздела; здесь — только свой.
     Label {
         Layout.fillWidth: true
         wrapMode: Text.Wrap
         visible: !!panel.snapshot.builtin
-        text: panel.tr("Домены и IP-подсети из kyoresuas/ru-direct · ", "Domains and IP subnets from kyoresuas/ru-direct · ")
-            + (panel.snapshot.builtin ? panel.snapshot.builtin.date : "")
+        text: panel.tr("Свой список заменяет встроенный (домены и IP-подсети из kyoresuas/ru-direct · ", "A custom list replaces the built-in one (domains and IP subnets from kyoresuas/ru-direct · ")
+            + (panel.snapshot.builtin ? panel.snapshot.builtin.date : "") + ")."
     }
     Label {
         Layout.fillWidth: true

@@ -267,18 +267,10 @@
       "retryable": false
     },
     {
-      "code": "ROUTING_LOCAL_VPN_SYSTEM",
-      "message_key": "routing_local_vpn_system",
-      "ru": "«IP-подсети локальных VPN напрямую» пока не работает с системным подключением. Выключите пункт в «Маршрутизация → Пресеты».",
-      "en": "“Route local VPN IP subnets directly” does not work with the system connection yet. Turn it off in Routing → Presets.",
-      "stage": "operation",
-      "retryable": false
-    },
-    {
       "code": "ROUTING_PRESET_UNAVAILABLE",
       "message_key": "routing_preset_unavailable",
-      "ru": "Список «Российские сервисы напрямую» недоступен. Проверьте его в «Маршрутизация → Пресеты» или выключите.",
-      "en": "The “Russian services direct” list is unavailable. Check it in Routing → Presets or turn it off.",
+      "ru": "Список «Российские сайты и сервисы напрямую» недоступен. Выключите этот пункт в разделе «Маршрутизация» или проверьте свой список в «Свои правила».",
+      "en": "The “Russian sites and services direct” list is unavailable. Turn it off in Routing or check your custom list under Custom rules.",
       "stage": "operation",
       "retryable": false
     },
@@ -325,8 +317,16 @@
     {
       "code": "ROUTING_RULE_UNSUPPORTED",
       "message_key": "routing_rule_unsupported",
-      "ru": "Правило маршрутизации нельзя применить: условие не поддерживается. Выключите или измените правило в «Маршрутизация → Правила».",
-      "en": "A routing rule cannot be applied: its condition is unsupported. Disable or edit the rule in Routing → Rules.",
+      "ru": "Правило маршрутизации нельзя применить: условие не поддерживается. Выключите или измените правило в «Маршрутизация → Свои правила».",
+      "en": "A routing rule cannot be applied: its condition is unsupported. Disable or edit the rule in Routing → Custom rules.",
+      "stage": "operation",
+      "retryable": false
+    },
+    {
+      "code": "ROUTING_EXCLUSIONS_APP_RULES",
+      "message_key": "routing_exclusions_app_rules",
+      "ru": "Правила по приложениям пока нельзя совмещать с исключениями «Локальная сеть напрямую» и «Сети других VPN напрямую». Выключите эти исключения или правила по приложениям в разделе «Маршрутизация».",
+      "en": "Per-application rules can’t be combined with the “Local network direct” and “Other VPN networks direct” exceptions yet. Turn off these exceptions or the per-application rules in Routing.",
       "stage": "operation",
       "retryable": false
     },
@@ -479,14 +479,6 @@
       "message_key": "executable",
       "ru": "Введите абсолютный путь без . и .. или точное имя с префиксом name:",
       "en": "Enter an absolute path without . and .. or an exact name with the name: prefix",
-      "stage": "operation",
-      "retryable": false
-    },
-    {
-      "code": "ROUTING_VPN_TOPOLOGY",
-      "message_key": "routing_vpn_topology",
-      "ru": "Не удалось прочитать маршруты локальных VPN",
-      "en": "Could not read local VPN routes",
       "stage": "operation",
       "retryable": false
     },
