@@ -4,29 +4,24 @@
 
 ## System connection
 
-On the current branch, system TUN and Fake DNS use an installed helper. Network
-changes require access to the system D-Bus and polkit authorization. The helper
-loads engines from a trusted system registry. The matrix lists the tested
+yonik connects only through the system TUN: all system traffic goes through the
+installed helper's tunnel. The local SOCKS5 proxy mode is gone. Network changes
+require access to the system D-Bus and polkit authorization. The connection
+engine is Xray; the helper loads engines from a trusted system registry. The matrix lists the tested
 distribution versions, service managers and graphical sessions.
 [Tested configurations](../superpowers/plans/2026-11-18-linux-tun-dns-portability.md#матрица-проверенных-конфигураций)
 
-For a server profile, choose **System connection** in **Connection mode**.
-To enable Fake DNS, set **Fake DNS domain suffixes** and select **Proxy** as
-the default action. Xray and sing-box are available in this mode. Leaving
-the suffixes empty turns Fake DNS off. Yonik reads `/etc/resolv.conf`, and the
-system DNS manager controls the file. Firefox using system DNS can receive a
-Fake-IP. Firefox using its own DoH receives an address from its chosen provider
-and sends HTTPS through the system TUN.
-
-When CIDR rules need real addresses for Fake DNS names, enter a
-**Fake DNS policy resolver** under **Settings → Connection** and select
-**Save DNS**. Use `IP:port` or `[IPv6]:port` for a DNS-over-TCP server
-reachable through the selected proxy. Clear the field to disable policy DNS
-lookups. Stop the connection before changing the address.
+Settings no longer offer a mode, engine, local proxy address, HTTPS check or
+Fake DNS fields. Values saved by an earlier version do not affect connections.
+When connecting is not possible, the home screen names the specific reason and
+offers a way to fix it. Servers that only worked through the local proxy
+(legacy REALITY with ALPN h2) are not supported by the system connection. The
+error text shows why the helper refused; see `journalctl -b -u yonik-helper`
+for details. **Settings → Connection** shows the helper state and unlocks the
+network.
 
 The build and installation commands below cover base revision
-`48ce74304a3fb7263ccc7e2c06d96394113a687d` and local SOCKS5 on
-Arch/CachyOS x86-64. Full P25 acceptance still covers open work on licensing,
+`48ce74304a3fb7263ccc7e2c06d96394113a687d` on Arch/CachyOS x86-64. Full P25 acceptance still covers open work on licensing,
 runtime composition and performance.
 
 ## Build and verify provenance
@@ -107,9 +102,8 @@ out of argv, logs, screenshots and bug reports.
 3. Select a server, return home and press the central button. Import support for a
    protocol does not imply engine support for every parameter: incompatibility
    fails explicitly instead of silently weakening TLS.
-4. Obtain the SOCKS5 address from **Settings → Connection**, explicitly configure
-   the application that should use it and check that application's DNS behavior.
-   The OS normally selects a port; `--listen-port 10808` is a diagnostic override.
+4. The system helper performs the connection and brings up a system-wide TUN.
+   **Settings → Connection** shows the helper state and unlocks the network.
 5. Select the subscription in **Servers** to refresh or cancel its current download.
    **More** offers rename/delete with confirmation. Errors, cancellation and
    discarded imports preserve the last approved snapshot. Deleting a subscription
@@ -131,41 +125,37 @@ reports with rejected records. Limits: 8 MiB input, 32 MiB decoded, 20,000 URIs,
 64 KiB per URI, JSON depth 64. See [import limits](../validation/2026-11-09-subscription-import.md).
 These paths do not fully satisfy FR-06/07.
 
-Adding a URL uses Direct. For subscription updates in Proxy mode, configure
-**Settings → Connection** with a trusted DNS-over-TCP IP:port (or [IPv6]:port);
-it is used through the active SOCKS session and does not change OS/core DNS.
-Disconnect before editing. An empty value disables DNS for domain endpoints.
+Subscriptions and routing lists are downloaded directly (Direct); while
+connected, the application's traffic goes through the tunnel. The DNS setting
+for updates through the proxy is gone.
 Scheduled refresh requires confirmed power/network/visibility conditions;
 unknown conditions block background work (fail closed). Do not rely on refresh
 while hidden; refresh manually in the open GUI when needed.
 
 ## Status, settings and exit
 
-`Checking` is not success. `Connected` confirms the specific HTTPS endpoint through
-the current outbound at check time, not global internet connectivity. `Limited`
-leaves the engine running without current HTTPS proof. Reconnect manually after a
-network change. TCP in **Diagnostics** measures the server endpoint, not VPN speed.
-Set a custom HTTPS URL and expected status 200–299 there. Do not publish tokenized
-URLs; the input field clears after submission.
+"Tunnel starting" and "Rules verified" mean the helper brought up the tunnel
+and verified its rules; internet access is not checked separately. TCP in
+**Diagnostics** measures the server endpoint, not VPN speed.
 
-Engine, port, language and safe check URLs persist in preferences. URLs containing
-query, credentials or fragment are session-only; restart uses the saved safe/default
-endpoint. Preserve the original preferences file on read/write errors and resolve
-permissions/access instead of deleting it. The routing editor saves a draft only;
-**Apply to network** is disabled. Draft rules do not control the running SOCKS
-session or application traffic.
+Language, login startup and the autoconnect target persist in preferences.
+Preserve the original preferences file on read/write errors and resolve
+permissions/access instead of deleting it. Routing rules apply when connecting;
+**Apply to network** reconnects the active session with the current draft.
 
 The routing draft supports destination `tcp`/`udp` and ports 1–65535
 (for example `443,8000-8080`, up to 16 ranges per rule). These are destination
-conditions, not the local SOCKS listening port. Enabled transport conditions
+conditions. Enabled transport conditions
 currently block Connect as unsupported; saving them does not enforce them on
 traffic. The first transport-draft save requires a verified current encrypted backup and upgrades
 the database to format5; older readers refuse it. Keep a matching backup before
 using an older binary.
 
 In **Settings → Startup and updates**, login startup and autoconnect are separate
-options, both off by default. Confirm the current saved profile, engine, mode and
-routing revision with **Confirm current target**. Saving does not connect. A changed
+options, both off by default. Confirm the current saved profile and routing
+revision with **Confirm current target**. Saving does not connect. A target
+confirmed by an earlier version for the local proxy does not connect through
+TUN automatically: confirm the target again. A changed
 target or unavailable key blocks the startup attempt; no other profile is selected
 and the keyring is not unlocked automatically. Stop cancels a pending attempt.
 Login startup manages only the user XDG `autostart/yonik.desktop` entry and uses
@@ -175,9 +165,10 @@ tray, otherwise the window appears.
 
 Closing the window with a working tray can hide it and leave the session running.
 Choose **Quit** in the tray for full exit and wait for shutdown. Relaunching with
-the same data-dir restores the existing instance. `CleanupError` means cleanup is
-unconfirmed: repeat Stop if offered and retain a sanitized error description.
-Do not report successful disconnection or manually flush network state.
+the same data-dir restores the existing instance. If the outcome of Stop is
+unknown, repeat Stop if offered and retain a sanitized error description.
+"Network recovery required" means the network lock remains: remove it in
+**Settings → Connection**. Do not flush network state manually.
 
 Diagnostics offers a sanitized export and bounded rotating disk logs. Check
 the exported contents before sharing; software checks do not establish physical

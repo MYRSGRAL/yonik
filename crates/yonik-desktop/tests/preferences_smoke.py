@@ -11,6 +11,18 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tools"))
 from desktop_ui_smoke import execute, ui  # noqa: E402
 
+# Поля снятых настроек (ядро, HTTPS-проверка, DNS обновлений через прокси,
+# Fake DNS): файл с ними загружается без предупреждения, а при записи другой
+# настройки они сохраняются как были (legacy, ADR-017).
+LEGACY = {
+    "engine": "sing-box",
+    "probe_url": "https://example.com/check",
+    "probe_status": 200,
+    "proxy_fetch_dns": "127.0.0.1:5353",
+    "system_fake_dns": ["example.test"],
+    "system_fake_dns_policy_resolver": "[2001:db8::53]:5353",
+}
+
 
 def main() -> None:
     binary = Path(sys.argv[1]).resolve(strict=True)
@@ -22,45 +34,27 @@ def main() -> None:
         second = output / "second"
         first.mkdir(exist_ok=True)
         second.mkdir(exist_ok=True)
+        (root / "data").mkdir(mode=0o700)
+        settings_path = root / "data" / "preferences.json"
+        settings_path.write_text(
+            json.dumps({"version": 3, "language": "ru", **LEGACY}) + "\n"
+        )
+        settings_path.chmod(0o600)
+        # Ядро в снимке всегда Xray: сохранённое значение на подключение не влияет.
+        loaded = {"ready": True, "preferences_warning": False, "engine": "xray"}
         execute(
             binary,
             root,
             [
-                ui("click", "settingsButton", when={"ready": True}),
-                ui("click", "settingsConnectionButton"),
-                ui("click", "proxyDnsDetailsButton"),
-                ui("text", "proxyFetchDns", value="127.0.0.1:5353"),
-                ui("click", "saveProxyFetchDns"),
-                ui(
-                    "text",
-                    "proxyFetchDns",
-                    value="resolver.example:53",
-                    when={"proxy_fetch_dns": "127.0.0.1:5353"},
-                ),
-                ui("click", "saveProxyFetchDns"),
-                {
-                    "when": {
-                        "error": "invalid_input",
-                        "proxy_fetch_dns": "127.0.0.1:5353",
-                    },
-                    "command": {"command": "set_engine", "engine": "sing-box"},
-                },
-                {
-                    "when": {"engine": "xray", "error": "engine_unavailable"},
-                    "command": {
-                        "command": "set_probe_target",
-                        "url": "https://example.com/check",
-                        "expected_status": 200,
-                    },
-                },
-                {
-                    "when": {"probe_expected_status": 200},
-                    "command": {"command": "set_language", "language": "en"},
-                },
+                ui("click", "settingsButton", when=loaded),
+                ui("click", "settingsAppearanceButton"),
+                ui("key", "languageChoice", key="Down"),
+                ui("key", "languageChoice", key="Enter"),
                 ui(
                     "key",
                     "homeButton",
                     key="Tab",
+                    when={"language": "en"},
                     expect={"window": {"language": "en"}},
                 ),
                 {"when": {}, "command": {"command": "shutdown"}},
@@ -68,13 +62,15 @@ def main() -> None:
             first,
             "1",
         )
+        settings = json.loads(settings_path.read_text())
+        assert settings["language"] == "en"
+        for key, value in LEGACY.items():
+            assert settings[key] == value, key
         # Smoke создаёт новый ephemeral key на процесс: второй запуск получает
         # только preferences, без БД с ключом первого процесса.
         reopened = root / "reopened"
         (reopened / "data").mkdir(parents=True, mode=0o700)
-        shutil.copy2(
-            root / "data" / "preferences.json", reopened / "data" / "preferences.json"
-        )
+        shutil.copy2(settings_path, reopened / "data" / "preferences.json")
         execute(
             binary,
             reopened,
@@ -82,13 +78,7 @@ def main() -> None:
                 ui(
                     "click",
                     "settingsButton",
-                    when={
-                        "ready": True,
-                        "proxy_fetch_dns": "127.0.0.1:5353",
-                        "engine": "xray",
-                        "probe_custom": True,
-                        "probe_expected_status": 200,
-                    },
+                    when={**loaded, "language": "en"},
                     expect={"window": {"language": "en"}},
                 ),
                 {"when": {}, "command": {"command": "shutdown"}},
@@ -96,23 +86,9 @@ def main() -> None:
             second,
             "1",
         )
-        settings = json.loads((root / "data" / "preferences.json").read_text())
-        assert settings["proxy_fetch_dns"] == "127.0.0.1:5353"
-        assert settings["language"] == "en"
-        assert settings["engine"] == "xray"
-        assert settings["probe_url"] == "https://example.com/check"
         (output / "result.json").write_text(
             json.dumps(
-                {
-                    "launches": 2,
-                    "restored": [
-                        "engine",
-                        "probe_url",
-                        "probe_status",
-                        "language",
-                        "proxy_fetch_dns",
-                    ],
-                }
+                {"launches": 2, "restored": ["language"], "legacy": sorted(LEGACY)}
             )
             + "\n"
         )

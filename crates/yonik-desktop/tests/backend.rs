@@ -23,379 +23,48 @@ mod harness_diagnostics;
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
 #[test]
-fn system_fake_dns_is_saved_and_enables_sing_box_only_in_system_mode() {
+fn подключение_только_системное_и_снятые_команды_отклоняются() {
     let directory = Directory::new();
     let mut app = Harness::new(directory.config());
-    app.wait(|value| value["ready"] == true);
-    app.send(json!({"command":"set_system_fake_dns", "suffixes":"127.0.0.1"}));
-    let rejected = app.wait(|value| value["error"] == "invalid_input");
-    assert_eq!(rejected["system_fake_dns"], json!([]));
-
-    app.send(json!({"command":"set_system_fake_dns", "suffixes":"Sub.example.test, EXAMPLE.test, example.test."}));
-    let expected = json!(["example.test", "sub.example.test"]);
-    app.wait(|value| value["system_fake_dns"] == expected);
-    app.send(json!({"command":"set_engine", "engine":"sing-box"}));
-    app.wait(|value| value["error"] == "engine_unavailable");
-    app.send(json!({"command":"set_connection_mode", "mode":"system"}));
-    app.wait(|value| value["connection_mode"] == "system");
-    app.send(json!({"command":"routing_default", "expected_revision":0, "request_id":1, "action":"direct"}));
-    let state = app.wait(|value| value["routing_ack"]["request_id"] == 1);
-    assert!(state["routing_ack"]["error"].is_null());
-    assert_eq!(state["system_fake_dns_enabled"], false);
-    app.send(json!({"command":"set_engine", "engine":"sing-box"}));
-    let state = app.wait(|value| value["error"] == "fake_dns_policy");
-    assert_eq!(state["engine"], "xray");
-    app.send(json!({"command":"routing_default", "expected_revision":1, "request_id":2, "action":"proxy"}));
-    let state = app.wait(|value| value["routing_ack"]["request_id"] == 2);
-    assert!(state["routing_ack"]["error"].is_null());
-    assert_eq!(state["system_fake_dns_enabled"], true);
-    app.send(
-        json!({"command":"edit_routing","expected_revision":2,"request_id":3,
-        "create":true,"confirm_broad":false,"rule":{"id":17,"enabled":true,
-        "executables":[],"domains":["blocked.example.test"],"destinations":[],"action":"block"}}),
-    );
-    let state = app.wait(|value| value["routing_ack"]["request_id"] == 3);
-    assert!(state["routing_ack"]["error"].is_null());
-    assert_eq!(state["system_fake_dns_enabled"], true);
-    app.send(json!({"command":"set_system_fake_dns","suffixes":"outside.test"}));
-    let state = app.wait(|value| value["system_fake_dns"] == json!(["outside.test"]));
-    assert_eq!(state["system_fake_dns_enabled"], false);
-    app.send(json!({"command":"set_system_fake_dns","suffixes":"example.test, sub.example.test"}));
-    let state = app.wait(|value| value["system_fake_dns"] == expected);
-    assert_eq!(state["system_fake_dns_enabled"], true);
-    app.send(
-        json!({"command":"edit_routing","expected_revision":3,"request_id":4,
-        "create":true,"confirm_broad":false,"rule":{"id":18,"enabled":true,
-        "executables":[],"domains":[],"destinations":["192.0.2.0/24"],"action":"block"}}),
-    );
-    let state = app.wait(|value| value["routing_ack"]["request_id"] == 4);
-    assert!(state["routing_ack"]["error"].is_null());
-    assert_eq!(state["system_fake_dns_enabled"], false);
-    app.send(
-        json!({"command":"edit_routing","expected_revision":4,"request_id":5,
-        "create":false,"confirm_broad":false,"rule":{"id":17,"enabled":true,
-        "executables":[],"domains":["*.example.test"],"destinations":[],"action":"proxy"}}),
-    );
-    let state = app.wait(|value| value["routing_ack"]["request_id"] == 5);
-    assert!(state["routing_ack"]["error"].is_null());
-    assert_eq!(state["system_fake_dns_enabled"], true);
-    app.send(
-        json!({"command":"edit_routing","expected_revision":5,"request_id":6,
-        "create":false,"confirm_broad":false,"rule":{"id":18,"enabled":true,
-        "executables":[],"domains":[],"destinations":["192.0.2.0/24"],"action":"direct"}}),
-    );
-    let state = app.wait(|value| value["routing_ack"]["request_id"] == 6);
-    assert!(state["routing_ack"]["error"].is_null());
-    assert_eq!(state["system_fake_dns_enabled"], true);
-    app.send(json!({"command":"set_engine", "engine":"sing-box"}));
-    app.wait(|value| value["engine"] == "sing-box");
-
-    let (url, server) = fixture(vec![
-        r#"[{"remarks":"Xray","outbounds":[{"tag":"b","protocol":"vless","settings":{"vnext":[{"address":"physical.invalid","port":8443,"users":[{"id":"00000000-0000-0000-0000-000000000001","encryption":"none"}]}]}}]}]"#,
-    ]);
-    app.send(json!({"command":"import_source","name":"Xray","url":url,"local_exception":true,"route":"direct"}));
-    app.wait(|value| value["pending"]["native_json"] == true && value["busy"] == false);
-    app.send(json!({"command":"approve_refresh"}));
-    let state =
-        app.wait(|value| value["pending"].is_null() && value["profiles"][0]["kind"] == "xray");
-    app.send(json!({"command":"select_catalog","kind":"xray","id":state["profiles"][0]["id"],"page":state["catalog_page"]}));
-    let state = app.wait(|value| value["selected_kind"] == "xray");
-    assert_eq!(state["engine"], "sing-box");
-    assert_eq!(state["system_fake_dns_enabled"], false);
-    assert_eq!(state["can_connect"], true);
-    app.close();
-    server.join().expect("тестовый источник Xray");
-
-    let mut reopened = Harness::new(directory.config());
-    let state = reopened.wait(|value| value["ready"] == true);
-    assert_eq!(state["system_fake_dns"], expected);
-    assert_eq!(state["engine"], "sing-box");
-    assert_eq!(state["connection_mode"], "local");
-    reopened.close();
-}
-
-#[test]
-fn system_fake_dns_policy_resolver_is_validated_saved_and_cleared() {
-    let directory = Directory::new();
-    let mut app = Harness::new(directory.config());
-    let state = app.wait(|state| state["ready"] == true);
-    assert_eq!(
-        state.get("system_fake_dns_policy_resolver"),
-        Some(&Value::Null)
-    );
-
-    app.send(json!({"command":"set_connection_mode","mode":"system"}));
-    app.wait(|state| state["connection_mode"] == "system");
-    app.send(json!({"command":"set_system_fake_dns","suffixes":"example.test"}));
-    app.wait(|state| state["system_fake_dns"] == json!(["example.test"]));
-    let state = add_fake_dns_rule(
-        &mut app,
-        0,
-        "block",
-        &["example.test"],
-        &["203.0.113.46/32"],
-    );
-    assert_eq!(state["system_fake_dns_enabled"], false);
-
-    let address = "[2001:db8::53]:5353";
-    app.send(json!({"command":"set_system_fake_dns_resolver","upstream":address}));
-    let state = app.wait(|state| state["system_fake_dns_policy_resolver"] == address);
-    assert_eq!(state["system_fake_dns_enabled"], true);
-    for rejected in [
-        "192.0.2.53",
-        "192.0.2.53:0",
-        "127.0.0.1:5353",
-        "198.19.224.2:5353",
-        "[::c000:235]:5353",
+    let ready = app.wait(|value| value["ready"] == true);
+    assert_eq!(ready["connection_mode"], "system");
+    assert_eq!(ready["engine"], "xray");
+    for removed in [
+        "system_fake_dns",
+        "system_fake_dns_policy_resolver",
+        "system_fake_dns_enabled",
     ] {
-        app.send(json!({"command":"set_system_fake_dns_resolver","upstream":rejected}));
-        let state = app.wait(|state| state["error"] == "invalid_input");
-        assert_eq!(state["system_fake_dns_policy_resolver"], address);
-        assert_eq!(state["system_fake_dns_enabled"], true);
+        assert!(ready.get(removed).is_none(), "{removed}");
     }
-    app.close();
-
-    let mut app = Harness::new(directory.config());
-    let state = app.wait(|state| state["ready"] == true);
-    assert_eq!(state["system_fake_dns_policy_resolver"], address);
-    app.send(json!({"command":"set_connection_mode","mode":"system"}));
-    let state = app.wait(|state| state["connection_mode"] == "system");
-    assert_eq!(state["system_fake_dns_enabled"], true);
-    app.send(json!({"command":"set_system_fake_dns_resolver","upstream":""}));
-    let state =
-        app.wait(|state| state.get("system_fake_dns_policy_resolver") == Some(&Value::Null));
-    assert_eq!(state["system_fake_dns_enabled"], false);
-    app.close();
-
-    let mut app = Harness::new(directory.config());
-    let state = app.wait(|state| state["ready"] == true);
-    assert_eq!(
-        state.get("system_fake_dns_policy_resolver"),
-        Some(&Value::Null)
-    );
-    app.close();
-}
-
-fn add_fake_dns_rule(
-    app: &mut Harness,
-    revision: u64,
-    action: &str,
-    domains: &[&str],
-    destinations: &[&str],
-) -> Value {
-    let id = revision + 1;
-    app.send(json!({
-        "command":"edit_routing","expected_revision":revision,"request_id":id,
-        "create":true,"confirm_broad":false,"rule":{"id":id,"enabled":true,
-        "executables":[],"domains":domains,"destinations":destinations,"action":action},
-    }));
-    let state = app.wait(|state| state["routing_ack"]["request_id"] == id);
-    assert!(
-        state["routing_ack"]["error"].is_null(),
-        "{}",
-        state["routing_ack"]
-    );
-    state
-}
-
-#[test]
-#[ignore = "одноразовая QEMU VM со штатным helper, peer и тестовым TLS"]
-fn desktop_uses_installed_helper_for_system_fake_dns() {
-    desktop_fake_dns_through_helper(None);
-}
-
-#[test]
-#[ignore = "одноразовая QEMU VM со штатным helper, peer и DNS политики"]
-fn desktop_uses_installed_helper_for_mixed_fake_dns_policy() {
-    let resolver = std::env::var("YONIK_CHECK_FAKE_DNS_POLICY_RESOLVER")
-        .expect("адрес DNS политики тестового peer");
-    desktop_fake_dns_through_helper(Some(&resolver));
-}
-
-fn desktop_fake_dns_through_helper(policy_resolver: Option<&str>) {
-    use std::os::unix::fs::MetadataExt;
-    use std::process::Command;
-
-    assert_eq!(
-        std::env::var("YONIK_PRODUCTION_HELPER_VM").as_deref(),
-        Ok("1")
-    );
-    assert_eq!(
-        fs::read_to_string("/sys/class/dmi/id/sys_vendor")
-            .unwrap()
-            .trim(),
-        "QEMU"
-    );
-    let marker = "/etc/yonik-production-helper-vm";
-    let metadata = fs::symlink_metadata(marker).expect("маркер одноразовой VM");
-    assert!(metadata.is_file() && metadata.uid() == 0 && metadata.mode() & 0o022 == 0);
-    assert_eq!(
-        fs::read_to_string(marker).unwrap(),
-        "yonik-production-helper-disposable-v1\n"
-    );
-    let certificate = std::env::var_os("YONIK_FAKE_DNS_TLS_CA").expect("CA тестового peer");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let addresses = Command::new("/usr/bin/ip")
-            .args([
-                "-6",
-                "-o",
-                "address",
-                "show",
-                "dev",
-                "yonik-outer",
-                "scope",
-                "link",
-                "-tentative",
-                "-dadfailed",
-            ])
-            .output()
-            .expect("IPv6 интерфейса стенда");
-        assert!(addresses.status.success());
-        if !addresses.stdout.is_empty() {
-            break;
-        }
-        assert!(Instant::now() < deadline, "IPv6 DAD стенда не завершился");
-        thread::sleep(Duration::from_millis(50));
-    }
-
-    let (url, server) = fixture(vec![
-        "vless://00112233-4455-6677-8899-aabbccddeeff@10.203.0.2:24443?security=none",
-    ]);
-    let directory = Directory::new();
-    let mut app = Harness::with_hook(directory.config(), |snapshot| {
-        let value: Value = serde_json::from_str(snapshot).expect("состояние desktop");
-        if value["connection_mode"] == "system" {
-            eprintln!(
-                "DesktopHost: status={} state={} busy={} stop={} error={}",
-                value["status"],
-                value["system_state"],
-                value["system_busy"],
-                value["can_stop"],
-                value["error"]
-            );
-        }
-    });
-    app.wait(|value| value["ready"] == true);
-    app.send(json!({"command":"import_source","name":"Тестовый peer",
-        "url":url,"local_exception":true,"route":"direct"}));
-    let state =
-        app.wait(|value| value["pending"].is_null() && value["profiles"][0]["kind"] == "server");
-    server.join().expect("тестовая подписка");
-    app.send(json!({"command":"select_catalog","kind":"server","id":state["profiles"][0]["id"],"page":state["catalog_page"]}));
-    app.wait(|value| value["selected_kind"] == "server");
-    app.send(json!({"command":"set_connection_mode","mode":"system"}));
-    app.wait(|value| value["connection_mode"] == "system");
-    app.send(json!({"command":"set_system_fake_dns","suffixes":"example.test"}));
-    app.wait(|value| value["system_fake_dns_enabled"] == true);
-    if let Some(resolver) = policy_resolver {
-        add_fake_dns_rule(&mut app, 0, "proxy", &["early.example.test"], &[]);
-        add_fake_dns_rule(
-            &mut app,
-            1,
-            "block",
-            &["combined.example.test"],
-            &["203.0.113.50/32"],
+    // Выбор ядра, HTTPS-проверка, DNS обновлений через прокси и Fake DNS
+    // сняты вместе с локальным прокси: прежний GUI получает отказ разбора.
+    for removed in [
+        json!({"command":"set_engine","engine":"xray"}),
+        json!({"command":"set_engine","engine":"sing-box"}),
+        json!({"command":"set_probe_target","url":"https://example.com/","expected_status":204}),
+        json!({"command":"reset_probe_target"}),
+        json!({"command":"set_proxy_fetch_dns","upstream":"127.0.0.1:5353"}),
+        json!({"command":"set_system_fake_dns","suffixes":"example.test"}),
+        json!({"command":"set_system_fake_dns_resolver","upstream":"[2001:db8::53]:5353"}),
+    ] {
+        assert_eq!(
+            app.host
+                .dispatch(&removed.to_string())
+                .expect_err("снятая команда")
+                .key(),
+            "invalid_input",
+            "{removed}"
         );
-        add_fake_dns_rule(&mut app, 2, "proxy", &[], &["2001:db8:746f::2/128"]);
-        add_fake_dns_rule(&mut app, 3, "block", &[], &["203.0.113.46/32"]);
-        add_fake_dns_rule(&mut app, 4, "proxy", &["example.test"], &[]);
-        app.send(json!({"command":"set_system_fake_dns_resolver","upstream":resolver}));
-        let state = app.wait(|value| value["system_fake_dns_policy_resolver"] == resolver);
-        assert_eq!(state["system_fake_dns_enabled"], true);
     }
-
-    for engine in ["xray", "sing-box"] {
-        app.send(json!({"command":"set_engine","engine":engine}));
-        app.wait(|value| value["engine"] == engine && value["can_connect"] == true);
-        app.send(json!({"command":"connect"}));
-        let state = app.wait_for(Duration::from_secs(40), |value| {
-            value["error"].is_string()
-                || (value["system_state"] == "TunnelStarting" && value["system_busy"] == false)
-        });
-        assert_eq!(state["error"], Value::Null);
-        assert_eq!(state["active_engine"], engine);
-        let response = Command::new("/usr/bin/curl")
-            .args([
-                "--noproxy",
-                "*",
-                "--silent",
-                "--show-error",
-                "--fail",
-                "--max-time",
-                "5",
-                "--cacert",
-            ])
-            .arg(&certificate)
-            .arg("https://example.test/")
-            .output()
-            .expect("контрольный HTTPS");
-        assert!(
-            response.status.success(),
-            "{}",
-            String::from_utf8_lossy(&response.stderr)
-        );
-        assert_eq!(response.stdout, b"YONIK_TLS_FIXTURE");
-        if let Some(resolver) = policy_resolver {
-            check_desktop_mixed_fake_dns();
-            app.send(json!({"command":"set_system_fake_dns_resolver","upstream":""}));
-            let state = app.wait(|value| value["error"] == "busy");
-            assert_eq!(state["system_fake_dns_policy_resolver"], resolver);
-            eprintln!("DesktopHost → смешанная DNS-политика установленного helper: {engine}");
-        }
-        app.send(json!({"command":"stop"}));
-        app.wait(|value| value["can_unlock"] == true && value["can_stop"] == false);
-        app.send(json!({"command":"system_unlock"}));
-        app.wait(|value| value["system_state"] == "NoManagedPolicy");
-        eprintln!("DesktopHost → установленный helper → HTTPS через Fake-IP: {engine}");
-    }
+    app.send(json!({"command":"set_connection_mode","mode":"local"}));
+    let refused = app.wait(|value| value["error"] == "invalid_input");
+    assert_eq!(refused["connection_mode"], "system");
+    assert_eq!(refused["can_stop"], false);
+    app.send(json!({"command":"set_connection_mode","mode":"system"}));
+    let accepted = app.wait(|value| value["error"].is_null());
+    assert_eq!(accepted["connection_mode"], "system");
+    assert_ne!(accepted["status"], "Connected");
     app.close();
-}
-
-fn check_desktop_mixed_fake_dns() {
-    use std::net::{IpAddr, TcpStream, ToSocketAddrs, UdpSocket};
-
-    let resolve = |name: &str| {
-        (name, 40000_u16)
-            .to_socket_addrs()
-            .expect("системный Fake DNS")
-            .find(|address| {
-                matches!(address.ip(), IpAddr::V4(ip) if ip.octets()[..2] == [198, 19] && ip.octets()[2] >= 224)
-            })
-            .expect("синтетический IPv4 тестового домена")
-    };
-    let timeout = Duration::from_secs(2);
-    let allowed = resolve("early.example.test");
-    let payload = [47u8; 32];
-    let expected = [b"yonik-tun:".as_slice(), &payload].concat();
-    let mut tcp = TcpStream::connect_timeout(&allowed, timeout).expect("разрешённый TCP");
-    tcp.set_read_timeout(Some(timeout)).unwrap();
-    tcp.set_write_timeout(Some(timeout)).unwrap();
-    tcp.write_all(&payload).expect("отправка TCP");
-    let mut response = [0u8; 42];
-    tcp.read_exact(&mut response).expect("ответ TCP");
-    assert_eq!(response.as_slice(), expected);
-
-    let udp = UdpSocket::bind("0.0.0.0:0").expect("клиент UDP");
-    udp.set_read_timeout(Some(timeout)).unwrap();
-    udp.connect(allowed).expect("разрешённый UDP");
-    udp.send(&payload).expect("отправка UDP");
-    let mut response = [0u8; 43];
-    let len = udp.recv(&mut response).expect("ответ UDP");
-    assert_eq!(&response[..len], expected);
-
-    let blocked = resolve("combined.example.test");
-    if let Ok(mut tcp) = TcpStream::connect_timeout(&blocked, timeout) {
-        tcp.set_read_timeout(Some(timeout)).unwrap();
-        tcp.set_write_timeout(Some(timeout)).unwrap();
-        if tcp.write_all(&payload).is_ok() {
-            let mut response = [0u8; 42];
-            assert!(
-                tcp.read_exact(&mut response).is_err(),
-                "смешанный Block пропустил TCP"
-            );
-        }
-    }
 }
 
 #[test]
@@ -461,9 +130,10 @@ fn routing_apply_после_stop_получает_свой_cancel_ack() {
 fn routing_apply_отклоняет_чужую_ревизию_до_helper() {
     let directory = Directory::new();
     let mut app = Harness::with_hook(directory.config(), |_| {});
-    app.wait(|v| v["ready"] == true);
-    app.send(json!({"command":"set_connection_mode", "mode":"system"}));
-    app.wait(|v| v["connection_mode"] == "system");
+    assert_eq!(
+        app.wait(|v| v["ready"] == true)["connection_mode"],
+        "system"
+    );
     app.send(
         json!({"command":"routing_apply", "expected_revision":99, "request_id":80,
         "source_generation":1, "snapshot_revision":1, "selected_profile_id":1}),
@@ -631,22 +301,21 @@ fn connect_blocker_names_the_reason_and_guards_connect_dispatch() {
     app.send(json!({"command":"select_profile","id":loaded["profiles"][0]["id"],"revision":loaded["revision"]}));
     let ready = app.wait(|v| v["can_connect"] == true);
     assert!(ready["connect_blocker"].is_null());
-    // Правило по программе не поддерживается в Local: причина видна в снимке,
-    // а команда connect отклоняется с тем же ключом до запуска ядра.
+    // Обход через локальный VPN системное подключение пока не поддерживает:
+    // причина видна в снимке, а команда connect отклоняется с тем же ключом
+    // до обращения к helper.
     app.send(
-        json!({"command":"edit_routing","expected_revision":0,"request_id":1,
-        "create":true,"confirm_broad":false,"rule":{"id":5,"enabled":true,
-        "executables":["/fixture/app"],"domains":[],"destinations":[],"action":"direct"}}),
+        json!({"command":"routing_local_vpn","enabled":true,"expected_revision":0,"request_id":1}),
     );
     let blocked = app.wait(|v| v["routing_ack"]["request_id"] == 1);
     assert!(blocked["routing_ack"]["error"].is_null());
     assert_eq!(
         blocked["connect_blocker"],
-        json!({"code":"routing_rule_unsupported","rule_id":5,"target":"routing_rules"})
+        json!({"code":"routing_local_vpn_system","target":"routing_presets"})
     );
     assert_eq!(blocked["can_connect"], false);
     app.send(json!({"command":"connect"}));
-    let refused = app.wait(|v| v["connection_error"] == "routing_rule_unsupported");
+    let refused = app.wait(|v| v["connection_error"] == "routing_local_vpn_system");
     assert_eq!(refused["can_stop"], false);
     assert!(refused["active_name"].is_null());
     app.close();
@@ -711,12 +380,12 @@ fn real_subscription_approval_revision_and_favorite() {
     assert_eq!(available["name"], "Второй");
     app.send(json!({"command":"select_profile","id":id,"revision":revision}));
     app.wait(|v| v["error"] == "profile_unavailable");
-    // Отсутствующее ядро не создаёт процесс и не мешает подтверждённому закрытию.
+    // Подключение не запускается: тест не обращается к системному helper.
     let current = available["id"].as_i64().expect("новый id");
     app.send(json!({"command":"select_profile","id":current,"revision":approved["revision"]}));
-    app.wait(|v| v["can_connect"] == true);
-    app.send(json!({"command":"connect"}));
-    app.wait(|v| v["error"] == "engine_missing" && v["can_stop"] == false);
+    let selected = app.wait(|v| v["can_connect"] == true);
+    assert!(selected["connect_blocker"].is_null());
+    assert_eq!(selected["can_stop"], false);
     app.close();
     server.join().expect("HTTP fixture завершён");
     for snapshot in &app.snapshots {
@@ -822,11 +491,11 @@ fn listen_port_settings_are_strict_and_survive_reload() {
             "invalid_input"
         );
         app.send(json!({"command":"reload"}));
-        // Отказ выбора ядра после reload служит FIFO-барьером: случайный сетевой
-        // snapshot не должен выдаваться за подтверждение обработки reload.
-        app.send(json!({"command":"set_engine","engine":"sing-box"}));
-        let rejected = app.wait(|v| v["error"] == "engine_unavailable");
-        assert_eq!(rejected["engine"], "xray");
+        // Отказ локального режима после reload служит FIFO-барьером: случайный
+        // сетевой snapshot не должен выдаваться за подтверждение обработки reload.
+        app.send(json!({"command":"set_connection_mode","mode":"local"}));
+        let rejected = app.wait(|v| v["error"] == "invalid_input");
+        assert_eq!(rejected["connection_mode"], "system");
         assert_eq!(rejected["port"], port);
     }
     for boundary in [1, 65535] {
@@ -834,86 +503,6 @@ fn listen_port_settings_are_strict_and_survive_reload() {
         app.wait(|v| v["port"] == boundary);
     }
     app.close();
-}
-
-#[test]
-fn next_connect_compiles_with_updated_listen_port() {
-    let directory = Directory::new();
-    let (url, server) = fixture(vec!["trojan://port-secret@127.0.0.1:18889#Порт"]);
-    let config = directory
-        .config()
-        .with_listen_port(std::num::NonZeroU16::new(18888).expect("порт"));
-    let mut app = Harness::new(config);
-    app.wait(|v| v["ready"] == true);
-    app.send(json!({"command":"add_source","name":"Порт","url":url,"local_exception":true,"route":"direct"}));
-    app.wait(|v| v["source_id"].is_number());
-    app.send(json!({"command":"refresh"}));
-    let imported = app.wait(|v| v["total"] == 1 && v["busy"] == false);
-    app.send(json!({"command":"select_profile","id":imported["profiles"][0]["id"],"revision":imported["revision"]}));
-    app.wait(|v| v["can_connect"] == true);
-    app.send(json!({"command":"connect"}));
-    app.wait(|v| v["error"] == "engine_missing" && v["can_stop"] == false);
-    app.send(json!({"command":"set_listen_port","port":18889}));
-    app.wait(|v| v["port"] == 18889);
-    app.send(json!({"command":"reload"}));
-    app.send(json!({"command":"set_engine","engine":"sing-box"}));
-    assert_eq!(
-        app.wait(|v| v["error"] == "engine_unavailable")["port"],
-        18889
-    );
-    app.send(json!({"command":"set_engine","engine":"xray"}));
-    app.wait(|v| v["engine"] == "xray");
-    // Совпадение loopback endpoint и listener отклоняется реальным compile
-    // до загрузки ядра; прежний порт привёл бы к engine_missing.
-    app.send(json!({"command":"connect"}));
-    let rejected = app.wait(|v| v["error"] == "engine_config");
-    assert_eq!(rejected["can_stop"], false);
-    app.close();
-    server.join().expect("HTTP fixture завершён");
-}
-
-#[test]
-fn health_target_settings_are_validated_without_disclosing_url() {
-    let directory = Directory::new();
-    let mut app = Harness::new(directory.config());
-    let initial = app.wait(|v| v["ready"] == true);
-    assert_eq!(initial["probe_custom"], false);
-    assert_eq!(initial["probe_expected_status"], 204);
-    // Уникальный canary проверяет приватное значение, не публичный ключ start_hidden.
-    const PRIVATE_QUERY_CANARY: &str = "yonik-health-private-canary-746e55b7";
-    app.send(json!({"command":"set_probe_target","url":format!("https://health.invalid/private?health-token={PRIVATE_QUERY_CANARY}"),"expected_status":200}));
-    let custom = app.wait(|v| v["probe_custom"] == true);
-    assert_eq!(custom["probe_expected_status"], 200);
-    assert_eq!(custom["probe_persistent"], false);
-    let stored = fs::read_to_string(directory.0.join("preferences.json")).expect("настройки");
-    assert!(!stored.contains("health-token"));
-    assert!(!stored.contains("health.invalid"));
-    assert!(!stored.contains(PRIVATE_QUERY_CANARY));
-    for (url, status) in [
-        ("http://health.invalid/", 204),
-        ("https://user:secret@health.invalid/", 204),
-        ("https://health.invalid/", 302),
-    ] {
-        app.send(json!({"command":"set_probe_target","url":url,"expected_status":status}));
-        let invalid = app.wait(|v| v["error"] == "probe_target_invalid");
-        assert_eq!(invalid["probe_custom"], true);
-        assert_eq!(invalid["probe_expected_status"], 200);
-    }
-    app.send(json!({"command":"reset_probe_target"}));
-    app.wait(|v| {
-        v["probe_custom"] == false && v["probe_expected_status"] == 204 && v["error"].is_null()
-    });
-    app.close();
-    for snapshot in &app.snapshots {
-        for secret in [
-            "health.invalid",
-            "health-token",
-            PRIVATE_QUERY_CANARY,
-            "user:secret",
-        ] {
-            assert!(!snapshot.contains(secret));
-        }
-    }
 }
 
 #[test]
@@ -1542,50 +1131,6 @@ fn import_source_partial_requires_review_and_failed_fetch_keeps_sources() {
 }
 
 #[test]
-fn automatic_port_collision_reselects_and_fixed_override_reports_busy() {
-    for automatic in [true, false] {
-        let directory = Directory::new();
-        let (url, server) = fixture(vec!["trojan://port-password@example.invalid:443#Порт"]);
-        let fixed = TcpListener::bind("127.0.0.1:0").expect("порт");
-        let port = fixed.local_addr().expect("адрес").port();
-        let config = if automatic {
-            directory.config()
-        } else {
-            directory
-                .config()
-                .with_listen_port(std::num::NonZeroU16::new(port).expect("порт"))
-        };
-        let mut app = Harness::new(config);
-        let ready = app.wait(|v| v["ready"] == true);
-        let occupied = if automatic {
-            TcpListener::bind((
-                std::net::Ipv4Addr::LOCALHOST,
-                ready["port"].as_u64().expect("порт") as u16,
-            ))
-            .expect("коллизия")
-        } else {
-            fixed
-        };
-        app.send(json!({"command":"import_source","name":"Порт","url":url,"local_exception":true,"route":"direct"}));
-        let imported = app.wait(|v| v["total"] == 1 && v["busy"] == false);
-        app.send(json!({"command":"select_profile","id":imported["profiles"][0]["id"],"revision":imported["revision"]}));
-        app.wait(|v| v["can_connect"] == true);
-        app.send(json!({"command":"connect"}));
-        if automatic {
-            let failed = app.wait(|v| v["error"] == "engine_missing" && v["can_stop"] == false);
-            assert_ne!(failed["port"], ready["port"]);
-        } else {
-            let failed = app.wait(|v| v["error"] == "listen_port_busy");
-            assert_eq!(failed["port"], port);
-            assert_eq!(failed["can_stop"], false);
-        }
-        assert!(occupied.local_addr().is_ok());
-        app.close();
-        server.join().expect("fixture");
-    }
-}
-
-#[test]
 fn hwid_preferences_are_opt_in_persisted_and_refresh_selected_source() {
     let directory = Directory::new();
     let (url, server) = fixture(vec![
@@ -1837,25 +1382,15 @@ fn cancel_refresh_checks_id_retains_busy_until_terminal_and_preserves_sources() 
 }
 
 #[test]
-fn preferences_reopen_applies_engine_port_probe_and_language() {
+fn preferences_reopen_applies_port_and_language_and_keeps_legacy_fields() {
     let directory = Directory::new();
     let mut first = Harness::new(directory.config());
     first.wait(|v| v["ready"] == true);
     for (command, field, expected) in [
         (
-            json!({"command":"set_engine","engine":"xray"}),
-            "engine",
-            json!("xray"),
-        ),
-        (
             json!({"command":"set_listen_port","port":18889}),
             "port",
             json!(18889),
-        ),
-        (
-            json!({"command":"set_probe_target","url":"https://example.com/health","expected_status":200}),
-            "probe_expected_status",
-            json!(200),
         ),
         (
             json!({"command":"set_language","language":"en"}),
@@ -1866,26 +1401,18 @@ fn preferences_reopen_applies_engine_port_probe_and_language() {
         first.send(command);
         first.wait(|v| v[field] == expected);
     }
-    first.send(json!({"command":"set_proxy_fetch_dns","upstream":"127.0.0.1:5353"}));
-    first.wait(|v| v["proxy_fetch_dns"] == "127.0.0.1:5353");
-    for invalid in [
-        "resolver.example:53",
-        "https://127.0.0.1:53",
-        "127.0.0.1:0",
-        "0.0.0.0:53",
-        "224.0.0.1:53",
-        "[fe80::1%3]:53",
-    ] {
-        first.send(json!({"command":"set_proxy_fetch_dns","upstream":invalid}));
-        let state = first.wait(|v| v["error"] == "invalid_input");
-        assert_eq!(state["proxy_fetch_dns"], "127.0.0.1:5353");
-    }
     first.close();
-    // Имитируем сохранённую старой версией настройку, не обходя новый UI guard.
+    // Настройки, сохранённые версией с локальным прокси и Fake DNS (ADR-017):
+    // читаются без блокировки, на подключение не влияют и не стираются.
     let preference_path = directory.0.join("preferences.json");
     let mut legacy: Value = serde_json::from_slice(&fs::read(&preference_path).expect("настройки"))
         .expect("legacy JSON");
     legacy["engine"] = json!("sing-box");
+    legacy["proxy_fetch_dns"] = json!("127.0.0.1:5353");
+    legacy["probe_url"] = json!("https://example.com/health");
+    legacy["probe_status"] = json!(200);
+    legacy["system_fake_dns"] = json!(["example.test"]);
+    legacy["system_fake_dns_policy_resolver"] = json!("[2001:db8::53]:5353");
     fs::write(
         &preference_path,
         serde_json::to_vec(&legacy).expect("legacy JSON"),
@@ -1893,18 +1420,28 @@ fn preferences_reopen_applies_engine_port_probe_and_language() {
     .expect("legacy fixture");
     let mut second = Harness::new(directory.config());
     let state = second.wait(|v| v["ready"] == true);
-    assert_eq!(state["proxy_fetch_dns"], "127.0.0.1:5353");
-    assert_eq!(state["engine"], "sing-box");
+    assert_eq!(state["preferences_warning"], false);
+    assert_eq!(state["engine"], "xray");
+    assert_eq!(state["connection_mode"], "system");
     assert_eq!(state["port"], 18889);
-    assert_eq!(state["probe_expected_status"], 200);
     assert_eq!(state["language"], "en");
-    assert_eq!(state["probe_custom"], true);
+    assert!(state.get("system_fake_dns").is_none());
     second.send(json!({"command":"reset_listen_port"}));
     second.wait(|v| v["port"] != 18889);
     second.close();
-    let raw = fs::read_to_string(directory.0.join("preferences.json")).expect("настройки");
-    assert!(raw.contains("\"port\":null"));
-    assert!(raw.contains("\"engine\":\"sing-box\""));
+    let raw: Value =
+        serde_json::from_slice(&fs::read(&preference_path).expect("настройки")).expect("JSON");
+    assert_eq!(raw["port"], Value::Null);
+    for field in [
+        "engine",
+        "proxy_fetch_dns",
+        "probe_url",
+        "probe_status",
+        "system_fake_dns",
+        "system_fake_dns_policy_resolver",
+    ] {
+        assert_eq!(raw[field], legacy[field], "{field}");
+    }
 }
 
 #[test]
@@ -1916,13 +1453,10 @@ fn damaged_preferences_notify_and_survive_settings_commands() {
     let mut app = Harness::new(directory.config());
     let state = app.wait(|v| v["ready"] == true);
     assert_eq!(state["preferences_warning"], true);
-    assert_eq!(state["engine"], "xray");
-    app.send(json!({"command":"set_engine","engine":"sing-box"}));
-    let state = app.wait(|v| v["error"] == "engine_unavailable");
-    assert_eq!(state["engine"], "xray");
-    app.send(json!({"command":"set_engine","engine":"xray"}));
+    assert_eq!(state["language"], "ru");
+    app.send(json!({"command":"set_language","language":"en"}));
     let state = app.wait(|v| v["error"] == "preferences_write");
-    assert_eq!(state["engine"], "xray");
+    assert_eq!(state["language"], "ru");
     app.close();
     assert_eq!(fs::read(path).expect("исходник"), b"{");
 }
@@ -2248,105 +1782,6 @@ fn p2_ручной_b_не_пересекается_с_плановым_a_и_не
 
 /// Запускается с private D-Bus и TLS/VLESS fixture из tools/engine_host.py.
 #[test]
-#[ignore = "требует YONIK_PROXY_ENGINE_DIR/PROBE_URL/PROFILE от локального native fixture"]
-fn native_session_proxy_manual_and_scheduled_refresh() {
-    let dir = Directory::new();
-    let engines = PathBuf::from(std::env::var("YONIK_PROXY_ENGINE_DIR").expect("engines"));
-    let profile = std::env::var("YONIK_PROXY_PROFILE").expect("profile");
-    let probe = std::env::var("YONIK_PROXY_PROBE_URL").expect("probe");
-    let engine = std::env::var("YONIK_PROXY_ENGINE").expect("engine");
-    let config = || HostConfig::new(dir.0.clone(), engines.clone()).with_ephemeral_key([77; 32]);
-    let (held_sender, held) = mpsc::channel();
-    let (release, released) = mpsc::channel();
-    let requests = AtomicU64::new(0);
-    let (url, server) = fixture_with_requests(
-        vec![profile.clone(), profile.clone(), profile.clone(), profile],
-        move |_| {
-            if requests.fetch_add(1, Ordering::SeqCst) == 3 {
-                held_sender.send(()).expect("held request");
-                released
-                    .recv_timeout(Duration::from_secs(10))
-                    .expect("release");
-            }
-        },
-    );
-    let mut app = Harness::new(config());
-    app.wait(|v| v["ready"] == true);
-    app.send(json!({"command":"set_engine","engine":engine}));
-    app.wait(|v| v["engine"] == engine);
-    app.send(json!({"command":"add_source","name":"Bootstrap","url":url,"local_exception":true,"route":"direct"}));
-    app.wait(|v| v["source_id"].is_i64());
-    app.send(json!({"command":"refresh"}));
-    let imported = app.wait(|v| v["total"] == 1 && v["busy"] == false);
-    app.send(json!({"command":"select_profile","id":imported["profiles"][0]["id"],"revision":imported["revision"]}));
-    app.wait(|v| v["selected_profile"].is_i64());
-    app.send(json!({"command":"set_probe_target","url":probe,"expected_status":204}));
-    app.wait(|v| v["probe_custom"] == true);
-    if let Ok(upstream) = std::env::var("YONIK_PROXY_FETCH_DNS") {
-        app.send(json!({"command":"set_proxy_fetch_dns","upstream":upstream}));
-        app.wait(|v| v["proxy_fetch_dns"] == upstream);
-    }
-    app.send(json!({"command":"connect"}));
-    app.wait(|v| v["status"] == "Connected");
-    if let Ok(upstream) = std::env::var("YONIK_PROXY_FETCH_DNS") {
-        app.send(json!({"command":"set_proxy_fetch_dns","upstream":"127.0.0.1:1"}));
-        let unchanged = app.wait(|v| v["error"] == "busy");
-        assert_eq!(unchanged["proxy_fetch_dns"], upstream);
-    }
-    let proxy_url = if std::env::var("YONIK_PROXY_FETCH_DNS").is_ok() {
-        url.replace("127.0.0.1", "subscription.example")
-    } else {
-        url.clone()
-    };
-    app.send(json!({"command":"add_source","name":"Proxy","url":proxy_url,"local_exception":true,"route":"proxy"}));
-    let proxy = app.wait(|v| v["source_name"] == "Proxy");
-    let proxy_id = proxy["source_id"].clone();
-    app.send(json!({"command":"refresh"}));
-    app.wait(|v| v["source_id"] == proxy_id && v["total"] == 1 && v["busy"] == false);
-    app.send(json!({"command":"stop"}));
-    app.wait(|v| v["status"] == "Disconnected");
-    app.send(json!({"command":"refresh"}));
-    app.wait(|v| v["error"] == "unsupported_proxy" && v["busy"] == false);
-    app.send(json!({"command":"delete_source","id":imported["source_id"]}));
-    app.wait(|v| v["sources_total"] == 1);
-    app.close();
-    // Новый host восстанавливает route и schedule, но не сессию: готовность не выдумывается.
-    сделать_overdue(&dir);
-    let mut app = Harness::new(config());
-    app.wait(|v| v["ready"] == true);
-    app.send(json!({"command":"set_engine","engine":engine}));
-    app.wait(|v| v["engine"] == engine);
-    app.send(json!({"command":"select_source","id":proxy_id}));
-    let selected = app.wait(|v| v["source_id"] == proxy_id && v["total"] == 1);
-    app.send(json!({"command":"select_profile","id":selected["profiles"][0]["id"],"revision":selected["revision"]}));
-    app.wait(|v| v["selected_profile"].is_i64());
-    app.send(json!({"command":"set_probe_target","url":probe,"expected_status":204}));
-    app.wait(|v| v["probe_custom"] == true);
-    app.send(json!({"command":"connect"}));
-    app.wait(|v| v["status"] == "Connected");
-    app.send(json!({"command":"subscription_visibility","visible":true}));
-    app.host
-        .set_subscription_policy(yonik_linux::SubscriptionPolicy {
-            online: true,
-            ..Default::default()
-        })
-        .expect("policy");
-    app.wait(|v| !v["pending"].is_null());
-    app.send(json!({"command":"discard_refresh"}));
-    app.wait(|v| v["pending"].is_null());
-    app.send(json!({"command":"refresh"}));
-    app.wait(|v| v["busy"] == true);
-    held.recv_timeout(Duration::from_secs(5))
-        .expect("реальный proxy HTTP запрос");
-    app.send(json!({"command":"stop"}));
-    release.send(()).expect("release HTTP");
-    let stopped = app.wait(|v| v["status"] == "Disconnected" && v["busy"] == false);
-    assert!(stopped["pending"].is_null());
-    app.close();
-    server.join().expect("HTTP fixture");
-}
-
-#[test]
 fn logs_explicit_page_is_safe_and_stop_remains_available() {
     let directory = Directory::new();
     let mut app = Harness::new(directory.config());
@@ -2397,16 +1832,16 @@ fn stop_cancels_queued_logs_without_waiting_for_a_page() {
 }
 
 #[test]
-fn явный_системный_режим_не_подменяется_local_socks() {
+fn системный_режим_не_подменяется_local_socks() {
     let directory = Directory::new();
     let mut app = Harness::new(directory.config());
-    app.wait(|v| v["ready"] == true);
-    app.send(json!({"command":"set_connection_mode", "mode":"system"}));
-    let state = app.wait(|v| v["connection_mode"] == "system");
-    assert_ne!(state["status"], "Connected");
-    assert_eq!(state["system_state"], "Unknown");
+    let ready = app.wait(|v| v["ready"] == true);
+    assert_eq!(ready["connection_mode"], "system");
+    assert_ne!(ready["status"], "Connected");
+    assert_eq!(ready["system_state"], "Unknown");
     app.send(json!({"command":"set_connection_mode", "mode":"local"}));
-    app.wait(|v| v["connection_mode"] == "local");
+    let refused = app.wait(|v| v["error"] == "invalid_input");
+    assert_eq!(refused["connection_mode"], "system");
     app.close();
 }
 

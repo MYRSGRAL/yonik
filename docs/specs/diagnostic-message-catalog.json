@@ -291,6 +291,22 @@
       "retryable": false
     },
     {
+      "code": "FULL_PROFILE_RUNTIME_MISSING",
+      "message_key": "full_profile_runtime_missing",
+      "ru": "Компонент Xray для полных профилей не установлен системным пакетом или не подходит к нему. Переустановите пакет yonik.",
+      "en": "The Xray component for full profiles is missing from the system package or does not match it. Reinstall the yonik package.",
+      "stage": "operation",
+      "retryable": false
+    },
+    {
+      "code": "SERVER_UNSUPPORTED_SYSTEM",
+      "message_key": "server_unsupported_system",
+      "ru": "Сервер работал только через локальный прокси (устаревший REALITY с ALPN h2) и не поддерживается системным подключением. Выберите другой сервер.",
+      "en": "This server only worked through the local proxy (legacy REALITY with ALPN h2) and is not supported by the system connection. Choose another server.",
+      "stage": "operation",
+      "retryable": false
+    },
+    {
       "code": "HELPER_BUSY",
       "message_key": "helper_busy",
       "ru": "Системный помощник выполняет операцию. Подождите.",
@@ -341,16 +357,16 @@
     {
       "code": "SYSTEM_UNAVAILABLE",
       "message_key": "system_unavailable",
-      "ru": "Helper недоступен. Проверьте состояние сети.",
-      "en": "Helper unavailable. Check network state.",
+      "ru": "Системный помощник недоступен. Убедитесь, что он установлен и служба yonik-helper запущена (systemctl status yonik-helper).",
+      "en": "The system helper is unavailable. Make sure it is installed and the yonik-helper service is running (systemctl status yonik-helper).",
       "stage": "operation",
       "retryable": false
     },
     {
       "code": "ENGINE_CONFIG",
       "message_key": "engine_config",
-      "ru": "Профиль несовместим с выбранным ядром. Проверьте параметры подключения.",
-      "en": "The profile is incompatible with the selected engine. Check connection settings.",
+      "ru": "Этот сервер нельзя использовать для системного подключения. Выберите другой сервер.",
+      "en": "This server cannot be used for the system connection. Choose another server.",
       "stage": "operation",
       "retryable": false
     },
@@ -495,22 +511,6 @@
       "message_key": "routing_vpn_topology",
       "ru": "Не удалось прочитать маршруты локальных VPN",
       "en": "Could not read local VPN routes",
-      "stage": "operation",
-      "retryable": false
-    },
-    {
-      "code": "ENGINE_UNAVAILABLE",
-      "message_key": "engine_unavailable",
-      "ru": "Sing-box пока недоступен. Выберите Xray в настройках подключения.",
-      "en": "Sing-box is currently unavailable. Select Xray in connection settings.",
-      "stage": "operation",
-      "retryable": false
-    },
-    {
-      "code": "FAKE_DNS_POLICY",
-      "message_key": "fake_dns_policy",
-      "ru": "Для Fake DNS выберите «Прокси» по умолчанию. Доменные правила должны входить в указанные суффиксы.",
-      "en": "Select Proxy as the default for Fake DNS. Domain rules must be covered by the configured suffixes.",
       "stage": "operation",
       "retryable": false
     },

@@ -15,7 +15,7 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from desktop_smoke import Fixture, read_trace
+from desktop_smoke import Fixture, no_system_bus, read_trace
 
 LOG = logging.getLogger("desktop-ui-smoke")
 
@@ -220,26 +220,21 @@ def script(url: str, width: int, height: int) -> list[dict[str, object]]:
         expect={"profileSelect_1": {"highlighted": True}},
         capture="selected-server.png",
     )
-    # Неподдерживаемое в Local правило по программе блокирует Connect: главный
-    # экран называет причину, кнопка ведёт к правилу, выключение снимает запрет.
+    # Обход через локальный VPN системное подключение пока не поддерживает:
+    # главный экран называет причину, кнопка ведёт к пресетам маршрутизации,
+    # выключение пункта снимает запрет.
     click("settingsButton")
     click("settingsRoutingButton")
-    click("routingEditorTab")
-    click("routingModeButton")
-    steps.append(ui("text", "routingExecutable", value="/fixture/app"))
-    click("routingSaveRule")
-    blocked = {
-        "code": "routing_rule_unsupported",
-        "rule_id": 1,
-        "target": "routing_rules",
-    }
+    click("routingListsTab")
+    click("routingLocalVpnDirect", expect={"routingLocalVpnDirect": {"checked": False}})
+    blocked = {"code": "routing_local_vpn_system", "target": "routing_presets"}
     navigate(0, when={"connect_blocker": blocked, "can_connect": False})
     check(
         {
             "mainConnectBlockerAction": {"visible": True},
             "mainErrorLabel": {
                 "text": {
-                    "contains": "условие не поддерживается. Выключите или измените правило в «Маршрутизация → Правила». Правило #1."
+                    "contains": "пока не работает с системным подключением. Выключите пункт в «Маршрутизация → Пресеты»."
                 }
             },
         },
@@ -249,17 +244,12 @@ def script(url: str, width: int, height: int) -> list[dict[str, object]]:
     settings_origin, page, settings_section = 0, 2, "settingsRoutingButton"
     check(
         {
-            "window": {
-                "page": 2,
-                "settingsSection": "routing",
-                "routingRuleRequest": 1,
-            },
-            "routingEdit1": {"visible": True},
+            "window": {"page": 2, "settingsSection": "routing"},
+            "routingLocalVpnDirect": {"visible": True, "checked": True},
+            "routingLocalVpnSystemWarning": {"visible": True},
         }
     )
-    click("routingEdit1")
-    click("routingEnabled", expect={"routingEnabled": {"checked": True}})
-    click("routingSaveRule", expect={"routingEnabled": {"checked": False}})
+    click("routingLocalVpnDirect")
     navigate(0, when={"connect_blocker": None, "can_connect": True})
     check({"mainConnectBlockerAction": {"visible": False}})
     click(
@@ -267,15 +257,23 @@ def script(url: str, width: int, height: int) -> list[dict[str, object]]:
         when={"selected_profile": 1, "can_connect": True},
         expect={"window": {"page": 0, "selectionConfirmed": True}},
     )
-    check({"window": {"page": 0}}, when={"error": "engine_missing", "can_stop": False})
+    # Системная шина fixture не существует: helper недоступен, сеть не
+    # меняется и подключение не остаётся «возможно активным».
+    check(
+        {"window": {"page": 0}},
+        when={"error": "system_unavailable", "can_stop": False},
+    )
     click(
         "settingsButton",
         expect={"mainErrorLabel": {"visible": True}},
         capture="connection-error.png",
     )
     click("settingsConnectionButton")
-    click(
-        "proxyCopyButton", expect={"proxyAddress": {"text": {"contains": "127.0.0.1:"}}}
+    check(
+        {
+            "connectionModeLabel": {"visible": True},
+            "systemStateButton": {"visible": True},
+        }
     )
     click("homeButton")
     click("settingsDiagnosticsButton", expect={"window": {"settingsSection": ""}})
@@ -285,25 +283,17 @@ def script(url: str, width: int, height: int) -> list[dict[str, object]]:
         "tcpCheckButton",
         expect={"diagnosticsScroll": {"atStart": True, "moving": False}},
     )
-    click("diagnosticsHttpsTab")
-    steps.append(
-        ui(
-            "text",
-            "probeUrlInput",
-            value="https://health.invalid/private?ui-secret=hidden",
-            when={
-                "tcp_status": "reachable",
-                "tcp_samples_count": 3,
-                "tcp_samples_requested": 3,
-                "tcp_busy": False,
-            },
-            capture="tcp.png",
-        )
+    check(
+        {"window": {"settingsSection": "diagnostics"}},
+        when={
+            "tcp_status": "reachable",
+            "tcp_samples_count": 3,
+            "tcp_samples_requested": 3,
+            "tcp_busy": False,
+        },
+        capture="tcp.png",
     )
-    steps.append(ui("value", "probeExpectedStatus", value=200))
-    click("revealProbeUrl")
-    click("applyProbeTargetButton")
-    click("homeButton", when={"probe_custom": True, "probe_expected_status": 200})
+    click("homeButton")
     click("settingsAppearanceButton")
     steps.append(
         ui(
@@ -329,30 +319,18 @@ def script(url: str, width: int, height: int) -> list[dict[str, object]]:
         expect={"buildIdLabel": {"visible": True, "text": {"contains": "0.1.0"}}},
         capture="about-build.png",
     )
-    click("settingsButton")
-    click("settingsDiagnosticsButton")
-    click("diagnosticsHttpsTab")
-    click(
-        "resetProbeTargetButton",
-        when={"probe_custom": True, "probe_expected_status": 200},
-        expect={
-            "probeExpectedStatus": {"value": 200},
-            "probeUrlInput": {"text": ""},
-            "revealProbeUrl": {"checked": False},
-        },
-    )
-    navigate(1, when={"probe_custom": False, "probe_expected_status": 204})
-    # Изменение параметров проверки очищает прошлую ошибку соединения;
-    # повторная попытка создаёт её заново перед проверкой независимых scopes.
-    navigate(0)
-    click("mainConnectButton")
-    navigate(1, when={"connection_error": "engine_missing"})
+    # Команды подключения (TCP-проверка, смена языка) очистили прошлую ошибку
+    # соединения; повторная попытка создаёт её заново перед проверкой
+    # независимых scopes.
+    check({"window": {"page": 0}}, when={"connection_error": None})
+    click("mainConnectButton", when={"can_connect": True, "can_stop": False})
+    navigate(1, when={"connection_error": "system_unavailable", "can_stop": False})
     click("refreshSourceButton")
     navigate(
         0,
         when={"busy": False, "source_error": "fetch", "profiles_count": 2},
         expect={
-            "window": {"sourceError": "fetch", "connectionError": "engine_missing"}
+            "window": {"sourceError": "fetch", "connectionError": "system_unavailable"}
         },
     )
     navigate(1, expect={"mainErrorLabel": {"visible": True}})
@@ -448,6 +426,7 @@ def execute(
     scale: str,
     expected_exit: int = 0,
     engines: Path | None = None,
+    system_bus: str | None = None,
 ) -> list[dict[str, Any]]:
     source = root / "steps.json"
     source.write_text(json.dumps({"steps": steps}, ensure_ascii=False))
@@ -459,6 +438,10 @@ def execute(
         QT_QUICK_CONTROLS_STYLE="Basic",
         QT_FORCE_STDERR_LOGGING="1",
         QT_SCALE_FACTOR=scale,
+        # Без явной private-шины fixture системная шина не имеет сокета даже при
+        # унаследованном DBUS_SYSTEM_BUS_ADDRESS: Connect детерминированно не
+        # находит helper и не меняет сеть машины.
+        DBUS_SYSTEM_BUS_ADDRESS=system_bus or no_system_bus(root),
     )
     command = [
         str(binary),
@@ -525,7 +508,7 @@ def execute(
     if expected_exit != 0 and "Qt завершился с кодом 2".encode() not in saved:
         raise RuntimeError("Отказ не подтверждён smoke driver")
     text = trace.read_text()
-    for secret in ("ui-secret", "invented-secret", "health.invalid", "subscription"):
+    for secret in ("ui-secret", "invented-secret", "subscription"):
         if secret in text:
             raise RuntimeError("Чувствительные поля попали в trace")
     if expected_exit == 0:

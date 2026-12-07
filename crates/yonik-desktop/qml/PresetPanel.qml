@@ -41,7 +41,7 @@ ColumnLayout {
         Layout.fillWidth: true
         wrapMode: Text.Wrap
         visible: !!panel.snapshot.builtin
-        text: panel.tr("Local и System · домены и IP-подсети из kyoresuas/ru-direct · ", "Local and System · domains and IP subnets from kyoresuas/ru-direct · ")
+        text: panel.tr("Домены и IP-подсети из kyoresuas/ru-direct · ", "Domains and IP subnets from kyoresuas/ru-direct · ")
             + (panel.snapshot.builtin ? panel.snapshot.builtin.date : "")
     }
     Label {
@@ -80,7 +80,6 @@ ColumnLayout {
         TextField { objectName: "presetDomainHash"; id: domainHash; placeholderText: panel.tr("SHA256 доменного списка", "Domain list SHA256"); maximumLength: 64; Layout.fillWidth: true }
         TextField { objectName: "presetIpsURL"; id: ips; placeholderText: panel.tr("URL списка CIDR", "CIDR list URL"); maximumLength: 8192; Layout.fillWidth: true }
         TextField { objectName: "presetIpHash"; id: ipHash; placeholderText: panel.tr("SHA256 списка CIDR", "CIDR list SHA256"); maximumLength: 64; Layout.fillWidth: true }
-        ComboBox { objectName: "presetFetchRoute"; id: fetchRoute; model: ["Proxy", "Direct"] }
         CheckBox { objectName: "presetLocal"; id: local; text: panel.tr("Явно разрешить локальный HTTP/LAN источник", "Explicitly allow local HTTP/LAN source") }
         Button {
             objectName: "presetUpdateButton"
@@ -88,7 +87,7 @@ ColumnLayout {
             enabled: !panel.snapshot.busy && panel.pendingRequest === 0
             onClicked: {
                 const revision = version.text
-                panel.command({command: "preset_update", request_id: panel.nextRequest(), route: fetchRoute.currentIndex === 0 ? "proxy" : "direct", local_exception: local.checked,
+                panel.command({command: "preset_update", request_id: panel.nextRequest(), route: "direct", local_exception: local.checked,
                     metadata: {source_id: "ru-direct", version: revision, format: "plain-domain-cidr-v1", enabled: false, checked_at_unix: Math.floor(Date.now() / 1000),
                         domains: {url: domains.text, revision: revision, sha256: domainHash.text}, ips: {url: ips.text, revision: revision, sha256: ipHash.text}}})
                 domains.clear(); ips.clear()

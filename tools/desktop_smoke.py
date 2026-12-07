@@ -118,6 +118,11 @@ class HeldHttpsHandler(HttpsHandler):
             self.gate.completed.set()
 
 
+def no_system_bus(root: Path) -> str:
+    """Адрес системной шины без сокета: Connect детерминированно не находит helper."""
+    return f"unix:path={root / 'no-system-bus'}"
+
+
 def free_port() -> int:
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
@@ -532,8 +537,6 @@ def run_case(
                 "--smoke-test",
                 "--data-dir",
                 str(root / "data"),
-                "--listen-port",
-                str(free_port()),
                 "--smoke-script",
                 str(script),
                 "--smoke-trace",
@@ -541,6 +544,10 @@ def run_case(
                 "--smoke-screenshot",
                 str(screenshot),
             ]
+            # Порт нужен только устаревшим сценариям живого ядра локального
+            # прокси; подключение desktop идёт через системный helper.
+            if engine is not None:
+                command.extend(["--listen-port", str(free_port())])
             if engines is not None:
                 command.extend(["--engine-dir", str(engines)])
             done = threading.Event()
@@ -564,12 +571,14 @@ def run_case(
                     daemon=True,
                 )
                 watcher.start()
+            # Несуществующая системная шина: GUI не достигает установленного
+            # на хосте helper и не меняет сеть машины.
+            environment = {"DBUS_SYSTEM_BUS_ADDRESS": no_system_bus(root)}
+            if ca is not None:
+                environment["SSL_CERT_FILE"] = str(ca)
             try:
-                if ca is None:
+                with patch.dict(os.environ, environment):
                     run_sandbox(command, timeout=45)
-                else:
-                    with patch.dict(os.environ, {"SSL_CERT_FILE": str(ca)}):
-                        run_sandbox(command, timeout=45)
             finally:
                 done.set()
                 if gate is not None:

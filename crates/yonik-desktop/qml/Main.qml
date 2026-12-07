@@ -10,7 +10,6 @@ ApplicationWindow {
     readonly property var backendForDiagnostics: backend
     id: window
 
-    readonly property bool systemFakeDnsEnabled: state.system_fake_dns_enabled === true
     width: 420
     height: 760
     minimumWidth: 380
@@ -179,14 +178,13 @@ ApplicationWindow {
         page = 2
         routingRuleRequest = blocker.rule_id || 0
         routingTabRequest = blocker.target === "routing_presets" ? 2 : blocker.target === "routing_rules" ? 0 : -1
-        settingsSection = blocker.target === "connection" ? "connection" : "routing"
+        settingsSection = "routing"
     }
     function blockerText(blocker) {
         return errorText(blocker.code) + (blocker.rule_id ? tr(" Правило #%1.", " Rule #%1.").arg(blocker.rule_id) : "")
     }
     function blockerActionText(target) {
         return target === "servers" ? tr("Открыть серверы", "Open servers")
-            : target === "connection" ? tr("Открыть настройки подключения", "Open connection settings")
             : tr("Открыть маршрутизацию", "Open routing")
     }
     function back() {
@@ -198,12 +196,10 @@ ApplicationWindow {
     property var state: ({ready: false, busy: true, error: null, pending: null,
         sources: [], sources_total: 0, sources_offset: 0, source_id: null, profiles: [], total: 0, offset: 0,
         revision: 0, status: "Disconnected", selected_profile: null,
-        probe_custom: false, probe_expected_status: 204, probe_result: null,
         tcp_busy: false, tcp_name: null, tcp_result: null,
         tcp_invalidated: false, network_observed: false,
         network_routes: false, network_resolver: false, network_manager: false,
-        selected_name: "", engine: "xray", active_name: "", active_engine: "", port: 10808, can_connect: false, can_stop: false})
-    readonly property bool canEditProbe: state.ready && !state.busy && !state.system_busy && !state.can_stop && !state.closed
+        selected_name: "", engine: "xray", active_name: "", active_engine: "", can_connect: false, can_stop: false})
     readonly property color ink: "#f7f2fc"
     readonly property color muted: "#b5adbf"
     readonly property color accent: "#c4a5f3"
@@ -223,8 +219,8 @@ ApplicationWindow {
         catalogRequestSequence += 1
         return catalogRequestSequence
     }
-    // Обход через локальный VPN пока работает только в Local.
-    readonly property bool routingLocalVpnSystem: state.connection_mode === "system" && !!state.routing && state.routing.local_vpn_direct === true
+    // Обход через локальный VPN системное подключение пока не поддерживает.
+    readonly property bool routingLocalVpnSystem: !!state.routing && state.routing.local_vpn_direct === true
     property bool routingPending: false
     property double routingRequestId: 0
     property double routingExpectedSavedId: 0
@@ -371,6 +367,8 @@ ApplicationWindow {
         const pair = values[status]
         return pair ? tr(pair[0], pair[1]) : tr("Состояние недоступно", "State unavailable")
     }
+    // Переводы результата HTTPS-проверки снятого локального прокси: ключи остаются
+    // в каталоге диагностики, пока backend публикует probe_result.
     function probeResultText(result) {
         if (!result) return ""
         const kinds = {
@@ -498,17 +496,17 @@ ApplicationWindow {
             routing_preset_unavailable: ["Список «Российские сервисы напрямую» недоступен. Проверьте его в «Маршрутизация → Пресеты» или выключите.", "The “Russian services direct” list is unavailable. Check it in Routing → Presets or turn it off."],
             routing_invalid: ["Правила маршрутизации повреждены или превышают лимит. Проверьте их в разделе «Маршрутизация».", "Routing rules are damaged or exceed the limit. Review them in Routing."],
             full_profile_unsupported: ["Этот полный профиль Xray нельзя подключить. Выберите другой сервер.", "This full Xray profile cannot be connected. Choose another server."],
+            full_profile_runtime_missing: ["Компонент Xray для полных профилей не установлен системным пакетом или не подходит к нему. Переустановите пакет yonik.", "The Xray component for full profiles is missing from the system package or does not match it. Reinstall the yonik package."],
+            server_unsupported_system: ["Сервер работал только через локальный прокси (устаревший REALITY с ALPN h2) и не поддерживается системным подключением. Выберите другой сервер.", "This server only worked through the local proxy (legacy REALITY with ALPN h2) and is not supported by the system connection. Choose another server."],
             helper_busy: ["Системный помощник выполняет операцию. Подождите.", "The system helper is busy. Please wait."],
             routing_rule_unsupported: ["Правило маршрутизации нельзя применить: условие не поддерживается. Выключите или измените правило в «Маршрутизация → Правила».", "A routing rule cannot be applied: its condition is unsupported. Disable or edit the rule in Routing → Rules."],
-            fake_dns_policy: ["Для Fake DNS выберите «Прокси» по умолчанию. Доменные правила должны входить в указанные суффиксы.", "Select Proxy as the default for Fake DNS. Domain rules must be covered by the configured suffixes."],
             system_denied: ["Нет разрешения на системное подключение.", "System connection authorization denied."],
             system_owner_lost: ["Helper перезапущен. Проверьте состояние сети.", "Helper restarted. Check network state."],
             system_timeout: ["Время ожидания helper истекло. Исход неизвестен.", "Helper timed out. Outcome unknown."],
             system_version_mismatch: ["Версии приложения и системного помощника не совпадают. Перезапустите помощник (systemctl restart yonik-helper) или приложение.", "The application and system helper versions do not match. Restart the helper (systemctl restart yonik-helper) or the application."],
-            system_unavailable: ["Helper недоступен. Проверьте состояние сети.", "Helper unavailable. Check network state."],
-            engine_config: ["Профиль несовместим с выбранным ядром. Проверьте параметры подключения.", "The profile is incompatible with the selected engine. Check connection settings."],
+            system_unavailable: ["Системный помощник недоступен. Убедитесь, что он установлен и служба yonik-helper запущена (systemctl status yonik-helper).", "The system helper is unavailable. Make sure it is installed and the yonik-helper service is running (systemctl status yonik-helper)."],
+            engine_config: ["Этот сервер нельзя использовать для системного подключения. Выберите другой сервер.", "This server cannot be used for the system connection. Choose another server."],
             engine_failed: ["Прокси-ядро не запущено или завершилось с ошибкой. Проверьте профиль и наличие ядра.", "The proxy engine is not running or exited with an error. Check the profile and engine installation."],
-            engine_unavailable: ["Sing-box пока недоступен. Выберите Xray в настройках подключения.", "Sing-box is currently unavailable. Select Xray in connection settings."],
             probe_target_invalid: ["Укажите корректный HTTPS URL (до 2048 символов) и ожидаемый статус 200–299.", "Enter a valid HTTPS URL (up to 2048 characters) and an expected status of 200–299."],
             check_http_status: ["Сайт проверки вернул неожиданный HTTP-статус. Редирект не считается успехом.", "The check endpoint returned an unexpected HTTP status. Redirects are not successful."],
             check_tls: ["Не удалось проверить TLS сайта проверки.", "TLS verification failed for the check endpoint."],
@@ -1176,8 +1174,8 @@ ApplicationWindow {
                         width: settingsIndexScroll.availableWidth
                         spacing: 5
                         SettingsRow { objectName: "settingsRoutingButton"; text: window.tr("Маршрутизация", "Routing"); description: window.tr("Сохранённые личные правила", "Saved personal rules"); symbol: "⇄"; onClicked: window.settingsSection = "routing" }
-                        SettingsRow { objectName: "settingsConnectionButton"; text: window.tr("Подключение", "Connection"); description: window.tr("Ядро и локальный прокси", "Engine and local proxy"); symbol: "◎"; network: true; onClicked: window.settingsSection = "connection" }
-                        SettingsRow { objectName: "settingsDiagnosticsButton"; text: window.tr("Диагностика", "Diagnostics"); description: window.tr("Доступность TCP и проверка HTTPS", "TCP reachability and HTTPS check"); symbol: "≋"; network: true; onClicked: window.settingsSection = "diagnostics" }
+                        SettingsRow { objectName: "settingsConnectionButton"; text: window.tr("Подключение", "Connection"); description: window.tr("Системный помощник и блокировка сети", "System helper and network lock"); symbol: "◎"; network: true; onClicked: window.settingsSection = "connection" }
+                        SettingsRow { objectName: "settingsDiagnosticsButton"; text: window.tr("Диагностика", "Diagnostics"); description: window.tr("Доступность TCP и журнал", "TCP reachability and logs"); symbol: "≋"; network: true; onClicked: window.settingsSection = "diagnostics" }
                         SettingsRow { objectName: "settingsMaintenanceButton"; text: window.tr("Резервная копия", "Backup"); description: window.tr("Зашифрованная копия и восстановление в новый файл", "Encrypted backup and restore to a new file"); symbol: "⇩"; onClicked: window.settingsSection = "maintenance" }
                         SettingsRow { objectName: "settingsScheduleButton"; text: window.tr("Запуск и обновления", "Startup and updates"); description: window.tr("Автозапуск, цель подключения, подписки", "Autostart, connection target, subscriptions"); symbol: "↻"; onClicked: window.settingsSection = "schedule" }
                         SettingsRow { objectName: "settingsAppearanceButton"; text: window.tr("Интерфейс", "Appearance"); description: window.tr("Язык приложения", "Application language"); symbol: "Aa"; onClicked: window.settingsSection = "appearance" }
@@ -1356,7 +1354,7 @@ ApplicationWindow {
                         ActionButton {
                             objectName: "routingApplyButton"
                             text: window.tr("Применить к сети", "Apply to network")
-                            enabled: window.state.selected_kind !== "xray" && !window.routingPending && window.state.connection_mode === "system" && !window.state.connect_blocker && !window.state.system_recovery_pending && !!window.state.selected_profile && window.state.source_generation !== null
+                            enabled: window.state.selected_kind !== "xray" && !window.routingPending && !window.state.connect_blocker && !window.state.system_recovery_pending && !!window.state.selected_profile && window.state.source_generation !== null
                             onClicked: window.sendRouting({command: "routing_apply", source_generation: window.state.source_generation, snapshot_revision: window.state.revision, selected_profile_id: window.state.selected_profile})
                         }
                         SmallLabel {
@@ -1463,10 +1461,6 @@ ApplicationWindow {
                             onClicked: window.sendRouting({command: "routing_local_vpn", enabled: !checked})
                         }
                         SmallLabel {
-                            Layout.fillWidth: true
-                            text: window.tr("В режиме Local при подключении берутся IP-подсети активных TUN и WireGuard из основной таблицы Linux. Правила Linux и отключение VPN могут изменить фактический маршрут.", "In Local mode, active TUN and WireGuard IP subnets are read from the main Linux routing table on connect. Linux routing rules and VPN disconnections can change the outgoing route.")
-                        }
-                        SmallLabel {
                             objectName: "routingLocalVpnSystemWarning"
                             Layout.fillWidth: true
                             visible: window.routingLocalVpnSystem
@@ -1525,115 +1519,21 @@ ApplicationWindow {
                 SettingsGroup {
                     RowLayout {
                         Layout.fillWidth: true
-                        PlainLabel { Layout.fillWidth: true; text: window.tr("Режим", "Mode") }
-                        ChoiceBox {
-                            objectName: "connectionModeChoice"
-                            Layout.preferredWidth: 210
-                            Layout.maximumWidth: connectionScroll.availableWidth * 0.68
-                            Accessible.name: window.tr("Режим подключения", "Connection mode")
-                            model: [window.tr("Локальный SOCKS5", "Local SOCKS5"), window.tr("Системное подключение", "System connection")]
-                            currentIndex: window.state.connection_mode === "system" ? 1 : 0
-                            enabled: window.state.selected_kind !== "xray" && window.editable && !window.state.can_unlock
-                            onActivated: window.send({command: "set_connection_mode", mode: currentIndex === 1 ? "system" : "local"})
-                        }
-                        HelpButton { explanation: window.tr("В локальном режиме укажите адрес SOCKS5 в нужном приложении. Для системного подключения нужен системный помощник и разрешение на изменение сети.", "Set the SOCKS5 address in the application you want to use. System mode requires the system helper and permission to change network settings.") }
-                    }
-                    Divider {}
-                    RowLayout {
-                        Layout.fillWidth: true
-                        PlainLabel { Layout.fillWidth: true; text: window.tr("Ядро", "Engine") }
-                        PlainLabel { visible: window.fullProfileSelected; text: "Xray · Full Xray" }
-                        ChoiceBox { visible: !window.fullProfileSelected; objectName: "engineChoice"; model: window.systemFakeDnsEnabled ? ["xray", "sing-box"] : ["xray"]; currentIndex: window.state.engine === "xray" ? 0 : (window.systemFakeDnsEnabled ? 1 : -1); enabled: window.state.selected_kind !== "xray" && window.editable; onActivated: window.send({command: "set_engine", engine: currentText}); Accessible.name: window.tr("Прокси-ядро", "Proxy engine") }
-                        HelpButton { explanation: window.tr("Обрабатывает подключение к серверу. Меняется после отключения и действует до закрытия приложения.", "Handles the server connection. Change after disconnecting; applies until the app exits.") }
-                    }
-                    PlainLabel { visible: !window.fullProfileSelected && window.state.engine === "sing-box" && !window.systemFakeDnsEnabled; Layout.fillWidth: true; wrapMode: Text.Wrap; text: window.tr("Sing-box доступен для системного подключения с Fake DNS.", "Sing-box is available for system connections with Fake DNS.") }
-                    PlainLabel { visible: window.state.selected_kind === "xray"; Layout.fillWidth: true; text: window.tr("Для полного профиля Xray параметры доступны только для просмотра.", "Settings for full Xray profiles are read-only.") }
-                }
-                SmallLabel { text: window.tr("Локальный прокси", "Local proxy"); color: window.mint; Layout.topMargin: 4 }
-                SettingsGroup {
-                    RowLayout {
-                        Layout.fillWidth: true
-                        TextField { id: proxyAddress; objectName: "proxyAddress"; Layout.fillWidth: true; Layout.minimumWidth: 80; readOnly: true; selectByMouse: true; text: window.state.listen_address || "127.0.0.1:" + window.state.port; Accessible.name: window.tr("Адрес локального прокси", "Local proxy address") }
-                        ActionButton { objectName: "proxyCopyButton"; text: window.tr("Копировать", "Copy"); enabled: window.state.ready; onClicked: { proxyAddress.selectAll(); proxyAddress.copy(); proxyAddress.deselect() } }
-                        HelpButton { explanation: window.tr("Свободный порт выбирается автоматически при подключении. Здесь показан текущий адрес.", "An available port is chosen automatically when connecting. The current address is shown here.") }
-                    }
-                }
-                ActionButton {
-                    id: dnsDetails
-                    objectName: "proxyDnsDetailsButton"
-                    text: window.tr("DNS для обновлений подписок", "DNS for subscription updates")
-                    checkable: true
-                    highlighted: checked
-                    Layout.fillWidth: true
-                }
-                SettingsGroup {
-                    visible: dnsDetails.checked
-                    SmallLabel { Layout.fillWidth: true; text: window.tr("IP:порт или [IPv6]:порт сервера DNS-over-TCP. Используется только для обновлений через прокси. Пустое поле отключает DNS для этих обновлений.", "IP:port or [IPv6]:port of a DNS-over-TCP server. Used only for updates through the proxy. Leave empty to disable DNS for these updates.") }
-                    RowLayout {
-                        Layout.fillWidth: true
-                        TextField { id: proxyFetchDns; objectName: "proxyFetchDns"; Layout.fillWidth: true; maximumLength: 128; text: window.state.proxy_fetch_dns || ""; enabled: window.state.selected_kind !== "xray" && window.editable && !window.state.can_stop; Accessible.name: window.tr("DNS для обновлений через прокси", "Proxy update DNS") }
-                        ActionButton { objectName: "saveProxyFetchDns"; text: window.tr("Сохранить", "Save"); enabled: window.state.selected_kind !== "xray" && window.editable && !window.state.can_stop; onClicked: window.send({command: "set_proxy_fetch_dns", upstream: proxyFetchDns.text}) }
-                    }
-                }
-                SettingsGroup {
-                    visible: window.state.connection_mode === "system" && window.state.selected_kind !== "xray"
-                    SmallLabel {
-                        Layout.fillWidth: true
-                        text: window.tr("Разделяйте суффиксы запятыми. Пустое поле отключает Fake DNS.", "Separate suffixes with commas. Leave the field empty to turn Fake DNS off.")
-                    }
-                    SmallLabel {
-                        visible: (window.state.system_fake_dns || []).length > 0 && !window.systemFakeDnsEnabled
-                        Layout.fillWidth: true
-                        text: window.tr("Выберите «Прокси» по умолчанию. Если CIDR-правилам нужны реальные адреса, укажите DNS политики. Для Direct нужен CIDR с ненулевым префиксом. Правила по приложениям недоступны.", "Select Proxy as the default. Set a policy DNS server if CIDR rules need real addresses. Direct requires a CIDR with a nonzero prefix length. Per-app rules are unavailable.")
-                    }
-                    RowLayout {
-                        Layout.fillWidth: true
-                        enabled: window.editable && !window.state.can_stop && !window.state.system_busy && !window.state.system_recovery_pending
-                        TextField {
-                            id: systemFakeDns
-                            objectName: "systemFakeDns"
+                        PlainLabel {
+                            objectName: "connectionModeLabel"
                             Layout.fillWidth: true
-                            maximumLength: 1024
-                            text: (window.state.system_fake_dns || []).join(", ")
-                            Accessible.name: window.tr("Доменные суффиксы Fake DNS", "Fake DNS domain suffixes")
+                            wrapMode: Text.Wrap
+                            text: window.tr("Системное подключение через TUN · Xray", "System connection via TUN · Xray")
                         }
-                        ActionButton {
-                            objectName: "saveSystemFakeDns"
-                            text: window.tr("Сохранить", "Save")
-                            onClicked: window.send({command: "set_system_fake_dns", suffixes: systemFakeDns.text})
-                        }
-                    }
-                    SmallLabel {
-                        Layout.fillWidth: true
-                        text: window.tr("DNS политики Fake DNS. Укажите IP и порт DNS-over-TCP. Запросы идут через выбранный прокси. Пустое поле отключает это разрешение.", "Fake DNS policy resolver. Enter a DNS-over-TCP IP and port. Queries use the selected proxy. Leave empty to disable policy lookups.")
-                    }
-                    RowLayout {
-                        Layout.fillWidth: true
-                        enabled: window.editable && !window.state.can_stop && !window.state.system_busy && !window.state.system_recovery_pending
-                        TextField {
-                            id: systemFakeDnsResolver
-                            objectName: "systemFakeDnsResolver"
-                            Layout.fillWidth: true
-                            maximumLength: 128
-                            placeholderText: "IP:port / [IPv6]:port"
-                            text: window.state.system_fake_dns_policy_resolver || ""
-                            Accessible.name: window.tr("Адрес DNS политики Fake DNS", "Fake DNS policy resolver address")
-                        }
-                        ActionButton {
-                            objectName: "saveSystemFakeDnsResolver"
-                            text: window.tr("Сохранить DNS", "Save DNS")
-                            onClicked: window.send({command: "set_system_fake_dns_resolver", upstream: systemFakeDnsResolver.text})
-                        }
+                        HelpButton { explanation: window.tr("Весь трафик системы идёт через туннель. Для подключения нужен системный помощник и разрешение на изменение сети.", "All system traffic goes through the tunnel. Connecting requires the system helper and permission to change network settings.") }
                     }
                 }
                 SmallLabel {
-                    visible: window.state.connection_mode === "system"
                     text: window.tr("Системный помощник", "System helper")
                     color: window.mint
                     Layout.topMargin: 4
                 }
                 SettingsGroup {
-                    visible: window.state.connection_mode === "system"
                     SmallLabel {
                         Layout.fillWidth: true
                         text: window.statusText(window.state.system_state || "Unknown")
@@ -1682,7 +1582,7 @@ ApplicationWindow {
                             onClicked: window.saveStartup(false, window.state.startup.autostart_into_tray, checked)
                         }
                         PlainLabel { Layout.fillWidth: true; wrapMode: Text.Wrap; text: window.state.startup && window.state.startup.target ? window.tr("Цель: ", "Target: ") + window.state.startup.target : window.tr("Цель не подтверждена", "No confirmed target") }
-                        PlainLabel { Layout.fillWidth: true; wrapMode: Text.Wrap; text: window.tr("Выбрано: ", "Selected: ") + (window.state.selected_name || "—") + " · " + (window.state.engine || "—") + " · " + (window.state.connection_mode || "—") }
+                        PlainLabel { Layout.fillWidth: true; wrapMode: Text.Wrap; text: window.tr("Выбрано: ", "Selected: ") + (window.state.selected_name || "—") + " · " + (window.state.engine || "—") }
                         ActionButton {
                             objectName: "confirmStartupTarget"
                             text: window.tr("Подтвердить текущую цель", "Confirm current target")
@@ -1780,7 +1680,6 @@ ApplicationWindow {
                 id: diagnosticsTabs
                 pages: [
                     {id: "diagnosticsTcpTab", label: window.tr("TCP", "TCP")},
-                    {id: "diagnosticsHttpsTab", label: window.tr("HTTPS", "HTTPS")},
                     {id: "diagnosticsLogsTab", label: window.tr("Журнал", "Logs")}
                 ]
                 onCurrentIndexChanged: if (diagnosticsScroll.contentItem) diagnosticsScroll.contentItem.contentY = 0
@@ -1816,7 +1715,17 @@ ApplicationWindow {
                                             text: "TCP"
                                             font.weight: Font.DemiBold
                                         }
-                                        HelpButton { explanation: window.tr("Три прямые TCP-пробы через обычную сеть. Не проверяет HTTPS, авторизацию или скорость. DNS и TCP вместе — до 5 секунд. После смены сети повторите проверку.", "Three direct TCP samples over the regular network. Does not check HTTPS, authentication or throughput. DNS and TCP together take up to 5 seconds. Rerun after network changes.") + "\n" + window.networkObservationText() }
+                                        // Сокеты GUI без метки обхода во время сессии идут в системный TUN.
+                                        HelpButton { explanation: (window.state.can_stop
+                                            ? window.tr("Три TCP-пробы через текущее подключение: задержка других серверов включает путь через текущий сервер. Не проверяет HTTPS, авторизацию или скорость. DNS и TCP вместе — до 5 секунд. После смены сети повторите проверку.", "Three TCP samples through the current connection: latency to other servers includes the path through the current server. Does not check HTTPS, authentication or throughput. DNS and TCP together take up to 5 seconds. Rerun after network changes.")
+                                            : window.tr("Три прямые TCP-пробы через обычную сеть. Не проверяет HTTPS, авторизацию или скорость. DNS и TCP вместе — до 5 секунд. После смены сети повторите проверку.", "Three direct TCP samples over the regular network. Does not check HTTPS, authentication or throughput. DNS and TCP together take up to 5 seconds. Rerun after network changes.")) + "\n" + window.networkObservationText() }
+                                    }
+                                    SmallLabel {
+                                        objectName: "tcpRouteNote"
+                                        Layout.fillWidth: true
+                                        visible: !!window.state.can_stop
+                                        text: window.tr("Подключение активно: пробы других серверов идут через него, а не напрямую.", "Connection is active: samples to other servers go through it, not directly.")
+                                        wrapMode: Text.Wrap
                                     }
                                     RowLayout {
                                         Layout.fillWidth: true
@@ -1922,86 +1831,6 @@ ApplicationWindow {
                     }
                     ColumnLayout {
                         visible: diagnosticsTabs.currentIndex === 1
-                        Layout.fillWidth: true
-                        Layout.minimumWidth: 0
-                        spacing: 8
-                                RowLayout {
-                                    PlainLabel { Layout.fillWidth: true; text: window.tr("Проверка HTTPS", "HTTPS check"); font.pixelSize: 18; font.weight: Font.DemiBold }
-                                    HelpButton { explanation: window.tr("Проверяет HTTPS через локальный прокси при подключении. TLS проверяется, редиректы не принимаются. Меняется после отключения и применяется со следующего подключения. URL очищается после отправки.", "Checks HTTPS through the local proxy when connecting. TLS is verified; redirects are rejected. Change after disconnecting; applies to the next connection. The URL is cleared after sending.") }
-                                }
-                                SmallLabel {
-                                    Layout.fillWidth: true
-                                    text: (window.state.probe_custom ? window.tr("Применена своя проверка", "Custom check applied") : window.tr("Стандартная проверка: gstatic", "Default check: gstatic"))
-                                        + window.tr(" · ожидается HTTP ", " · expected HTTP ") + window.state.probe_expected_status
-                                        + (window.state.probe_persistent === false ? window.tr(" · URL с параметрами действует до выхода", " · URL with parameters applies until exit") : "")
-                                }
-                                SmallLabel {
-                                    objectName: "probeResultLabel"
-                                    Layout.fillWidth: true
-                                    visible: window.state.can_stop && !!window.state.probe_result
-                                    text: window.state.probe_result ? window.tr("Проверка активной сессии: ", "Active session check: ") + window.probeResultText(window.state.probe_result) : ""
-                                }
-                                SmallLabel {
-                                    objectName: "probeNetworkWarning"
-                                    Layout.fillWidth: true
-                                    visible: window.state.can_stop && !!window.state.probe_result && !window.state.probe_result.network_observed
-                                    text: window.tr("Во время HTTPS-проверки наблюдение за изменениями сети было неполным. Её результат относится к моменту проверки.", "Network change monitoring was incomplete during the HTTPS check. Its result applies to the time of the check.")
-                                }
-                                PlainLabel { text: window.tr("HTTPS URL новой проверки", "New check HTTPS URL") }
-                                RowLayout {
-                                    Layout.fillWidth: true
-                                    TextField {
-                                        id: probeUrl
-                                        objectName: "probeUrlInput"
-                                        Layout.fillWidth: true
-                                        maximumLength: 2048
-                                        placeholderText: "https://www.gstatic.com/generate_204"
-                                        echoMode: revealProbe.checked ? TextInput.Normal : TextInput.Password
-                                        selectByMouse: true
-                                        enabled: window.canEditProbe
-                                        inputMethodHints: Qt.ImhUrlCharactersOnly | Qt.ImhNoPredictiveText | Qt.ImhSensitiveData
-                                        Accessible.name: window.tr("Секретный HTTPS URL проверки", "Secret check HTTPS URL")
-                                    }
-                                    CheckBox { id: revealProbe; objectName: "revealProbeUrl"; text: window.tr("Показать", "Show"); enabled: window.canEditProbe }
-                                }
-                                RowLayout {
-                                    PlainLabel { Layout.fillWidth: true; text: window.tr("Ожидаемый HTTP-статус", "Expected HTTP status") }
-                                    SpinBox {
-                                        id: probeExpectedStatus
-                                        objectName: "probeExpectedStatus"
-                                        from: 200
-                                        to: 299
-                                        value: window.state.probe_expected_status || 204
-                                        enabled: window.canEditProbe
-                                        Accessible.name: window.tr("Ожидаемый HTTP-статус проверки", "Expected check HTTP status")
-                                    }
-                                }
-                                RowLayout {
-                                    ActionButton {
-                                        objectName: "applyProbeTargetButton"
-                                        text: window.tr("Применить", "Apply")
-                                        enabled: window.canEditProbe && probeUrl.text.trim().length > 0
-                                        onClicked: {
-                                            window.send({command: "set_probe_target", url: probeUrl.text.trim(), expected_status: probeExpectedStatus.value})
-                                            probeUrl.clear()
-                                            revealProbe.checked = false
-                                        }
-                                    }
-                                    ActionButton {
-                                        objectName: "resetProbeTargetButton"
-                                        text: window.tr("Сбросить проверку", "Reset check")
-                                        enabled: window.canEditProbe
-                                        onClicked: {
-                                            window.send({command: "reset_probe_target"})
-                                            probeUrl.clear()
-                                            revealProbe.checked = false
-                                            probeExpectedStatus.value = 204
-                                        }
-                                    }
-                                }
-                    }
-                    ColumnLayout {
-                        visible: diagnosticsTabs.currentIndex === 2
                         Layout.fillWidth: true
                         Layout.minimumWidth: 0
                         spacing: 8

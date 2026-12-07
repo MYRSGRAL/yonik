@@ -185,6 +185,10 @@ jobs:
           cargo +1.85.1 clippy -p yonik-desktop --features gui --all-targets --locked -- -D warnings
           cargo +1.85.1 build -p yonik-desktop --features gui --locked
       - name: Проверить GUI без внешней сети и ядер
+        # Системная шина без сокета: Connect детерминированно не находит helper
+        # (system_unavailable) и не меняет сеть runner.
+        env:
+          DBUS_SYSTEM_BUS_ADDRESS: unix:path=/nonexistent/yonik-ci-system-bus
         run: |
           python3 tools/desktop_smoke.py "$CARGO_TARGET_DIR/debug/yonik-desktop" --case profiles --no-namespace --output "$RUNNER_TEMP/gui-profiles"
           python3 tools/desktop_smoke.py "$CARGO_TARGET_DIR/debug/yonik-desktop" --case partial --no-namespace --output "$RUNNER_TEMP/gui-partial"
@@ -195,6 +199,8 @@ jobs:
         run: |
           /usr/bin/python3 crates/yonik-desktop/tests/system_smoke.py "$CARGO_TARGET_DIR/debug/yonik-desktop" "$RUNNER_TEMP/gui-system" unsupported refused
       - name: Проверить действия пользователя в тёмном UI А
+        env:
+          DBUS_SYSTEM_BUS_ADDRESS: unix:path=/nonexistent/yonik-ci-system-bus
         run: |
           python3 tools/desktop_ui_smoke.py "$CARGO_TARGET_DIR/debug/yonik-desktop" --output "$RUNNER_TEMP/gui-ui-a"
           python3 tools/desktop_ui_smoke.py "$CARGO_TARGET_DIR/debug/yonik-desktop" --output "$RUNNER_TEMP/gui-ui-a-compact" --width 380 --height 600 --scale 1.5

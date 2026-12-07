@@ -101,14 +101,11 @@ impl Actor {
             routing_revision: self
                 .routing_revision
                 .ok_or(DesktopError("routing_storage"))?,
-            engine: match self.state.engine {
+            engine: match self.state.connection_engine() {
                 EngineChoice::Xray => policy::Engine::Xray,
-                EngineChoice::SingBox => policy::Engine::SingBox,
             },
-            mode: match self.state.connection_mode {
-                ConnectionMode::Local => policy::Mode::Local,
-                ConnectionMode::System => policy::Mode::System,
-            },
+            // Подключение только через системный TUN (ADR-011).
+            mode: policy::Mode::System,
         })
     }
     pub(super) fn startup_owner_current(&self) -> bool {
@@ -414,6 +411,12 @@ async fn prepare_inner(
         .autoconnect_target
         .clone()
         .ok_or(DesktopError("startup_binding"))?;
+    // Цель прежнего локального прокси не переводится молча в системный TUN:
+    // это меняло бы сеть всей системы без согласия. Нужна новая цель.
+    if target.mode == policy::Mode::Local {
+        planner.stop();
+        return Err(DesktopError("startup_binding"));
+    }
     let profile = actor
         .service()
         .select_profile(target.profile_id, target.snapshot_revision)
@@ -423,39 +426,31 @@ async fn prepare_inner(
         planner.stop();
         return Err(DesktopError("cancelled"));
     }
-    // Ядро должно совпасть с preferences; mode восстанавливается только из явно
-    // подтверждённого target. Альтернативный mode при отказе не выбирается.
-    actor.state.connection_mode = match target.mode {
-        policy::Mode::Local => ConnectionMode::Local,
-        policy::Mode::System => ConnectionMode::System,
-    };
+    // Ядро и режим цели должны совпасть с текущими (Xray, System): цель с
+    // sing-box из прежних версий не подключается молча через Xray.
     if actor.startup_target(&profile)? != target {
         return Err(DesktopError("startup_binding"));
     }
-    let mut session = None;
-    if target.mode == policy::Mode::System {
-        // Тот же read-only State path, что у ручной команды SystemState.
-        // Coordinator не создаёт SystemClient/Session и не получает native permit.
-        let mut query = StateQuery(Flight::start(
-            None,
-            Operation::State,
-            system_revision(actor),
-            generation,
-            actor.event_log.clone(),
-        ));
-        let result = tokio::time::timeout(Duration::from_secs(4), &mut query.0.task)
-            .await
-            .map_err(|_| DesktopError("startup_timeout"))?
-            .map_err(|_| DesktopError("system_unavailable"))?;
-        let (candidate, state) = result;
-        let candidate = candidate.ok_or(DesktopError("system_unavailable"))?;
-        if !current() || !actor.startup_owner_current() || candidate.owner_lost() {
-            return Err(DesktopError("cancelled"));
-        }
-        if state.map_err(|_| DesktopError("system_unavailable"))? != SystemState::NoManagedPolicy {
-            return Err(DesktopError("startup_admission"));
-        }
-        session = Some(candidate);
+    // Тот же read-only State path, что у ручной команды SystemState.
+    // Coordinator не создаёт SystemClient/Session и не получает native permit.
+    let mut query = StateQuery(Flight::start(
+        None,
+        Operation::State,
+        system_revision(actor),
+        generation,
+        actor.event_log.clone(),
+    ));
+    let result = tokio::time::timeout(Duration::from_secs(4), &mut query.0.task)
+        .await
+        .map_err(|_| DesktopError("startup_timeout"))?
+        .map_err(|_| DesktopError("system_unavailable"))?;
+    let (candidate, state) = result;
+    let session = candidate.ok_or(DesktopError("system_unavailable"))?;
+    if !current() || !actor.startup_owner_current() || session.owner_lost() {
+        return Err(DesktopError("cancelled"));
+    }
+    if state.map_err(|_| DesktopError("system_unavailable"))? != SystemState::NoManagedPolicy {
+        return Err(DesktopError("startup_admission"));
     }
     actor
         .state
@@ -492,5 +487,5 @@ async fn prepare_inner(
     if !current() || !actor.startup_owner_current() {
         return Err(DesktopError("cancelled"));
     }
-    Ok(session)
+    Ok(Some(session))
 }
