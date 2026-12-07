@@ -1675,6 +1675,70 @@ fn full_ru_direct_preset_fits_wire_compiles_for_tun_and_selects_public_direct_eg
 }
 
 #[test]
+fn system_config_without_fake_dns_resolves_application_dns_in_the_tunnel() {
+    use yonik_engine::Engine;
+    let json = |config: yonik_engine::CompiledConfig| {
+        let mut bytes = Vec::new();
+        config.write_sensitive(&mut bytes).unwrap();
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+    };
+    let report = yonik_import::import_bytes(
+        b"vless://11111111-1111-1111-1111-111111111111@192.0.2.1:443?security=tls&sni=edge.example"
+            .to_vec(),
+    )
+    .unwrap();
+    let server = &report.servers[0];
+    let tun =
+        yonik_engine::SystemTun::new(1, 1500, 99, vec!["198.18.0.1/30".parse().unwrap()]).unwrap();
+    let port = std::num::NonZeroU16::new(10808).unwrap();
+    let probe = std::num::NonZeroU16::new(10809).unwrap();
+    let policy = yonik_engine::policy_wire::SystemPolicy::parse(&ru_direct_wire(true)).unwrap();
+    for engine in [Engine::Xray, Engine::SingBox] {
+        let routing = match engine {
+            Engine::Xray => "routing",
+            Engine::SingBox => "route",
+        };
+        let policy_config = || {
+            yonik_engine::compile_system_policy(server, engine, port, probe, policy.policy(), &tun)
+                .unwrap()
+        };
+        let plain_config = || yonik_engine::compile_system(server, engine, port, &tun).unwrap();
+        let public = || DirectEgress::Public(expected_public_direct());
+        // Публичный Direct бывает только у политики.
+        for (name, config, egress) in [
+            ("policy", policy_config(), DirectEgress::default()),
+            ("policy public", policy_config(), public()),
+            ("plain", plain_config(), DirectEgress::default()),
+        ] {
+            let value = json(
+                super::system_dns(config, &egress, false)
+                    .unwrap_or_else(|error| panic!("{engine:?} {name}: {error:?}")),
+            );
+            // Перехват порта 53 стоит выше RU Direct, LAN и действия по умолчанию.
+            let first = &value[routing]["rules"][0];
+            match engine {
+                Engine::Xray => {
+                    assert_eq!(first["inboundTag"], serde_json::json!(["system-tun"]));
+                    assert_eq!(first["port"], "53");
+                    assert_eq!(first["outboundTag"], "dns-out");
+                    assert_eq!(value["dns"]["queryStrategy"], "UseIPv4");
+                }
+                Engine::SingBox => {
+                    assert_eq!(first["inbound"], serde_json::json!(["system-tun"]));
+                    assert_eq!(first["action"], "hijack-dns");
+                    assert_eq!(value["dns"]["servers"][0]["detour"], "proxy");
+                }
+            }
+        }
+        // Конфиг bundle закреплён дайджестами клиента и не меняется.
+        for egress in [DirectEgress::default(), public()] {
+            let bundle = json(super::system_dns(policy_config(), &egress, true).unwrap());
+            assert!(bundle.get("dns").is_none());
+        }
+    }
+}
+
+#[test]
 fn policies_without_named_direct_keep_bound_direct_egress() {
     let parse = |rules: &str| {
         yonik_engine::policy_wire::SystemPolicy::parse(&format!(

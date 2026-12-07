@@ -1257,6 +1257,31 @@ impl Default for DirectEgress {
     }
 }
 
+/// DNS приложений в системном TUN без Fake DNS. Ядро перехватывает порт 53
+/// с входа TUN и обращается к встроенным резолверам через прокси, поэтому
+/// способ не зависит от менеджера `resolv.conf` хоста и не отдаёт запросы
+/// провайдеру. Публичный Direct дополнительно закрывает worker прямой выход
+/// на 53/853 (DoT приложений идёт через прокси).
+///
+/// Путь bundle (атрибуция) не меняется: его конфиг и дайджесты закреплены
+/// в запросе клиента, DNS там идёт по правилам самой политики.
+fn system_dns(
+    config: yonik_engine::CompiledConfig,
+    direct_egress: &DirectEgress,
+    bundle: bool,
+) -> Result<yonik_engine::CompiledConfig, yonik_engine::CompileError> {
+    let config = if matches!(direct_egress, DirectEgress::Public(_)) {
+        config.route_tun_dns_via_proxy()?
+    } else {
+        config
+    };
+    if bundle {
+        Ok(config)
+    } else {
+        config.with_tunnel_dns(&yonik_engine::TunnelDns::builtin())
+    }
+}
+
 /// Direct по имени из sniffing ведёт к произвольному публичному IP, поэтому
 /// точечных `BoundDirect` для него недостаточно.
 fn has_named_direct(policy: &yonik_engine::policy_wire::SystemPolicy) -> bool {
@@ -2342,14 +2367,8 @@ impl Backend {
             let config = config
                 .bind_system_proxy_address(&server, endpoint)
                 .map_err(|_| ServiceError::Unsupported)?;
-            // Публичный Direct закрывает worker прямой выход на 53/853.
-            if matches!(direct_egress, DirectEgress::Public(_)) {
-                config
-                    .route_tun_dns_via_proxy()
-                    .map_err(|_| ServiceError::Unsupported)?
-            } else {
-                config
-            }
+            system_dns(config, &direct_egress, bundle.is_some())
+                .map_err(|_| ServiceError::Unsupported)?
         }
         .with_local_runtime_logging();
         let mut routes = vec![ProfileRoute {
