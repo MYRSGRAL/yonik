@@ -235,6 +235,14 @@
       "retryable": false
     },
     {
+      "code": "SYSTEM_DNS_CONFLICT",
+      "message_key": "system_dns_conflict",
+      "ru": "DNS системы занят другим VPN: в systemd-resolved у него маршрут всех имён (~.). Отключите этот VPN или его DNS и повторите подключение.",
+      "en": "The system DNS is taken by another VPN: it holds the all-names route (~.) in systemd-resolved. Disconnect that VPN or its DNS and connect again.",
+      "stage": "operation",
+      "retryable": false
+    },
+    {
       "code": "SYSTEM_VPN_CONFLICT",
       "message_key": "system_vpn_conflict",
       "ru": "Маршрут к прокси или к DNS идёт через другой VPN. Отключите его или укажите IP-адрес сервера.",
@@ -319,6 +327,14 @@
       "message_key": "system_timeout",
       "ru": "Время ожидания helper истекло. Исход неизвестен.",
       "en": "Helper timed out. Outcome unknown.",
+      "stage": "operation",
+      "retryable": false
+    },
+    {
+      "code": "SYSTEM_VERSION_MISMATCH",
+      "message_key": "system_version_mismatch",
+      "ru": "Версии приложения и системного помощника не совпадают. Перезапустите помощник (systemctl restart yonik-helper) или приложение.",
+      "en": "The application and system helper versions do not match. Restart the helper (systemctl restart yonik-helper) or the application.",
       "stage": "operation",
       "retryable": false
     },

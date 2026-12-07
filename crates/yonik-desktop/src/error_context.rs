@@ -551,8 +551,8 @@ impl Cause {
                 Stage::HelperPrepare,
             ),
             Self::HelperDnsPublication => (
-                "SYSTEM_DNS_UNSUPPORTED",
-                "system_dns_unsupported",
+                "SYSTEM_DNS_CONFLICT",
+                "system_dns_conflict",
                 Stage::HelperApply,
             ),
             Self::HelperVpnConflict => (
@@ -573,13 +573,17 @@ impl Cause {
             Self::HelperDeadline | Self::HelperTimeout => {
                 ("SYSTEM_TIMEOUT", "system_timeout", Stage::HelperRpc)
             }
+            // Пакет ставит GUI и helper вместе, поэтому нарушение закрытого IPC
+            // на практике — рассинхрон версий до перезапуска юнита (ADR-017, O-16).
+            Self::HelperProtocol => (
+                "SYSTEM_VERSION_MISMATCH",
+                "system_version_mismatch",
+                Stage::HelperRpc,
+            ),
             Self::HelperUnavailable
             | Self::HelperInvalidRequest
             | Self::HelperInvalidHandle
-            | Self::HelperStale
-            | Self::HelperProtocol => {
-                ("SYSTEM_UNAVAILABLE", "system_unavailable", Stage::HelperRpc)
-            }
+            | Self::HelperStale => ("SYSTEM_UNAVAILABLE", "system_unavailable", Stage::HelperRpc),
         }
     }
 }
@@ -701,6 +705,7 @@ mod tests {
             Cause::HelperVpnConflict,
             Cause::HelperProxyRoute,
             Cause::HelperEngineRejected,
+            Cause::HelperProtocol,
         ] {
             let (_, key, stage) = cause.identity();
             assert!(matches!(

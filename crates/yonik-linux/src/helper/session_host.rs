@@ -2469,9 +2469,11 @@ impl Backend {
         .with_local_runtime_logging();
         drop(probe);
         // Перехват есть только без Fake DNS и вне пути bundle (см. system_dns).
+        // Препятствия к публикации (чужой `~.`) проверяются здесь, до
+        // begin_session: в Apply отказ оставил бы блокировку сети.
         let tunnel_link_dns = fake_dns.is_none()
             && bundle.is_none()
-            && diagnostic_result("tunnel_link_dns_layout", session_link_dns::required().await)?;
+            && diagnostic_result("tunnel_link_dns_preflight", session_link_dns::plan().await)?;
         let mut routes = vec![ProfileRoute {
             dns: false,
             endpoint,
@@ -3133,13 +3135,18 @@ impl Backend {
         Ok(())
     }
     async fn verify_session(&mut self, cancel: &mut Cancellation) -> Result<(), ServiceError> {
+        // Проверка может заново опубликовать DNS после перезапуска resolved.
+        if let Some(dns) = self
+            .active
+            .as_mut()
+            .and_then(|active| active.link_dns.as_mut())
+        {
+            diagnostic_result("tunnel_link_dns_active", dns.verify().await)?;
+        }
         let active = self.active.as_ref().ok_or(ServiceError::Unavailable)?;
         let horizon = active.fake_dns.as_ref().map(|dns| dns.horizon.clone());
         if let Some(dns) = &active.fake_dns {
             diagnostic_result("fake_dns_active", dns.verify().await)?;
-        }
-        if let Some(dns) = &active.link_dns {
-            diagnostic_result("tunnel_link_dns_active", dns.verify().await)?;
         }
         let supervisor = self.supervisor.as_ref().ok_or(ServiceError::Unavailable)?;
         if diagnostic_value("observe_before", supervisor.observe(&active.ticket).await)
