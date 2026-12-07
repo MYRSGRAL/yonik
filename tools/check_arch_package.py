@@ -22,6 +22,14 @@ SNAPSHOT_FIELDS = {
     b"sha256sums": re.compile(rb"\('([0-9a-f]{64})'\)"),
 }
 SNAPSHOT_PLACEHOLDER = b"@SNAPSHOT@"
+# VCS-рецепт для тестировщиков: исходники из main без checksum. makepkg сам
+# переписывает в нём pkgver и pkgrel после pkgver(), поэтому вне seal остаются
+# только они; формат pkgver совпадает с выводом pkgver() рецепта.
+GIT_RECIPE = "packaging/arch/yonik-git/PKGBUILD"
+GIT_SNAPSHOT_FIELDS = {
+    b"pkgver": re.compile(rb"(0\.1\.0\.r[0-9]{8}\.[1-9][0-9]*\.g[0-9a-f]{7,40})"),
+    b"pkgrel": SNAPSHOT_FIELDS[b"pkgrel"],
+}
 
 
 def validate_pkginfo(content: bytes, root: Path) -> None:
@@ -202,7 +210,9 @@ def validate_archive(
                 raise ValueError("Ошибка декомпрессии")
 
 
-def normalize_recipe(content: bytes) -> tuple[bytes, dict[str, str]]:
+def normalize_recipe(
+    content: bytes, fields: dict[bytes, re.Pattern[bytes]] = SNAPSHOT_FIELDS
+) -> tuple[bytes, dict[str, str]]:
     """Заменяет значения снимка плейсхолдером и возвращает их после проверки.
 
     Bash разделяет строки только LF, поэтому и здесь делим только по b"\n":
@@ -212,7 +222,7 @@ def normalize_recipe(content: bytes) -> tuple[bytes, dict[str, str]]:
     values: dict[str, str] = {}
     for index, line in enumerate(lines):
         key, separator, value = line.partition(b"=")
-        pattern = SNAPSHOT_FIELDS.get(key)
+        pattern = fields.get(key)
         if not separator or pattern is None:
             continue
         name = key.decode()
@@ -223,7 +233,7 @@ def normalize_recipe(content: bytes) -> tuple[bytes, dict[str, str]]:
             raise ValueError(f"Недопустимый формат {name} в рецепте")
         values[name] = match.group(1).decode()
         lines[index] = key + b"=" + SNAPSHOT_PLACEHOLDER
-    missing = {key.decode() for key in SNAPSHOT_FIELDS} - values.keys()
+    missing = {key.decode() for key in fields} - values.keys()
     if missing:
         raise ValueError(f"В рецепте нет {', '.join(sorted(missing))}")
     return b"\n".join(lines), values
@@ -239,6 +249,16 @@ def recipe_revision(root: Path) -> str:
     return recipe_values(root / RECIPE)["_revision"]
 
 
+def check_seal(
+    path: Path, fields: dict[bytes, re.Pattern[bytes]], approved: set[str]
+) -> None:
+    normalized, _ = normalize_recipe(path.read_bytes(), fields)
+    if hashlib.sha256(normalized).hexdigest() not in approved:
+        raise ValueError(
+            "Изменён рецепт: требуется независимая проверка и обновление seal"
+        )
+
+
 def validate_recipe(path: Path) -> None:
     """Fail-closed seal: любое изменение исполняемого shell требует нового review.
 
@@ -248,14 +268,20 @@ def validate_recipe(path: Path) -> None:
     только значения снимка (`SNAPSHOT_FIELDS`), каждое под строгим regex:
     целостность самого архива обеспечивает `sha256sums`.
     """
-    approved = {
-        "aa4ff55ff40c295591c5635f8964b24e820bd1a860d1f85a37c6d276a47b5b48",
-    }
-    normalized, _ = normalize_recipe(path.read_bytes())
-    if hashlib.sha256(normalized).hexdigest() not in approved:
-        raise ValueError(
-            "Изменён рецепт: требуется независимая проверка и обновление seal"
-        )
+    check_seal(
+        path,
+        SNAPSHOT_FIELDS,
+        {"aa4ff55ff40c295591c5635f8964b24e820bd1a860d1f85a37c6d276a47b5b48"},
+    )
+
+
+def validate_git_recipe(path: Path) -> None:
+    """Тот же seal для VCS-рецепта: вне hash только pkgver и pkgrel."""
+    check_seal(
+        path,
+        GIT_SNAPSHOT_FIELDS,
+        {"9a32c1fbbb9fcf6f21ce603c06e5d04333562128d23a669e9949f91abe936c44"},
+    )
 
 
 def main() -> None:
@@ -264,6 +290,7 @@ def main() -> None:
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     validate_recipe(root / RECIPE)
+    validate_git_recipe(root / GIT_RECIPE)
     if args.archive:
         validate_archive(args.archive, root)
 
