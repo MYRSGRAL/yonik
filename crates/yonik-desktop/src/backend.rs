@@ -1690,6 +1690,22 @@ impl Snapshot {
             }
         }
     }
+    /// Ошибка операции helper: ключ, причина диагностики и поколение операции.
+    fn helper_failure(&mut self, error: ClientError, generation: u64) {
+        let cause = helper_cause(error);
+        self.contextual_error(
+            false,
+            ContextFailure {
+                error: DesktopError(system_error(error)),
+                cause,
+            },
+        );
+        self.helper_generation = Some(generation);
+        self.error_contexts
+            .set_generation(Slot::Error, cause, Some(generation));
+        self.error_contexts
+            .set_generation(Slot::Connection, cause, Some(generation));
+    }
     fn session_error(&mut self, cause: Cause, generation: u64) {
         self.contextual_error(false, ContextFailure::new(cause));
         self.error_contexts
@@ -4454,6 +4470,10 @@ async fn run(
             actor.state.startup.error = Some("startup_timeout");
         }
     }
+    // До ответа helper (State запуска или автоподключение) состояние сети
+    // неизвестно: «Отключено» было бы непроверенным утверждением (T18R-1).
+    actor.state.system_state = "Unknown";
+    actor.state.status = "Unknown";
     actor.emit();
     let (mut startup_command, mut system_session) =
         startup_application::prepare(&mut actor, &control, startup_generation).await;
@@ -4717,11 +4737,10 @@ async fn run(
                 Some(flight) => (&mut flight.task).await,
                 None => std::future::pending().await,
             } } => {
-                if system_flight.as_ref().is_some_and(|flight| flight.startup_probe) {
-                    system_flight = None;
+                if let Some(probe) = system_flight.take_if(|flight| flight.startup_probe) {
                     startup_state_pending = false;
                     system_poll.reset();
-                    system_active = record_startup_probe(&mut actor.state, &mut system_session, result);
+                    system_active = record_startup_probe(&mut actor.state, &mut system_session, result, probe.generation);
                     actor.state.can_stop = system_active || system_stop;
                     actor.emit();
                 } else if let Some(flight) = system_flight.take() {
@@ -4808,10 +4827,7 @@ async fn run(
                                         record_system(&mut actor.state, SystemState::Unknown);
                                         // Состояние helper неизвестно, но это подключение сеть не меняло.
                                         if flight.connecting && !reached_helper { actor.state.status = "Disconnected"; }
-                                        actor.state.contextual_error(false, ContextFailure { error: DesktopError(system_error(error)), cause: helper_cause(error) });
-                                        actor.state.helper_generation = Some(flight.generation);
-                                        actor.state.error_contexts.set_generation(Slot::Error, helper_cause(error), Some(flight.generation));
-                                        actor.state.error_contexts.set_generation(Slot::Connection, helper_cause(error), Some(flight.generation));
+                                        actor.state.helper_failure(error, flight.generation);
                                     }
                                 }
                                 if flight.unlocking && !unlocked {
@@ -7438,6 +7454,8 @@ fn start_startup_probe(
         actor.event_log.clone(),
     );
     probe.startup_probe = true;
+    actor.state.system_state = "Unknown";
+    actor.state.status = "Unknown";
     probe
 }
 type FlightResult = std::result::Result<
@@ -7449,16 +7467,34 @@ type FlightResult = std::result::Result<
 >;
 /// Итог State запуска (ADR-018): блокировка прошлого запуска показывается
 /// карточкой «Сеть заблокирована», живая сессия — «Отключить». Недоступный
-/// helper (не установлен, нет шины) — не ошибка запуска: состояние остаётся
-/// неизвестным. Сессия сохраняется для poll только при правилах helper.
-/// Возвращает, активна ли сессия.
+/// helper (нет системной шины или сервиса: клиент шины не создан) — не ошибка
+/// запуска: helper сеть не менял, `status` — `Disconnected`. Прочие ошибки
+/// (таймаут, занятость, протокол, отказ) оставляют `Unknown` с причиной.
+/// Сессия сохраняется для poll только при правилах helper. Возвращает,
+/// активна ли сессия.
 fn record_startup_probe(
     snapshot: &mut Snapshot,
     session: &mut Option<SystemSession>,
     result: FlightResult,
+    generation: u64,
 ) -> bool {
-    let Ok((candidate, Ok(state))) = result else {
-        return false;
+    let (candidate, state) = match result {
+        Ok((candidate, Ok(state))) => (candidate, state),
+        Ok((None, Err(ClientError::Unavailable))) => {
+            snapshot.system_state = "Unknown";
+            snapshot.status = "Disconnected";
+            return false;
+        }
+        Ok((_, Err(error))) => {
+            record_system(snapshot, SystemState::Unknown);
+            snapshot.helper_failure(error, generation);
+            return false;
+        }
+        // Паника задачи State: ответа helper нет, состояние неизвестно.
+        Err(_) => {
+            record_system(snapshot, SystemState::Unknown);
+            return false;
+        }
     };
     snapshot.system_tun_available = candidate
         .as_ref()
@@ -8009,6 +8045,66 @@ mod system_recovery_tests {
                 assert_eq!(snapshot.system_state, "Unknown");
             }
         }
+    }
+
+    /// T18R-1: «Отключено» после State запуска — только когда helper
+    /// недоступен (клиент шины не создан); прочие ошибки — `Unknown` с
+    /// причиной, а не молчаливое «Отключено».
+    #[test]
+    fn state_запуска_различает_недоступный_helper_и_ошибку() {
+        let mut snapshot = Snapshot::new(true);
+        snapshot.status = "Unknown";
+        let mut session = None;
+        assert!(!record_startup_probe(
+            &mut snapshot,
+            &mut session,
+            Ok((None, Err(ClientError::Unavailable))),
+            3,
+        ));
+        assert_eq!(snapshot.status, "Disconnected");
+        assert_eq!(snapshot.system_state, "Unknown");
+        assert_eq!(snapshot.error, None);
+        assert_eq!(snapshot.connection_error, None);
+        assert!(session.is_none());
+
+        for error in [
+            ClientError::Timeout,
+            ClientError::Deadline,
+            ClientError::Busy,
+            ClientError::Protocol,
+            ClientError::Denied,
+            ClientError::OwnerLost,
+        ] {
+            let mut snapshot = Snapshot::new(true);
+            assert!(!record_startup_probe(
+                &mut snapshot,
+                &mut session,
+                Ok((None, Err(error))),
+                7,
+            ));
+            assert_eq!(snapshot.status, "Unknown", "{error:?}");
+            assert_eq!(snapshot.system_state, "Unknown", "{error:?}");
+            assert_eq!(snapshot.error, Some(system_error(error)), "{error:?}");
+            assert_eq!(
+                snapshot.connection_error,
+                Some(system_error(error)),
+                "{error:?}"
+            );
+            assert_eq!(snapshot.helper_generation, Some(7), "{error:?}");
+            assert!(!snapshot.can_unlock, "{error:?}");
+        }
+
+        let mut snapshot = Snapshot::new(true);
+        assert!(!record_startup_probe(
+            &mut snapshot,
+            &mut session,
+            Ok((None, Ok(SystemState::RecoveryRequired))),
+            1,
+        ));
+        assert_eq!(snapshot.status, "RecoveryRequired");
+        assert!(snapshot.can_unlock);
+        assert_eq!(snapshot.network_lock(), Some(NETWORK_LOCKED));
+        assert_eq!(snapshot.error, None);
     }
 
     #[test]

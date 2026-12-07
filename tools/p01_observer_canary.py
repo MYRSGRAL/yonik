@@ -52,7 +52,8 @@ def main() -> None:
             deadline = time.monotonic() + 40
             while True:
                 state = command("Snapshot")
-                if state.get("ready"):
+                # До ответа State запуска статус `Unknown`, а не «Отключено».
+                if state.get("ready") and state.get("status") != "Unknown":
                     break
                 if process.poll() is not None or time.monotonic() >= deadline:
                     raise RuntimeError("GUI not ready")

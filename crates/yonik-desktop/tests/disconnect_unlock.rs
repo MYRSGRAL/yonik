@@ -627,6 +627,54 @@ fn явное_отключение_снимает_блокировку_в_доч
     assert!(probe.host.wait_closed(DEADLINE));
     drop(probe);
 
+    // 10. Пока идёт State запуска, состояние сети неизвестно: не «Отключено».
+    helper.delay_next_state(Duration::from_millis(1500));
+    let calls = helper.calls().len();
+    let probe = Probe::start(&directory);
+    let pending = probe.wait("готовность при State в полёте", &|v| {
+        v["ready"] == true
+    });
+    assert_eq!(pending["status"], "Unknown", "{pending}");
+    assert_eq!(pending["system_state"], "Unknown", "{pending}");
+    assert_eq!(pending["system_busy"], false, "{pending}");
+    assert!(pending["error"].is_null(), "{pending}");
+    probe.wait("State запуска ответил", &|v| {
+        v["status"] == "NoManagedPolicy"
+    });
+    for snapshot in probe.since(0) {
+        assert!(
+            snapshot["ready"] == false || snapshot["status"] != "Disconnected",
+            "до ответа helper нет «Отключено»: {snapshot}"
+        );
+    }
+    assert!(effects(&helper, calls).is_empty());
+    probe.host.shutdown();
+    assert!(probe.host.wait_closed(DEADLINE));
+    drop(probe);
+
+    // 11. Ошибка State запуска при доступном helper — `Unknown` с причиной,
+    // а не молчаливое «Отключено»; ручной State её снимает.
+    helper.fail_next_state("busy");
+    let calls = helper.calls().len();
+    let probe = Probe::start(&directory);
+    let failed = probe.wait("ошибка State запуска", &|v| {
+        v["ready"] == true && v["connection_error"] == "busy"
+    });
+    assert_eq!(failed["status"], "Unknown", "{failed}");
+    assert_eq!(failed["system_state"], "Unknown", "{failed}");
+    assert_eq!(failed["error"], "busy", "{failed}");
+    assert_eq!(failed["system_busy"], false, "{failed}");
+    assert_eq!(failed["can_stop"], false, "{failed}");
+    assert!(failed["network_lock"].is_null(), "{failed}");
+    probe.send(json!({"command":"system_state"}));
+    probe.wait("State после ошибки запуска", &|v| {
+        v["status"] == "NoManagedPolicy" && v["system_busy"] == false
+    });
+    assert!(effects(&helper, calls).is_empty());
+    probe.host.shutdown();
+    assert!(probe.host.wait_closed(DEADLINE));
+    drop(probe);
+
     drop(stop_helper);
     helper_thread.join().expect("поток fake helper");
 }
