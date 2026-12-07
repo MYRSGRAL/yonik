@@ -479,7 +479,7 @@ int run_application(const QString& dataDir, bool smokeTest, const QString& scree
                 showAction->trigger();
             }
             QJsonObject metadata;
-            for (const auto* key : {"status", "ready", "busy", "error", "revision", "selected_profile", "closed", "tcp_busy", "can_stop"}) {
+            for (const auto* key : {"status", "ready", "busy", "error", "revision", "selected_profile", "closed", "tcp_busy", "can_stop", "network_lock", "system_busy"}) {
                 metadata.insert(QLatin1String(key), snapshot.value(QLatin1String(key)));
             }
             const auto sources = snapshot.value(QStringLiteral("sources")).toArray().size();
