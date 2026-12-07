@@ -220,6 +220,44 @@ def script(url: str, width: int, height: int) -> list[dict[str, object]]:
         expect={"profileSelect_1": {"highlighted": True}},
         capture="selected-server.png",
     )
+    # Неподдерживаемое в Local правило по программе блокирует Connect: главный
+    # экран называет причину, кнопка ведёт к правилу, выключение снимает запрет.
+    click("settingsButton")
+    click("settingsRoutingButton")
+    click("routingEditorTab")
+    click("routingModeButton")
+    steps.append(ui("text", "routingExecutable", value="/fixture/app"))
+    click("routingSaveRule")
+    blocked = {
+        "code": "routing_rule_unsupported",
+        "rule_id": 1,
+        "target": "routing_rules",
+    }
+    navigate(0, when={"connect_blocker": blocked, "can_connect": False})
+    check(
+        {
+            "mainConnectBlockerAction": {"visible": True},
+            "mainErrorLabel": {"text": {"contains": "Правило #1."}},
+        },
+        capture="connect-blocker.png",
+    )
+    click("mainConnectBlockerAction")
+    settings_origin, page, settings_section = 0, 2, "settingsRoutingButton"
+    check(
+        {
+            "window": {
+                "page": 2,
+                "settingsSection": "routing",
+                "routingRuleRequest": 1,
+            },
+            "routingEdit1": {"visible": True},
+        }
+    )
+    click("routingEdit1")
+    click("routingEnabled", expect={"routingEnabled": {"checked": True}})
+    click("routingSaveRule", expect={"routingEnabled": {"checked": False}})
+    navigate(0, when={"connect_blocker": None, "can_connect": True})
+    check({"mainConnectBlockerAction": {"visible": False}})
     click(
         "mainConnectButton",
         when={"selected_profile": 1, "can_connect": True},

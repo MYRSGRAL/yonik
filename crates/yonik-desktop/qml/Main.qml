@@ -167,6 +167,28 @@ ApplicationWindow {
         settingsSection = ""
         page = 2
     }
+    // Переход с главного экрана к разделу, где устраняется причина недоступности
+    // Connect. Раздел приходит из backend (connect_blocker.target).
+    property int routingTabRequest: -1
+    property double routingRuleRequest: 0
+    onSettingsSectionChanged: if (settingsSection !== "routing") routingRuleRequest = 0
+    function openBlockerTarget(blocker) {
+        if (!blocker || !blocker.target) return
+        if (blocker.target === "servers") { page = 1; return }
+        settingsOrigin = page
+        page = 2
+        routingRuleRequest = blocker.rule_id || 0
+        routingTabRequest = blocker.target === "routing_presets" ? 2 : blocker.target === "routing_rules" ? 0 : -1
+        settingsSection = blocker.target === "connection" ? "connection" : "routing"
+    }
+    function blockerText(blocker) {
+        return errorText(blocker.code) + (blocker.rule_id ? tr(" Правило #%1.", " Rule #%1.").arg(blocker.rule_id) : "")
+    }
+    function blockerActionText(target) {
+        return target === "servers" ? tr("Открыть серверы", "Open servers")
+            : target === "connection" ? tr("Открыть настройки подключения", "Open connection settings")
+            : tr("Открыть маршрутизацию", "Open routing")
+    }
     function back() {
         if (page === 2 && settingsSection !== "") settingsSection = ""
         else if (page === 2) page = settingsOrigin
@@ -201,8 +223,8 @@ ApplicationWindow {
         catalogRequestSequence += 1
         return catalogRequestSequence
     }
-    // RU Direct применяется и в System; обход через локальный VPN только Local.
-    readonly property bool routingLocalOnly: !!state.routing && state.routing.local_vpn_direct === true
+    // Обход через локальный VPN пока работает только в Local.
+    readonly property bool routingLocalVpnSystem: state.connection_mode === "system" && !!state.routing && state.routing.local_vpn_direct === true
     property bool routingPending: false
     property double routingRequestId: 0
     property double routingExpectedSavedId: 0
@@ -912,7 +934,20 @@ ApplicationWindow {
                             : window.state.status === "Limited" ? window.tr("Доступ к интернету не подтверждён", "Internet access is unconfirmed")
                             : window.state.status === "CleanupError" ? window.tr("Повторите остановку перед выходом", "Retry stopping before quitting")
                             : window.state.can_stop ? window.actionText
-                            : window.state.selected_name ? (window.state.can_connect ? window.tr("Нажмите, чтобы подключиться", "Press to connect") : window.tr("Подключение для этого профиля недоступно", "Connection is unavailable for this profile")) : window.tr("Добавьте подписку и выберите сервер", "Add a subscription and choose a server"))
+                            : window.state.selected_name ? (!window.selectionConfirmed ? window.tr("Применяем выбор сервера…", "Applying server selection…")
+                                : window.state.connect_blocker ? window.blockerText(window.state.connect_blocker)
+                                : window.tr("Нажмите, чтобы подключиться", "Press to connect"))
+                            : window.tr("Добавьте подписку и выберите сервер", "Add a subscription and choose a server"))
+                    }
+                    ActionButton {
+                        objectName: "mainConnectBlockerAction"
+                        readonly property var blocker: window.state.connect_blocker || null
+                        Layout.alignment: Qt.AlignHCenter
+                        Layout.maximumWidth: homeScroll.availableWidth
+                        Layout.topMargin: visible ? 10 : 0
+                        visible: window.state.ready && !window.state.can_stop && !!window.state.selected_name && window.selectionConfirmed && !!blocker && !!blocker.target
+                        text: window.blockerActionText(blocker ? blocker.target : "")
+                        onClicked: window.openBlockerTarget(blocker)
                     }
                     SmallLabel {
                         objectName: "selectedNextServerLabel"
@@ -1180,6 +1215,7 @@ ApplicationWindow {
         id: routingPanel
         ColumnLayout {
             spacing: 10
+            Component.onCompleted: if (window.routingTabRequest >= 0) { routingTabs.currentIndex = window.routingTabRequest; window.routingTabRequest = -1 }
             SectionTitle { Layout.fillWidth: true; text: window.tr("Маршрутизация", "Routing") }
             SettingsTabs {
                 id: routingTabs
@@ -1303,7 +1339,7 @@ ApplicationWindow {
                                 id: ruleRow
                                 required property var modelData
                                 Layout.fillWidth: true
-                                PlainLabel { Layout.fillWidth: true; text: "#" + ruleRow.modelData.id + " · " + ruleRow.modelData.action + (ruleRow.modelData.enabled ? "" : window.tr(" · выключено", " · disabled")) }
+                                PlainLabel { objectName: "routingRuleTitle" + ruleRow.modelData.id; Layout.fillWidth: true; color: window.routingRuleRequest === ruleRow.modelData.id ? window.warning : window.ink; text: "#" + ruleRow.modelData.id + " · " + ruleRow.modelData.action + (ruleRow.modelData.enabled ? "" : window.tr(" · выключено", " · disabled")) }
                                 SmallLabel { Layout.fillWidth: true; text: (ruleRow.modelData.transport ? window.tr("Транспортное условие (активация недоступна) · ", "Transport condition (activation unavailable) · ") : "") + (ruleRow.modelData.platform_sources && ruleRow.modelData.platform_sources.length ? window.tr("Платформенный селектор неприменим на Linux", "Platform selector is unsupported on Linux") : (ruleRow.modelData.executables.concat(ruleRow.modelData.domains, ruleRow.modelData.destinations).join(" ∧/∨ ") || window.tr("Любой трафик: перекрывает последующие правила", "Any traffic: shadows following rules"))) }
                                 RowLayout {
                                     ActionButton { objectName: "routingEdit" + ruleRow.modelData.id; text: window.tr("Изменить", "Edit"); onClicked: { editor.load(ruleRow.modelData); routingTabs.currentIndex = 1 } }
@@ -1318,13 +1354,14 @@ ApplicationWindow {
                         ActionButton {
                             objectName: "routingApplyButton"
                             text: window.tr("Применить к сети", "Apply to network")
-                            enabled: window.state.selected_kind !== "xray" && window.state.ready && !window.state.busy && !window.routingPending && window.state.connection_mode === "system" && !window.routingLocalOnly && (window.systemFakeDnsEnabled || (!(window.state.system_fake_dns || []).length && window.state.engine === "xray" && window.state.system_tun_available)) && !window.state.system_busy && !window.state.can_stop && !window.state.system_recovery_pending && !!window.state.selected_profile && window.state.source_generation !== null
+                            enabled: window.state.selected_kind !== "xray" && !window.routingPending && window.state.connection_mode === "system" && !window.state.connect_blocker && !window.state.system_recovery_pending && !!window.state.selected_profile && window.state.source_generation !== null
                             onClicked: window.sendRouting({command: "routing_apply", source_generation: window.state.source_generation, snapshot_revision: window.state.revision, selected_profile_id: window.state.selected_profile})
                         }
                         SmallLabel {
                             Layout.fillWidth: true
-                            visible: window.state.connection_mode === "system" && window.routingLocalOnly
-                            text: window.tr("Обход через локальный VPN работает только в режиме Local.", "Local VPN bypass works only in Local mode.")
+                            visible: window.routingLocalVpnSystem
+                            color: window.warning
+                            text: window.errorText("routing_local_vpn_system")
                         }
                         SmallLabel { Layout.fillWidth: true; text: window.tr("Для применения правил системный помощник должен подтвердить доступ. Проверка правил сама по себе не проверяет подключение и привязку приложений.", "The system helper must confirm access before applying rules. Rule validation alone does not verify connectivity or application attribution.") }
                     }
@@ -1426,6 +1463,13 @@ ApplicationWindow {
                         SmallLabel {
                             Layout.fillWidth: true
                             text: window.tr("В режиме Local при подключении берутся IP-подсети активных TUN и WireGuard из основной таблицы Linux. Правила Linux и отключение VPN могут изменить фактический маршрут.", "In Local mode, active TUN and WireGuard IP subnets are read from the main Linux routing table on connect. Linux routing rules and VPN disconnections can change the outgoing route.")
+                        }
+                        SmallLabel {
+                            objectName: "routingLocalVpnSystemWarning"
+                            Layout.fillWidth: true
+                            visible: window.routingLocalVpnSystem
+                            color: window.warning
+                            text: window.errorText("routing_local_vpn_system")
                         }
                         PlainLabel { Layout.fillWidth: true; visible: !!(window.routingFeedback && window.routingFeedback.error); text: window.errorText(window.routingFeedback ? window.routingFeedback.error : "") }
                         PresetPanel {
