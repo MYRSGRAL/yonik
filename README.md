@@ -55,6 +55,7 @@ flock -s "$yonik_build" env CARGO_TARGET_DIR="$yonik_build/target" cargo fmt --a
 flock -s "$yonik_build" env CARGO_TARGET_DIR="$yonik_build/target" CARGO_BUILD_JOBS=1 cargo clippy --workspace --all-targets --locked -- -D warnings
 flock -s "$yonik_build" env CARGO_TARGET_DIR="$yonik_build/target" CARGO_BUILD_JOBS=1 RUST_TEST_THREADS=1 cargo test --workspace --locked
 python3 -m unittest discover -s tools/tests -v
+python3 -m unittest discover -s tools/importcampaign/tests -v
 python3 -m unittest discover -s tests -p test_check_translations.py -v
 python3 tools/check_translations.py
 ```

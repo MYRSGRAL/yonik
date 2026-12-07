@@ -1,4 +1,7 @@
-"""Полные actual-used Qt SDK bytes: post-capture input, без legal/admission gate."""
+"""Полные actual-used Qt SDK bytes: post-capture input, без legal/admission gate.
+
+Контракт API, лимиты и инварианты безопасности: tools/p25_used_input_bytes.md.
+"""
 
 from __future__ import annotations
 
