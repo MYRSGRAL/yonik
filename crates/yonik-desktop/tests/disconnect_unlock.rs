@@ -1,9 +1,11 @@
 #![cfg(target_os = "linux")]
-//! ADR-018 в production-цикле desktop: явные «Отключить» (окно, трей) и
-//! «Выйти и отключиться» выполняют Stop, а после подтверждённой остановки —
-//! Unlock. Непредвиденный обрыв оставляет блокировку kill switch. Helper —
-//! fake `Network1` на частной шине с моделью kill switch (Stop оставляет
-//! `RecoveryRequired`, снимает её только Unlock).
+//! ADR-018 в production-цикле desktop: явные «Отключить» (окно, трей),
+//! «Выйти и отключиться», SIGTERM и отмена подключения действием пользователя
+//! выполняют Stop, а после подтверждённой остановки — Unlock. Непредвиденный
+//! обрыв и `stop` с `reconnect` оставляют блокировку kill switch; блокировку
+//! прошлого запуска backend находит сам. Helper — fake `Network1` на частной
+//! шине с моделью kill switch (Stop оставляет `RecoveryRequired`, снимает её
+//! только Unlock).
 //!
 //! Адрес системной шины читается из окружения процесса, а `set_var` в этом
 //! крейте недоступен (`unsafe_code = "deny"`): сценарий выполняется в дочернем
@@ -93,10 +95,13 @@ fn явное_отключение_снимает_блокировку() {
     );
 }
 
-/// Трей использует ту же команду `stop`; без сессии его «Отключить» снимает
-/// оставшуюся блокировку, а статус блокировки не выдаётся за «Отключено».
+/// Пункт трея «Отключить» в application.cpp: доступен при `can_stop` или при
+/// `network_lock` без `system_busy`; при сессии отправляет `stop`, иначе
+/// `system_unlock`. Поведение проверяет сценарий с fake helper через
+/// [`tray_disconnect`], а этот тест сверяет, что Qt-обработчик следует тому же
+/// правилу.
 #[test]
-fn трей_отключает_и_разблокирует_той_же_командой() {
+fn трей_отключает_и_разблокирует_по_правилу_backend() {
     let source = include_str!("../src/application.cpp");
     let stop = source
         .split("QObject::connect(stopAction, &QAction::triggered")
@@ -109,6 +114,16 @@ fn трей_отключает_и_разблокирует_той_же_кома�
         "{stop}"
     );
     assert!(stop.contains("can_stop"), "{stop}");
+    // Явное «Отключить» трея — обычный `stop`, без `reconnect`.
+    assert!(!stop.contains("reconnect"), "{stop}");
+    let enabled = source
+        .split("stopAction->setEnabled(snapshot")
+        .nth(1)
+        .and_then(|rest| rest.split(';').next())
+        .expect("доступность «Отключить» в трее");
+    for key in ["can_stop", "networkLocked", "system_busy"] {
+        assert!(enabled.contains(key), "{enabled}");
+    }
     let tray = source
         .split("TrayState trayState(")
         .nth(1)
@@ -244,6 +259,38 @@ fn disconnected(v: &Value) -> bool {
     v["status"] == "NoManagedPolicy" && v["can_stop"] == false && v["system_busy"] == false
 }
 
+/// «Отключить» в трее по правилу application.cpp (см.
+/// `трей_отключает_и_разблокирует_по_правилу_backend`).
+fn tray_disconnect(probe: &Probe) {
+    let snapshot = probe.last();
+    let session = snapshot["can_stop"] == true;
+    let locked = !snapshot["network_lock"].is_null() && snapshot["system_busy"] == false;
+    assert!(
+        session || locked,
+        "«Отключить» в трее недоступно: {snapshot}"
+    );
+    probe.send(if session {
+        json!({"command":"stop"})
+    } else {
+        json!({"command":"system_unlock"})
+    });
+}
+
+/// Ждёт вызова `method` у fake helper после `mark`.
+fn wait_call(helper: &FakeHelper, mark: usize, method: &str) {
+    let deadline = Instant::now() + DEADLINE;
+    while !helper.calls()[mark..].contains(&method) {
+        assert!(Instant::now() < deadline, "нет вызова {method}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// SIGTERM собственному процессу: его ловит обработчик backend.
+fn terminate() {
+    rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::TERM)
+        .expect("SIGTERM себе");
+}
+
 #[test]
 #[ignore = "запускается только родительским тестом с частной шиной fake helper"]
 fn явное_отключение_снимает_блокировку_в_дочернем_процессе() {
@@ -269,6 +316,14 @@ fn явное_отключение_снимает_блокировку_в_доч
 
     let probe = Probe::start(&directory);
     probe.wait("готовность", &|v| v["ready"] == true);
+    // State при запуске: блокировки нет — «Отключено» без карточки.
+    let initial = probe.wait("State запуска", &|v| {
+        v["status"] == "NoManagedPolicy"
+    });
+    assert!(initial["network_lock"].is_null(), "{initial}");
+    assert_eq!(initial["system_busy"], false, "{initial}");
+    assert!(helper.calls().contains(&"State"));
+    assert!(effects(&helper, 0).is_empty());
     // Локальный импорт фиксируется только после резервной копии хранилища.
     fs::DirBuilder::new()
         .mode(0o700)
@@ -298,11 +353,12 @@ fn явное_отключение_снимает_блокировку_в_доч
     });
     probe.select_saved_profile();
 
-    // 1. «Отключить»: Stop, затем Unlock; блокировка не мелькает карточкой.
+    // 1. «Отключить» (трей, обычный `stop`): Stop, затем Unlock; блокировка
+    // не мелькает карточкой.
     probe.connect();
     let calls = helper.calls().len();
     let snapshots = probe.mark();
-    probe.send(json!({"command":"stop"}));
+    tray_disconnect(&probe);
     let stopped = probe.wait("отключено", &disconnected);
     assert_eq!(effects(&helper, calls), ["Stop", "Unlock"]);
     assert_eq!(stopped["can_unlock"], false, "{stopped}");
@@ -380,22 +436,94 @@ fn явное_отключение_снимает_блокировку_в_доч
         "обрыв не вызывает Stop/Unlock"
     );
     assert_eq!(probe.last()["network_lock"], "network_lock_connection_lost");
-    // «Разблокировать сеть» — единственный Unlock.
-    probe.send(json!({"command":"system_unlock"}));
+    // «Отключить» в трее без сессии — единственный Unlock.
+    tray_disconnect(&probe);
     let unlocked = probe.wait("разблокировано", &disconnected);
     assert!(unlocked["network_lock"].is_null(), "{unlocked}");
     assert_eq!(effects(&helper, calls), ["Unlock"]);
 
-    // 4. «Выйти и отключиться» со сбоем Unlock: выход не скрывает блокировку.
+    // 4. Смена сервера во время подключения — действие пользователя, а не
+    // обрыв: Stop, затем Unlock, без карточки блокировки.
+    probe.wait("можно подключиться", &|v| {
+        v["can_connect"] == true
+    });
+    helper.delay_next_prepare(Duration::from_secs(2));
+    let calls = helper.calls().len();
+    let snapshots = probe.mark();
+    probe.send(json!({"command":"connect"}));
+    wait_call(&helper, calls, "Prepare");
+    let preparing = probe.wait("подключение в полёте", &|v| {
+        v["status"] == "Preparing"
+    });
+    probe.send(
+        json!({"command":"select_profile", "id":preparing["selected_profile"], "revision":preparing["revision"]}),
+    );
+    let switched = probe.wait("отключено после смены сервера", &disconnected);
+    assert_eq!(effects(&helper, calls), ["Stop", "Unlock"]);
+    assert_eq!(switched["can_unlock"], false, "{switched}");
+    assert!(!helper.calls()[calls..].contains(&"Apply"));
+    for snapshot in probe.since(snapshots) {
+        assert!(
+            snapshot["network_lock"].is_null(),
+            "смена сервера не выглядит обрывом: {snapshot}"
+        );
+    }
+
+    // 5. `stop` с `reconnect`: блокировка остаётся до нового подключения, а
+    // `routing_apply` («Переподключиться») в этом окне допускается.
+    probe.select_saved_profile();
+    probe.connect();
+    let calls = helper.calls().len();
+    probe.send(json!({"command":"stop", "reconnect":true}));
+    let held = probe.wait(
+        "переподключение держит блокировку",
+        &|v| {
+            v["can_stop"] == false && v["system_busy"] == false && v["status"] == "RecoveryRequired"
+        },
+    );
+    assert_eq!(effects(&helper, calls), ["Stop"], "без Unlock");
+    assert_eq!(held["can_unlock"], true, "{held}");
+    assert_eq!(held["network_lock"], "network_locked", "{held}");
+    probe.send(json!({
+        "command":"routing_apply", "request_id":4242,
+        "expected_revision":held["routing_revision"],
+        "source_generation":held["source_generation"],
+        "snapshot_revision":held["revision"],
+        "selected_profile_id":held["selected_profile"],
+    }));
+    let reconnected = probe.wait("переподключено", &|v| {
+        v["status"] == "TunnelStarting" && v["system_busy"] == false
+    });
+    assert_eq!(
+        reconnected["routing_ack"]["request_id"], 4242,
+        "{reconnected}"
+    );
+    assert!(
+        reconnected["routing_ack"]["error"].is_null(),
+        "{reconnected}"
+    );
+    assert!(reconnected["network_lock"].is_null(), "{reconnected}");
+    assert_eq!(effects(&helper, calls), ["Stop"], "сеть не открывалась");
+    let calls = helper.calls().len();
+    probe.send(json!({"command":"stop"}));
+    probe.wait("отключено после переподключения", &disconnected);
+    assert_eq!(effects(&helper, calls), ["Stop", "Unlock"]);
+
+    // 6. «Выйти и отключиться» со сбоем Unlock: выход не скрывает блокировку,
+    // а приложение снова работает как обычно.
     probe.connect();
     helper.fail_next_unlock("authorization");
     let calls = helper.calls().len();
+    let scheduler = probe.last()["scheduler_generation"].clone();
     probe.host.shutdown();
     let kept = probe.wait("выход со сбоем Unlock", &|v| {
         v["network_lock"] == "network_unlock_failed" && v["system_busy"] == false
     });
     assert_eq!(kept["closed"], false, "{kept}");
     assert_eq!(kept["connection_error"], "system_denied", "{kept}");
+    // Планировщик подписок, остановленный выходом, работает снова.
+    assert!(kept["scheduler_generation"].is_u64(), "{kept}");
+    assert_ne!(kept["scheduler_generation"], scheduler, "{kept}");
     probe.drain(Duration::from_millis(500));
     assert_eq!(
         probe.last()["closed"],
@@ -403,22 +531,52 @@ fn явное_отключение_снимает_блокировку_в_доч
         "приложение остаётся открытым"
     );
     assert_eq!(effects(&helper, calls), ["Stop", "Unlock"]);
-    // Повторный выход завершает приложение; сессии нет, блокировка остаётся.
-    probe.host.shutdown();
-    probe.wait("закрыто", &|v| v["closed"] == true);
+    // Несостоявшийся выход не залипает: «Подключить» → «Отключить» не
+    // завершает приложение.
+    probe.connect();
+    let calls = helper.calls().len();
+    probe.send(json!({"command":"stop"}));
+    probe.wait("отключено после несостоявшегося выхода", &disconnected);
+    assert_eq!(effects(&helper, calls), ["Stop", "Unlock"]);
+    probe.drain(Duration::from_millis(500));
+    assert_eq!(probe.last()["closed"], false, "{}", probe.last());
+
+    // 7. SIGTERM со сбоем Unlock: приложение открыто; следующий SIGTERM
+    // завершает его без нового Unlock, блокировка остаётся.
+    probe.connect();
+    helper.fail_next_unlock("unavailable");
+    let calls = helper.calls().len();
+    terminate();
+    let kept = probe.wait("SIGTERM со сбоем Unlock", &|v| {
+        v["network_lock"] == "network_unlock_failed" && v["system_busy"] == false
+    });
+    assert_eq!(kept["closed"], false, "{kept}");
+    probe.drain(Duration::from_millis(500));
+    assert_eq!(probe.last()["closed"], false, "{}", probe.last());
+    terminate();
+    probe.wait("закрыто вторым SIGTERM", &|v| {
+        v["closed"] == true
+    });
     assert!(probe.host.wait_closed(Duration::from_secs(2)));
     assert_eq!(effects(&helper, calls), ["Stop", "Unlock"]);
     drop(probe);
 
-    // 5. Новый запуск видит блокировку прошлого запуска; выход снимает её.
+    // 8. Новый запуск сам видит блокировку прошлого запуска (State при
+    // старте, без ручного `system_state`); выход снимает её.
+    let calls = helper.calls().len();
     let probe = Probe::start(&directory);
     probe.wait("готовность после перезапуска", &|v| v["ready"] == true);
-    probe.send(json!({"command":"system_state"}));
     let previous = probe.wait(
         "блокировка прошлого запуска",
         &|v| v["status"] == "RecoveryRequired" && v["system_busy"] == false,
     );
     assert_eq!(previous["network_lock"], "network_locked", "{previous}");
+    assert_eq!(previous["can_unlock"], true, "{previous}");
+    assert_eq!(previous["can_stop"], false, "{previous}");
+    assert!(
+        effects(&helper, calls).is_empty(),
+        "запуск ничего не меняет в сети"
+    );
     probe.select_saved_profile();
     probe.connect();
     let calls = helper.calls().len();

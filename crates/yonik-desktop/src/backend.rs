@@ -462,7 +462,13 @@ enum Command {
     SystemState,
     SystemUnlock,
     Connect,
-    Stop,
+    /// Без `reconnect` — явное «Отключить»: Stop, затем Unlock (ADR-018).
+    /// `reconnect: true` — остановка ради нового подключения: блокировка kill
+    /// switch остаётся до следующего Connect/`routing_apply`.
+    Stop {
+        #[serde(default)]
+        reconnect: bool,
+    },
     Shutdown,
 }
 impl Command {
@@ -737,6 +743,9 @@ struct Envelope {
 struct Priority {
     generation: u64,
     shutdown: bool,
+    /// Последний `stop` — переподключение (`reconnect: true`): блокировку kill
+    /// switch после Stop не снимать (ADR-018, как reconnect у Mullvad).
+    keep_lock: bool,
 }
 struct Control {
     generation: AtomicU64,
@@ -753,11 +762,26 @@ impl Control {
         self.tcp_priority
             .send_modify(|generation| *generation = generation.wrapping_add(1));
     }
-    fn interrupt(&self, shutdown: bool) {
+    fn interrupt(&self, shutdown: bool, keep_lock: bool) {
         // send_modify сериализует Stop/Shutdown, shutdown остаётся sticky.
+        // Выход всегда явное отключение: переподключение его не отменяет.
         self.priority.send_modify(|state| {
             state.generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
             state.shutdown |= shutdown;
+            state.keep_lock = keep_lock && !state.shutdown;
+        });
+    }
+    /// Выход не состоялся (Stop или Unlock не подтверждены): sticky shutdown
+    /// снимается, чтобы следующий обычный `stop` не завершил приложение.
+    /// Снимается только прочитанный циклом выход: более поздний
+    /// `shutdown` (другое поколение) остаётся в силе.
+    fn rearm_shutdown(&self, seen_generation: u64) {
+        self.priority.send_if_modified(|state| {
+            if state.generation == seen_generation {
+                state.shutdown = false;
+            }
+            // Без уведомления: это не новая приоритетная команда.
+            false
         });
     }
     fn closed(&self) {
@@ -920,7 +944,6 @@ impl DesktopHost {
                 | Command::SystemState
                 | Command::SystemUnlock
                 | Command::Connect
-                | Command::Stop
                 | Command::Shutdown
                 | Command::CheckTcp
                 | Command::CheckBatch
@@ -943,8 +966,8 @@ impl DesktopHost {
                 self.shutdown();
                 Ok(())
             }
-            Command::Stop => {
-                self.control.interrupt(false);
+            Command::Stop { reconnect } => {
+                self.control.interrupt(false, reconnect);
                 Ok(())
             }
             Command::CancelTcp | Command::CancelBatch => {
@@ -962,7 +985,7 @@ impl DesktopHost {
         }
     }
     pub fn shutdown(&self) {
-        self.control.interrupt(true);
+        self.control.interrupt(true, false);
     }
     /// Только для тестов/не-UI fallback. Qt ожидает snapshot.closed асинхронно.
     pub fn wait_closed(&self, timeout: Duration) -> bool {
@@ -4268,8 +4291,19 @@ async fn run(
         (Ok(mut interrupt), Ok(mut terminate)) => {
             let control = control.clone();
             Some(tokio::spawn(async move {
-                tokio::select! { _ = interrupt.recv() => (), _ = terminate.recv() => () };
-                control.interrupt(true);
+                // Каждый сигнал — выход. Если первый не завершил приложение
+                // (Unlock не подтверждён), следующий SIGINT/SIGTERM завершает
+                // его без нового Unlock: блокировка остаётся (ADR-018).
+                loop {
+                    let received = tokio::select! {
+                        signal = interrupt.recv() => signal,
+                        signal = terminate.recv() => signal,
+                    };
+                    if received.is_none() {
+                        break;
+                    }
+                    control.interrupt(true, false);
+                }
             }))
         }
         _ => {
@@ -4420,12 +4454,34 @@ async fn run(
     let mut system_flight: Option<Flight> = None;
     let mut system_stop = false;
     let mut system_active = false;
-    // ADR-018: явные «Отключить» и выход ждут результата своего Stop, а при
-    // оставшейся блокировке kill switch затем выполняют Unlock. Внутренние
-    // остановки (смена выбора или сети во время подключения) блокировку
-    // сохраняют.
+    // ADR-018: явные «Отключить» и выход, а также отмена подключения
+    // действием пользователя (смена сервера, источника, маршрутизации) ждут
+    // результата своего Stop и при оставшейся блокировке kill switch затем
+    // выполняют Unlock. Автоматические остановки (смена сети, ревизии
+    // подписки) блокировку сохраняют.
     let mut disconnect_requested = false;
     let mut disconnect_unlock = false;
+    // `stop` с `reconnect: true` держит блокировку до нового подключения, и
+    // `routing_apply` («Переподключиться») в этом окне допускается.
+    let mut reconnect_requested = false;
+    let mut reconnect_hold = false;
+    // Поколение последней прочитанной приоритетной команды: несостоявшийся
+    // выход снимает sticky shutdown только у неё.
+    let mut priority_seen = Priority::default().generation;
+    // ADR-018: блокировка, оставшаяся от прошлого запуска (сбой Unlock при
+    // выходе, аварийное завершение GUI, потеря controller), видна сразу —
+    // read-only State при запуске. Автоподключение уже сверило State само.
+    if startup_command.is_none() {
+        let mut probe = Flight::start(
+            system_session.take(),
+            Operation::State,
+            system_revision(&actor),
+            control.generation.load(Ordering::SeqCst),
+            actor.event_log.clone(),
+        );
+        probe.startup_probe = true;
+        system_flight = Some(probe);
+    }
     let mut system_poll = tokio::time::interval(Duration::from_secs(2));
     let mut refreshing: Option<RefreshTask> = None;
     type LocalTask = (
@@ -4609,11 +4665,17 @@ async fn run(
                 if let Some((_, cancel, task)) = local_task.take() { cancel.send_replace(true); let _ = task.await; actor.state.busy = false; }
                 if local_pending.take().is_some() { actor.state.pending = None; }
 
+                let action = *priority.borrow_and_update();
+                priority_seen = action.generation;
+                // Read-only State запуска уступает Stop и выходу без остановки сессии.
+                cancel_startup_probe(&mut system_flight);
                 if changed.is_err() { quitting = true; }
                 if system_active || system_flight.is_some() {
                     system_stop |= system_active || system_flight.as_ref().is_some_and(|flight| flight.mutating);
-                    // Приоритетный канал получают только Stop и Shutdown пользователя.
-                    disconnect_requested |= system_stop;
+                    // Приоритетный канал получают только Stop и Shutdown пользователя:
+                    // явное отключение снимает блокировку, переподключение её держит.
+                    disconnect_requested = !action.keep_lock && (disconnect_requested || system_stop);
+                    reconnect_requested = action.keep_lock && system_stop;
                     actor.state.system_busy = true;
                     actor.state.system_state = "Unknown";
                     actor.state.status = "Unknown";
@@ -4621,7 +4683,7 @@ async fn run(
                 }
                 if let Some(job) = &preset_job { actor.state.presets.stopping = true; job.stop(); }
                 tunnel.send_replace(false);
-                let action = *priority.borrow_and_update();
+                if !action.keep_lock { reconnect_hold = false; }
                 quitting |= action.shutdown;
                 // Сначала все сигналы отмены, затем любые await: spawned TCP не должен
                 // получить polling сети во время ожидания scheduler acknowledgement.
@@ -4635,13 +4697,7 @@ async fn run(
                 schedule_trace.emit(&config, &scheduled, false, origin.elapsed(), if shutdown.is_ok() { "stop_drain_complete" } else { "stop_drain_failed" });
                 if let Err(error) = shutdown { actor.state.schedule_error(error, Some(scheduled.generation)); }
                 scheduled.fetching = false; scheduled.review = None; scheduled.deferred = None;
-                if !quitting {
-                    if let Some(mut replacement) = actor.state.schedule_replacement(scheduled.replacement(), scheduled.generation) {
-                        if let Err(error) = replacement.load(actor.service(), origin.elapsed()).await { actor.state.schedule_error(error, Some(replacement.generation)); }
-                        actor.state.scheduler_generation = Some(replacement.generation);
-                scheduled = replacement;
-                    }
-                }
+                if !quitting { resume_schedule(&mut actor, &mut scheduled, origin).await; }
                 actor.state.error_contexts.clear(crate::diagnostics::context::Slot::Connection); actor.state.connection_error = None;
                 actor.pending = None; actor.state.pending = None;
                 if let Some((_, cancel, _, _, _)) = refreshing.as_ref() { cancel.send_replace(true); }
@@ -4653,7 +4709,13 @@ async fn run(
                 Some(flight) => (&mut flight.task).await,
                 None => std::future::pending().await,
             } } => {
-                if let Some(flight) = system_flight.take() {
+                if system_flight.as_ref().is_some_and(|flight| flight.startup_probe) {
+                    system_flight = None;
+                    system_poll.reset();
+                    system_active = record_startup_probe(&mut actor.state, &mut system_session, result);
+                    actor.state.can_stop = system_active || system_stop;
+                    actor.emit();
+                } else if let Some(flight) = system_flight.take() {
                     // После долгого State recovery-действия получают окно до следующего poll.
                     system_poll.reset();
                     if flight.unlocking { actor.state.disconnecting = false; }
@@ -4699,6 +4761,8 @@ async fn run(
                                     // отключения; неудачный Stop оставляет «Отключить» доступным.
                                     disconnect_unlock = disconnect_requested && retained_after_stop;
                                     disconnect_requested = false;
+                                    reconnect_hold = reconnect_requested && retained_after_stop;
+                                    reconnect_requested = false;
                                 }
                                 match result {
                                     Ok(state) => {
@@ -4724,9 +4788,10 @@ async fn run(
                                             actor.state.status = "Stopping";
                                             actor.state.disconnecting = true;
                                         } else if retained_after_stop {
-                                            // Внутренняя остановка (подключение отменено сменой
-                                            // выбора или сети) сохраняет блокировку kill switch.
-                                            actor.state.network_lock_reason = Some(NETWORK_LOCK_CONNECTION_LOST);
+                                            // Переподключение держит блокировку до нового Connect;
+                                            // автоматическая остановка (подключение отменено сменой
+                                            // сети или ревизии подписки) — как обрыв.
+                                            actor.state.network_lock_reason = Some(if reconnect_hold { NETWORK_LOCKED } else { NETWORK_LOCK_CONNECTION_LOST });
                                         }
                                     },
                                     Err(error) => {
@@ -4745,7 +4810,13 @@ async fn run(
                                     actor.state.network_lock_reason = Some(NETWORK_UNLOCK_FAILED);
                                     // Выход не скрывает оставшуюся блокировку: приложение
                                     // остаётся открытым с карточкой, повторный выход её сохраняет.
-                                    if quitting && flight.disconnecting && !system_active { quitting = false; }
+                                    // Приложение снова работает как обычно: следующий `stop` —
+                                    // не выход, планировщик подписок возобновлён.
+                                    if quitting && flight.disconnecting && !system_active {
+                                        quitting = false;
+                                        control.rearm_shutdown(priority_seen);
+                                        resume_schedule(&mut actor, &mut scheduled, origin).await;
+                                    }
                                 }
                             }
                         }
@@ -4980,7 +5051,7 @@ async fn run(
                 }
             }
             command = async { if let Some(envelope) = startup_command.take() { Some((envelope, true)) } else { commands.recv().await.map(|envelope| (envelope, false)) } }, if !quitting => {
-                let Some((envelope, from_startup)) = command else { control.interrupt(true); continue; };
+                let Some((envelope, from_startup)) = command else { control.interrupt(true, false); continue; };
                 if from_startup {
                     let validation = tokio::time::timeout(Duration::from_secs(5), actor.startup_revalidate(&control, envelope.generation)).await;
                     if !matches!(validation, Ok(Ok(()))) {
@@ -5019,7 +5090,7 @@ async fn run(
                 if let Command::MaintenanceStart { request_id, operation, source, destination, revision } = &envelope.command {
                     let request = maintenance::Request { request_id: *request_id, operation: *operation, source: source.clone(), destination: destination.clone(), revision: *revision };
                     let live = config.data_dir.join("subscriptions.sqlite");
-                    if local_task.is_some() || !actor.state.maintenance_available || preset_job.is_some() || system_active || system_flight.is_some() || batch_running.is_some() || tcp_running.is_some() || refreshing.is_some() || scheduled.fetching || scheduled.deferred.is_some() || actor.pending.is_some() || scheduled.review.is_some() || actor.logs_save.active() {
+                    if local_task.is_some() || !actor.state.maintenance_available || preset_job.is_some() || system_active || system_flight_busy(&system_flight) || batch_running.is_some() || tcp_running.is_some() || refreshing.is_some() || scheduled.fetching || scheduled.deferred.is_some() || actor.pending.is_some() || scheduled.review.is_some() || actor.logs_save.active() {
                         let cause = if actor.state.maintenance_available { Cause::MaintenanceAdmissionBusy } else { Cause::MaintenanceAdmissionUnavailable }; maintenance_refusal(&mut actor.state, request.request_id, cause, envelope.generation);
                         actor.emit(); continue;
                     }
@@ -5148,10 +5219,13 @@ async fn run(
                 }
                 let apply_request = match &envelope.command { Command::RoutingApply { request_id, .. } => Some(*request_id), _ => None };
                 // Отмена до первого await редактирования исключает отправку Apply после принятия edit.
+                // Отмена подключения действием пользователя — явное отключение:
+                // Stop, затем Unlock (ADR-018), а не обрыв с блокировкой.
                 if envelope.command.cancels_policy_connect() {
                     if let Some(flight) = system_flight.as_ref().filter(|f| f.connecting) {
                         flight.cancel.send_replace(true);
                         system_stop = true;
+                        disconnect_requested = true;
                     }
                 }
 
@@ -5165,7 +5239,7 @@ async fn run(
                     if let Some((_, cancel, _, _, _)) = refreshing.as_ref() { cancel.send_replace(true); }
                     if let Some(tcp) = tcp_running.as_ref() { tcp.cancel.send_replace(true); }
                     if let Some(batch) = batch_running.as_mut() { batch.stop(); }
-                    if let Some(flight) = system_flight.as_ref().filter(|flight| flight.connecting) { flight.cancel.send_replace(true); system_stop = true; }
+                    if let Some(flight) = system_flight.as_ref().filter(|flight| flight.connecting) { flight.cancel.send_replace(true); system_stop = true; disconnect_requested = true; }
                     actor.state.batch.invalidate();
                     if scheduled.runtime.cancel(id, origin.elapsed()).is_err() {
                         if let Some(ack) = actor.state.source_change_ack.as_mut() { ack.error = Some("storage"); }
@@ -5233,7 +5307,7 @@ async fn run(
                 let manual_review_completion = if scheduled.review.is_none() && matches!(envelope.command, Command::ApproveRefresh | Command::DiscardRefresh) { actor.pending.as_ref().map(|pending| pending.identity()) } else { None };
                 if matches!(envelope.command, Command::SelectProfile { .. } | Command::SelectCatalog { .. } | Command::SelectSource { .. } | Command::Reload | Command::ApproveRefresh) {
                     if let Some(flight) = system_flight.as_ref().filter(|flight| flight.connecting) {
-                        flight.cancel.send_replace(true); system_stop = true;
+                        flight.cancel.send_replace(true); system_stop = true; disconnect_requested = true;
                     }
                 }
                 let local_is_file = matches!(&envelope.command, Command::ImportFile { .. });
@@ -5244,7 +5318,7 @@ async fn run(
                 let outcome: SourceResult<()> = match envelope.command {
                     Command::Connect if connect_blocker.is_some() => Err(DesktopError(connect_blocker.map_or("busy", ConnectBlocker::key)).into()),
                     Command::Connect if actor.selected_native.is_some() && !actor.full_profile_as_server() => {
-                        if actor.state.can_stop || refreshing.is_some() || system_flight.is_some() || actor.state.system_busy {
+                        if actor.state.can_stop || refreshing.is_some() || system_flight_busy(&system_flight) || actor.state.system_busy {
                             Err(DesktopError("busy").into())
                         } else if actor.pending.is_some() || scheduled.review.is_some() {
                             Err(DesktopError("review_required").into())
@@ -5261,6 +5335,8 @@ async fn run(
                                         }) {
                                             Err(error) => Err(error.into()),
                                             Ok(request) => {
+                                                cancel_startup_probe(&mut system_flight);
+                                                reconnect_hold = false;
                                                 system_flight = Some(Flight::start(system_session.take(), Operation::FullProfile(Box::new(request)), system_revision(&actor), envelope.generation, actor.event_log.clone()));
                                                 if let Some(flight) = &mut system_flight { flight.source_generation = actor.state.source_generation; }
                                                 actor.state.can_stop = true; system_active = true;
@@ -5434,8 +5510,9 @@ async fn run(
                         } }
                     }
                     Command::SystemState | Command::SystemUnlock => {
-                        if system_flight.is_some() || (system_active && matches!(envelope.command, Command::SystemUnlock)) { Err(DesktopError("busy").into()) }
+                        if system_flight_busy(&system_flight) || (system_active && matches!(envelope.command, Command::SystemUnlock)) { Err(DesktopError("busy").into()) }
                         else {
+                            cancel_startup_probe(&mut system_flight);
                             let operation = if matches!(envelope.command, Command::SystemUnlock) { Operation::Unlock } else { Operation::State };
                             system_flight = Some(Flight::start(system_session.take(), operation, system_revision(&actor), envelope.generation, actor.event_log.clone()));
                             actor.state.status = "Unknown"; Ok(())
@@ -5446,12 +5523,16 @@ async fn run(
                         let request_id = if let Command::RoutingApply { request_id, .. } = &command { Some(*request_id) } else { None };
                         if let Err(error) = actor.check_routing_apply(&command).await { Err(error.into()) }
                         else if let Some(blocker) = actor.connect_blocker() { Err(DesktopError(blocker.key()).into()) }
-                        else if actor.state.can_stop || (request_id.is_some() && actor.state.system_recovery_pending) || system_flight.is_some() || refreshing.is_some() || system_stop { Err(DesktopError("busy").into()) }
+                        // Блокировка прошлой сессии запрещает «Применить к сети», кроме
+                        // окна `stop` с `reconnect`: «Переподключиться» держит блокировку.
+                        else if actor.state.can_stop || (request_id.is_some() && actor.state.system_recovery_pending && !reconnect_hold) || system_flight_busy(&system_flight) || refreshing.is_some() || system_stop { Err(DesktopError("busy").into()) }
                         else if actor.pending.is_some() || scheduled.review.is_some() { Err(DesktopError("review_required").into()) }
                         else if let Err(error) = actor.refresh_full_profile_server(&control, envelope.generation).await { Err(error) }
                         else if let Some(profile) = actor.selected.as_ref() {
                             match yonik_import::ServerIntent::from_server(&profile.server).map_err(|_| DesktopError("engine_config")).and_then(|server| actor.current_inline_policy().map(|(policy, revision)| (server, policy, revision))) {
                                 Ok((server, policy, routing_revision)) => {
+                                    cancel_startup_probe(&mut system_flight);
+                                    reconnect_hold = false;
                                     system_flight = Some(Flight::start(system_session.take(), Operation::PolicyConnect(Box::new(server), actor.state.connection_engine().engine(), Box::new(policy), routing_revision), system_revision(&actor), envelope.generation, actor.event_log.clone()));
                                     if let Some(flight) = &mut system_flight { flight.request_id = request_id; flight.source_generation = actor.state.source_generation; }
                                     actor.state.system_tun_available = false;
@@ -5514,7 +5595,7 @@ async fn run(
                     }
                 }
 
-                actor.state.system_busy = system_flight.is_some();
+                actor.state.system_busy = system_flight_busy(&system_flight);
                 actor.emit();
             }
         }
@@ -5606,6 +5687,10 @@ async fn run(
             actor.state.system_busy = true;
             actor.emit();
         }
+        if quitting {
+            // Выход не ждёт read-only State запуска.
+            cancel_startup_probe(&mut system_flight);
+        }
         if quitting
             && preset_job.is_none()
             && !actor.logs_save.active()
@@ -5618,6 +5703,10 @@ async fn run(
         {
             if system_active {
                 quitting = false;
+                // Выход не состоялся: следующий `stop` — не выход, а
+                // планировщик, остановленный выходом, работает снова.
+                control.rearm_shutdown(priority_seen);
+                resume_schedule(&mut actor, &mut scheduled, origin).await;
                 let generation = actor.state.error_generation;
                 actor.state.session_error(Cause::CleanupFailed, generation);
                 actor.emit();
@@ -5890,7 +5979,7 @@ mod routing_regressions {
             priority: watch::channel(Priority::default()).0,
             tcp_priority: watch::channel(0).0,
             subscription_policy: watch::channel(Default::default()).0,
-            subscription_override: AtomicBool::new(false),
+            subscription_override: std::sync::atomic::AtomicBool::new(false),
             subscription_visible: watch::channel(false).0,
             closed: (Mutex::new(false), Condvar::new()),
         };
@@ -7237,6 +7326,74 @@ fn stop_retained_block(result: &std::result::Result<SystemState, ClientError>) -
         Ok(SystemState::VerifiedRules | SystemState::RecoveryRequired)
     )
 }
+/// Занят ли канал helper операцией, которую нельзя прервать ради новой: State
+/// запуска не в счёт.
+fn system_flight_busy(flight: &Option<Flight>) -> bool {
+    flight.as_ref().is_some_and(|flight| !flight.startup_probe)
+}
+/// Read-only State запуска уступает операции пользователя (Connect, State,
+/// Unlock, Stop, выход): они сами сверяют состояние helper.
+fn cancel_startup_probe(flight: &mut Option<Flight>) {
+    if let Some(probe) = flight.take_if(|flight| flight.startup_probe) {
+        probe.cancel.send_replace(true);
+        probe.task.abort();
+    }
+}
+type FlightResult = std::result::Result<
+    (
+        Option<SystemSession>,
+        std::result::Result<SystemState, ClientError>,
+    ),
+    tokio::task::JoinError,
+>;
+/// Итог State запуска (ADR-018): блокировка прошлого запуска показывается
+/// карточкой «Сеть заблокирована», живая сессия — «Отключить». Недоступный
+/// helper (не установлен, нет шины) — не ошибка запуска: состояние остаётся
+/// неизвестным. Сессия сохраняется для poll только при правилах helper.
+/// Возвращает, активна ли сессия.
+fn record_startup_probe(
+    snapshot: &mut Snapshot,
+    session: &mut Option<SystemSession>,
+    result: FlightResult,
+) -> bool {
+    let Ok((candidate, Ok(state))) = result else {
+        return false;
+    };
+    snapshot.system_tun_available = candidate
+        .as_ref()
+        .is_some_and(SystemSession::system_tun_available);
+    record_system(snapshot, state);
+    match state {
+        SystemState::NoManagedPolicy => false,
+        SystemState::VerifiedRules | SystemState::RecoveryRequired => {
+            *session = candidate;
+            false
+        }
+        SystemState::TunnelStarting | SystemState::Unknown => {
+            *session = candidate;
+            true
+        }
+    }
+}
+/// Новый планировщик подписок взамен остановленного приоритетной командой.
+async fn resume_schedule(
+    actor: &mut Actor,
+    scheduled: &mut DesktopSchedule,
+    origin: tokio::time::Instant,
+) {
+    if let Some(mut replacement) = actor
+        .state
+        .schedule_replacement(scheduled.replacement(), scheduled.generation)
+    {
+        if let Err(error) = replacement.load(actor.service(), origin.elapsed()).await {
+            actor
+                .state
+                .schedule_error(error, Some(replacement.generation));
+        }
+        actor.state.scheduler_generation = Some(replacement.generation);
+        *scheduled = replacement;
+    }
+}
 fn record_system(snapshot: &mut Snapshot, state: SystemState) {
     let label = match state {
         SystemState::Unknown => "Unknown",
@@ -7427,6 +7584,9 @@ pub(crate) struct Flight {
     unlocking: bool,
     /// Unlock — продолжение явного «Отключить» или выхода (ADR-018).
     disconnecting: bool,
+    /// Read-only State при запуске: уступает любой операции пользователя и не
+    /// публикует ошибку недоступного helper.
+    startup_probe: bool,
     pub mutating: bool,
 }
 impl Flight {
@@ -7517,6 +7677,7 @@ impl Flight {
             stopping,
             unlocking,
             disconnecting: false,
+            startup_probe: false,
             mutating,
         }
     }
@@ -7636,6 +7797,76 @@ mod system_recovery_tests {
         record_system(&mut snapshot, SystemState::NoManagedPolicy);
         assert_eq!(snapshot.network_lock(), None);
         assert_eq!(snapshot.network_lock_reason, None);
+    }
+
+    #[test]
+    fn stop_с_reconnect_совместим_со_старым_stop() {
+        for (request, expected) in [
+            (r#"{"command":"stop"}"#, false),
+            (r#"{"command":"stop","reconnect":false}"#, false),
+            (r#"{"command":"stop","reconnect":true}"#, true),
+        ] {
+            let command: Command = serde_json::from_str(request).expect(request);
+            assert!(
+                matches!(command, Command::Stop { reconnect } if reconnect == expected),
+                "{request}"
+            );
+        }
+        for request in [
+            r#"{"command":"stop","reconnect":"yes"}"#,
+            r#"{"command":"stop","reconnect":null}"#,
+            r#"{"command":"stop","keep_lock":true}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<Command>(request).is_err(),
+                "{request}"
+            );
+        }
+    }
+
+    fn control() -> Control {
+        Control {
+            generation: AtomicU64::new(0),
+            priority: watch::channel(Priority::default()).0,
+            tcp_priority: watch::channel(0).0,
+            subscription_policy: watch::channel(Default::default()).0,
+            subscription_override: std::sync::atomic::AtomicBool::new(false),
+            subscription_visible: watch::channel(false).0,
+            closed: (Mutex::new(false), Condvar::new()),
+        }
+    }
+
+    #[test]
+    fn переподключение_не_отменяет_выход() {
+        let control = control();
+        let mut receiver = control.priority.subscribe();
+        control.interrupt(false, true);
+        assert!(receiver.borrow_and_update().keep_lock);
+        // Выход, не прочитанный циклом, — всегда явное отключение.
+        control.interrupt(true, false);
+        control.interrupt(false, true);
+        let action = *receiver.borrow_and_update();
+        assert!(action.shutdown && !action.keep_lock);
+    }
+
+    #[test]
+    fn несостоявшийся_выход_снимает_только_прочитанный_shutdown() {
+        let control = control();
+        let mut receiver = control.priority.subscribe();
+        control.interrupt(true, false);
+        let seen = receiver.borrow_and_update().generation;
+        control.rearm_shutdown(seen);
+        // Снятие не новая команда: цикл не получает лишний Stop.
+        assert!(!receiver.has_changed().expect("sender"));
+        control.interrupt(false, false);
+        assert!(
+            !receiver.borrow_and_update().shutdown,
+            "обычный stop — не выход"
+        );
+        // Выход, пришедший после прочитанного, не теряется.
+        control.interrupt(true, false);
+        control.rearm_shutdown(seen);
+        assert!(receiver.borrow_and_update().shutdown);
     }
 
     #[test]

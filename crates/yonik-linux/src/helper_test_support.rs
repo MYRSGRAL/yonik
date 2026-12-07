@@ -2,10 +2,12 @@
 //! шине для приёмки desktop-цикла без production TUN и root.
 //!
 //! Модель kill switch повторяет helper при `kill_switch=true`, который GUI
-//! запрашивает всегда: Stop останавливает сессию и оставляет публичную
-//! блокировку (`RecoveryRequired`), снимает её только Unlock.
+//! запрашивает всегда: Prepare ставит правила сессии (`VerifiedRules`), Stop
+//! останавливает сессию и оставляет публичную блокировку (`RecoveryRequired`),
+//! снимает её только Unlock.
 use crate::system_client::State;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 use zbus::Connection;
 
 const SERVICE_NAME: &str = "cloud.highpriority.yonik.Network1";
@@ -48,6 +50,8 @@ struct Shared {
     calls: Vec<&'static str>,
     /// Коды ошибок следующих вызовов Unlock, по одному на вызов.
     unlock_failures: Vec<&'static str>,
+    /// Задержка ответа следующего Prepare: подключение «в полёте».
+    prepare_delay: Option<Duration>,
 }
 
 struct Helper {
@@ -68,7 +72,15 @@ impl Helper {
         r#"{"version":1,"public_protection":true,"system_tun":true,"allow_lan":false}"#.into()
     }
     async fn prepare(&self, _request: &str) -> String {
-        self.with("Prepare", |_| ());
+        // Правила сессии и блокировка ставятся до ответа: отмена клиента во
+        // время задержки оставляет их до Stop/Unlock, как у helper.
+        let delay = self.with("Prepare", |shared| {
+            shared.state = Some(State::VerifiedRules);
+            shared.prepare_delay.take()
+        });
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
         serde_json::json!({"version": 1, "handle": vec![42; 32]}).to_string()
     }
     #[zbus(name = "ApplyOutputV1")]
@@ -152,6 +164,11 @@ impl FakeHelper {
     /// `authorization`, `busy`…); блокировка при этом остаётся.
     pub fn fail_next_unlock(&self, error: &'static str) {
         self.shared().unlock_failures.push(error);
+    }
+    /// Следующий Prepare отвечает только через `delay`: подключение остаётся
+    /// в полёте, и его можно отменить действием пользователя.
+    pub fn delay_next_prepare(&self, delay: Duration) {
+        self.shared().prepare_delay = Some(delay);
     }
     /// Имена методов в порядке вызова: `Capabilities`, `Prepare`, `Apply`,
     /// `State`, `Stop`, `Unlock`.
