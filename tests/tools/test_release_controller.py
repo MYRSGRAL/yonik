@@ -950,6 +950,11 @@ class ControlledProfileTests(unittest.TestCase):
                     "RUSTUP_TOOLCHAIN": "untrusted",
                     "RUSTC": "/bad/rustc",
                     "RUSTFLAGS": "untrusted",
+                    # makepkg экспортирует флаги C/C++ с -flto (регрессия B4).
+                    "CFLAGS": "-flto=auto",
+                    "CXXFLAGS": "-flto=auto",
+                    "CPPFLAGS": "-D_FORTIFY_SOURCE=3",
+                    "LDFLAGS": "-flto=auto",
                 },
             ):
                 env = c.build_env(Path(directory), "a" * 40)
@@ -961,6 +966,8 @@ class ControlledProfileTests(unittest.TestCase):
             self.assertEqual(env["RUSTC"], expected + "/rustc")
             self.assertEqual(env["CARGO_BUILD_JOBS"], "1")
             self.assertNotIn("RUSTFLAGS", env)
+            for name in ("CFLAGS", "CXXFLAGS", "CPPFLAGS", "LDFLAGS"):
+                self.assertNotIn(name, env)
 
     def test_real_command_records_controlled_environment(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
