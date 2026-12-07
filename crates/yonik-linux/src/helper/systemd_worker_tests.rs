@@ -1247,6 +1247,35 @@ fn ordinary_check_cannot_ack_after_its_supervisor_deadline() {
 }
 
 #[test]
+fn ordinary_check_rejection_ack_is_config_rejected_only_in_check_mode() {
+    use std::io::{Read, Write};
+
+    for (mode, expected) in [
+        (WorkerMode::Check, WorkerSupervisorError::ConfigRejected),
+        (WorkerMode::Run, WorkerSupervisorError::Protocol),
+    ] {
+        let payload = binding_test_payload();
+        let (client, mut server) = std::os::unix::net::UnixStream::pair().unwrap();
+        let receiver = std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            server.read_to_end(&mut bytes).unwrap();
+            assert!(!bytes.is_empty());
+            server.write_all(b"YNKA\x00\x00\x00\x2a\x03").unwrap();
+        });
+        let result = send_ordinary_payload(
+            &payload,
+            &client,
+            mode,
+            None,
+            Instant::now() + Duration::from_secs(5),
+        );
+        drop(client);
+        receiver.join().unwrap();
+        assert_eq!(result, Err(expected), "{mode:?}");
+    }
+}
+
+#[test]
 fn ordinary_run_respects_its_supervisor_deadline() {
     use std::io::{Read, Write};
 

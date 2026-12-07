@@ -66,6 +66,16 @@ def fixture(address: str, scenario: str, log: Path) -> None:
                         name=NAME + ".Error",
                     )
                 )
+            elif scenario == "refused":
+                # Уточнённый отказ helper даёт конкретный текст, а не общий.
+                error(
+                    dbus.exceptions.DBusException(
+                        json.dumps(
+                            dict(version=1, error="unsupported", reason="vpn_conflict")
+                        ),
+                        name=NAME + ".Error",
+                    )
+                )
             elif scenario in ("cancel", "stale", "policy-edit", "shutdown", "timeout"):
                 GLib.timeout_add(
                     35000 if scenario == "timeout" else 2000,
@@ -187,12 +197,22 @@ def fixture(address: str, scenario: str, log: Path) -> None:
 
 def run(binary: Path, output: Path, scenario: str) -> None:
     output.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="yonik-system-qt-") as temporary:
+    with (
+        tempfile.TemporaryDirectory(prefix="yonik-system-qt-") as temporary,
+        tempfile.TemporaryDirectory(prefix="ysr-") as runtime_name,
+    ):
         root = Path(temporary)
+        # Собственный runtime-каталог 0700: приложение создаёт в нём lock ключа
+        # (tofu-key-creation), а CI проверяет общий XDG_RUNTIME_DIR на пустоту.
+        # Путь короткий: UNIX-сокет приложения с SHA-256 в имени должен
+        # укладываться в 107 байт.
+        runtime = Path(runtime_name)
+        isolated = {**os.environ, "XDG_RUNTIME_DIR": str(runtime)}
         daemon = subprocess.Popen(
             ["dbus-daemon", "--session", "--nofork", "--print-address=1"],
             stdout=subprocess.PIPE,
             text=True,
+            env=isolated,
         )
         address = daemon.stdout.readline().strip()
         service = subprocess.Popen(
@@ -206,6 +226,7 @@ def run(binary: Path, output: Path, scenario: str) -> None:
             ],
             stdout=subprocess.PIPE,
             text=True,
+            env=isolated,
         )
         if service.stdout.readline().strip() != "ready":
             for process in (service, daemon):
@@ -223,6 +244,8 @@ def run(binary: Path, output: Path, scenario: str) -> None:
         thread.start()
         old = os.environ.get("DBUS_SYSTEM_BUS_ADDRESS")
         os.environ["DBUS_SYSTEM_BUS_ADDRESS"] = address
+        old_runtime = os.environ.get("XDG_RUNTIME_DIR")
+        os.environ["XDG_RUNTIME_DIR"] = str(runtime)
         try:
             steps = [
                 {
@@ -264,9 +287,10 @@ def run(binary: Path, output: Path, scenario: str) -> None:
                     )
                     for _ in range(8)
                 ]
-            if scenario in ("unsupported", "denied", "timeout"):
+            if scenario in ("unsupported", "refused", "denied", "timeout"):
                 error = {
                     "unsupported": "system_unsupported",
+                    "refused": "system_vpn_conflict",
                     "denied": "system_denied",
                     "timeout": "system_timeout",
                 }[scenario]
@@ -548,7 +572,15 @@ def run(binary: Path, output: Path, scenario: str) -> None:
                     and "Apply" not in calls
                     and "Stop" not in calls
                 )
-            if scenario in ("denied", "cancel", "stale", "policy-edit", "shutdown", "timeout"):
+            if scenario in (
+                "denied",
+                "refused",
+                "cancel",
+                "stale",
+                "policy-edit",
+                "shutdown",
+                "timeout",
+            ):
                 assert "Apply" not in calls
             if scenario in ("normal", "recovery"):
                 assert all(
@@ -559,6 +591,10 @@ def run(binary: Path, output: Path, scenario: str) -> None:
                 os.environ.pop("DBUS_SYSTEM_BUS_ADDRESS", None)
             else:
                 os.environ["DBUS_SYSTEM_BUS_ADDRESS"] = old
+            if old_runtime is None:
+                os.environ.pop("XDG_RUNTIME_DIR", None)
+            else:
+                os.environ["XDG_RUNTIME_DIR"] = old_runtime
             http.shutdown()
             thread.join()
             http.server_close()
@@ -574,6 +610,7 @@ if __name__ == "__main__":
         for scenario in sys.argv[3:] or [
             "normal",
             "unsupported",
+            "refused",
             "denied",
             "cancel",
             "applycancel",

@@ -30,6 +30,10 @@ pub enum Stage {
     Probe,
     Cleanup,
     HelperRpc,
+    /// Отказ helper на Prepare с известной причиной.
+    HelperPrepare,
+    /// Отказ helper на Apply с известной причиной.
+    HelperApply,
     RoutingSave,
     MaintenanceAdmission,
     MaintenanceCopy,
@@ -125,6 +129,17 @@ pub enum Cause {
     ProbeNetworkChanged,
     CleanupFailed,
     HelperUnsupported,
+    HelperPolicyUnsupported,
+    HelperAttributionUnavailable,
+    HelperServerUnsupported,
+    HelperServerUnresolved,
+    HelperResolverLayout,
+    HelperResolverTls,
+    HelperDnsRoute,
+    HelperDnsPublication,
+    HelperVpnConflict,
+    HelperProxyRoute,
+    HelperEngineRejected,
     HelperDenied,
     HelperCancelled,
     HelperBusy,
@@ -510,6 +525,47 @@ impl Cause {
             Self::HelperUnsupported => {
                 ("SYSTEM_UNSUPPORTED", "system_unsupported", Stage::HelperRpc)
             }
+            Self::HelperPolicyUnsupported => (
+                "SYSTEM_POLICY_UNSUPPORTED",
+                "system_policy_unsupported",
+                Stage::HelperPrepare,
+            ),
+            Self::HelperAttributionUnavailable => (
+                "SYSTEM_ATTRIBUTION_UNAVAILABLE",
+                "system_attribution_unavailable",
+                Stage::HelperPrepare,
+            ),
+            Self::HelperServerUnsupported => (
+                "SYSTEM_SERVER_UNSUPPORTED",
+                "system_server_unsupported",
+                Stage::HelperPrepare,
+            ),
+            Self::HelperServerUnresolved => (
+                "SYSTEM_SERVER_UNRESOLVED",
+                "system_server_unresolved",
+                Stage::HelperPrepare,
+            ),
+            Self::HelperResolverLayout | Self::HelperResolverTls | Self::HelperDnsRoute => (
+                "SYSTEM_DNS_UNSUPPORTED",
+                "system_dns_unsupported",
+                Stage::HelperPrepare,
+            ),
+            Self::HelperDnsPublication => (
+                "SYSTEM_DNS_UNSUPPORTED",
+                "system_dns_unsupported",
+                Stage::HelperApply,
+            ),
+            Self::HelperVpnConflict => (
+                "SYSTEM_VPN_CONFLICT",
+                "system_vpn_conflict",
+                Stage::HelperPrepare,
+            ),
+            Self::HelperProxyRoute => (
+                "SYSTEM_ROUTE_UNSUPPORTED",
+                "system_route_unsupported",
+                Stage::HelperPrepare,
+            ),
+            Self::HelperEngineRejected => ("ENGINE_CONFIG", "engine_config", Stage::HelperPrepare),
             Self::HelperDenied => ("SYSTEM_DENIED", "system_denied", Stage::HelperRpc),
             Self::HelperCancelled => ("CANCELLED", "cancelled", Stage::HelperRpc),
             Self::HelperBusy => ("BUSY", "busy", Stage::HelperRpc),
@@ -517,13 +573,17 @@ impl Cause {
             Self::HelperDeadline | Self::HelperTimeout => {
                 ("SYSTEM_TIMEOUT", "system_timeout", Stage::HelperRpc)
             }
+            // Пакет ставит GUI и helper вместе, поэтому нарушение закрытого IPC
+            // на практике — рассинхрон версий до перезапуска юнита (ADR-017, O-16).
+            Self::HelperProtocol => (
+                "SYSTEM_VERSION_MISMATCH",
+                "system_version_mismatch",
+                Stage::HelperRpc,
+            ),
             Self::HelperUnavailable
             | Self::HelperInvalidRequest
             | Self::HelperInvalidHandle
-            | Self::HelperStale
-            | Self::HelperProtocol => {
-                ("SYSTEM_UNAVAILABLE", "system_unavailable", Stage::HelperRpc)
-            }
+            | Self::HelperStale => ("SYSTEM_UNAVAILABLE", "system_unavailable", Stage::HelperRpc),
         }
     }
 }
@@ -627,6 +687,48 @@ mod tests {
                 snapshot["error_contexts"][0][field] = previous;
             }
             assert_eq!(value["params"], serde_json::json!({}));
+        }
+    }
+    /// Причины отказа helper привязаны к helper_generation и проходят экспорт V2.
+    #[test]
+    fn helper_refusal_causes_export_with_helper_generation() {
+        for cause in [
+            Cause::HelperUnsupported,
+            Cause::HelperPolicyUnsupported,
+            Cause::HelperAttributionUnavailable,
+            Cause::HelperServerUnsupported,
+            Cause::HelperServerUnresolved,
+            Cause::HelperResolverLayout,
+            Cause::HelperResolverTls,
+            Cause::HelperDnsRoute,
+            Cause::HelperDnsPublication,
+            Cause::HelperVpnConflict,
+            Cause::HelperProxyRoute,
+            Cause::HelperEngineRejected,
+            Cause::HelperProtocol,
+        ] {
+            let (_, key, stage) = cause.identity();
+            assert!(matches!(
+                stage,
+                Stage::HelperRpc | Stage::HelperPrepare | Stage::HelperApply
+            ));
+            let contexts = [Slot::Error, Slot::Connection].map(|slot| {
+                let mut context = ErrorContext::new(slot, cause, None);
+                context.generation = Some(5);
+                serde_json::to_value(context).expect("контекст")
+            });
+            let mut snapshot = serde_json::json!({"error":key,"connection_error":key,"helper_generation":5,"error_generation":9,"error_contexts":contexts});
+            assert!(
+                crate::diagnostics::export_snapshot_v2(&snapshot.to_string()).is_some(),
+                "{cause:?}"
+            );
+            // Поколение берётся из helper_generation, а не из error_generation.
+            snapshot["helper_generation"] = serde_json::json!(6);
+            snapshot["error_generation"] = serde_json::json!(5);
+            assert!(
+                crate::diagnostics::export_snapshot_v2(&snapshot.to_string()).is_none(),
+                "{cause:?}"
+            );
         }
     }
     #[test]

@@ -9,7 +9,7 @@ use crate::helper::session_supervisor::SessionSupervisor;
 use crate::helper::{
     SessionNetworkPlan, SystemWorkerSupervisor, TrustedRegistry, WorkerLiveness, WorkerTicket,
     memory::{ByteLease, config_budget},
-    service::SystemProfileRequest,
+    service::{SystemProfileRequest, UnsupportedReason},
     session_fake_dns::{self, ActiveFakeDns, PreparedFakeDns, PublicationHorizon},
     session_network::{
         ExternalTopologyCheck, FIRST_RESOLVER_RULE, FIRST_THROW_ROUTE, LAST_RESOLVER_RULE,
@@ -41,6 +41,8 @@ pub(in crate::helper) mod native_owner;
 mod session_bootstrap;
 #[path = "session_dhcp.rs"]
 mod session_dhcp;
+#[path = "session_journal.rs"]
+mod session_journal;
 use session_bootstrap::BootstrapAddress;
 use sha2::Digest;
 use std::{
@@ -55,8 +57,25 @@ use std::{
     time::Duration,
 };
 
-// Диагностика явно включается в тестовом стенде.
-fn diagnostic_result<T, E: std::fmt::Debug>(_stage: &str, result: Result<T, E>) -> Result<T, E> {
+// Подробная диагностика явно включается в тестовом стенде. В production
+// запоминается только идентификатор стадии отказа для журнала helper.
+fn diagnostic_result<T, E: std::fmt::Debug>(
+    stage: &'static str,
+    result: Result<T, E>,
+) -> Result<T, E> {
+    let result = diagnostic_probe(stage, result);
+    if result.is_err() {
+        session_journal::note_failed_stage(stage);
+    }
+    result
+}
+/// Как `diagnostic_result`, но без отметки стадии отказа: для вызовов, чья
+/// ошибка проглатывается (`.ok()`, `bool`) и не обрывает Prepare/Apply.
+/// Иначе такая стадия перекрыла бы настоящую стадию последующего отказа.
+fn diagnostic_probe<T, E: std::fmt::Debug>(
+    _stage: &'static str,
+    result: Result<T, E>,
+) -> Result<T, E> {
     #[cfg(any(test, feature = "test-support"))]
     if std::env::var_os("YONIK_SESSION_DIAGNOSTICS").as_deref() == Some(std::ffi::OsStr::new("1")) {
         eprintln!(
@@ -68,12 +87,15 @@ fn diagnostic_result<T, E: std::fmt::Debug>(_stage: &str, result: Result<T, E>) 
     result
 }
 fn diagnostic_value<T: std::fmt::Debug, E: std::fmt::Debug>(
-    _stage: &str,
+    stage: &'static str,
     result: Result<T, E>,
 ) -> Result<T, E> {
     #[cfg(any(test, feature = "test-support"))]
     if std::env::var_os("YONIK_SESSION_DIAGNOSTICS").as_deref() == Some(std::ffi::OsStr::new("1")) {
-        eprintln!("session diagnostic {}: {:?}", _stage, result);
+        eprintln!("session diagnostic {}: {:?}", stage, result);
+    }
+    if result.is_err() {
+        session_journal::note_failed_stage(stage);
     }
     result
 }
@@ -416,8 +438,9 @@ impl ResolvedTlsEgress {
         }
         // Нативный DoT скрывает имя запроса от реле. При исчезновении
         // маршрута приватной зоны resolved может отправить её публичному DNS.
+        let refused = ServiceError::Refused(UnsupportedReason::ResolverTls);
         if !fake_dns.private_dns_zones().is_empty() {
-            return Err(ServiceError::Unsupported);
+            return Err(refused);
         }
         let daemon = fake_dns.tls_daemon().ok_or(ServiceError::Unavailable)?;
         let mut routes = Vec::with_capacity(peers.len());
@@ -430,19 +453,20 @@ impl ResolvedTlsEgress {
             let (route, capture) = lookup_route_captured(query, cancel, DEADLINE)
                 .await
                 .map_err(unavailable)?;
-            let index = checked_route(&route, owner, plan.routing_table())?;
+            let index = checked_route(&route, owner, plan.routing_table())
+                .map_err(|error| error.with_reason(UnsupportedReason::ResolverTls))?;
             if route_link.is_some_and(|expected| expected != index)
                 || !session_fake_dns::usable_resolver_link(baseline, index)
             {
-                return Err(ServiceError::Unsupported);
+                return Err(refused);
             }
             let link = baseline
                 .links
                 .iter()
                 .find(|link| link.index == index)
-                .ok_or(ServiceError::Unsupported)?;
+                .ok_or(refused)?;
             let name = String::from_utf8(link.name.clone()).map_err(unavailable)?;
-            let table = route.table.ok_or(ServiceError::Unsupported)?;
+            let table = route.table.ok_or(refused)?;
             endpoints.push((peer, transport, index, name));
             rules.push((peer, transport, table));
             routes.push((route, capture));
@@ -560,7 +584,8 @@ impl SessionArtifact {
                     );
                     unavailable(error)
                 })?;
-            let index = checked_route(&route, self.owner, self.plan.routing_table())?;
+            let index = checked_route(&route, self.owner, self.plan.routing_table())
+                .map_err(|error| route_refusal(error, captured.dns))?;
             if own_index == Some(index)
                 || !same_captured_kernel_route(
                     &captured.route,
@@ -1150,14 +1175,27 @@ fn parse_worker_uid(bytes: &[u8]) -> Result<u32, ServiceError> {
     result.ok_or(ServiceError::Unavailable)
 }
 
+/// Только явный отказ ядра на конфиге — свойство профиля. Сбой юнита,
+/// сокета, sandbox или таймаут — инфраструктура, а не неподдерживаемый режим.
+fn worker_check_error(error: crate::helper::WorkerSupervisorError) -> ServiceError {
+    match error {
+        crate::helper::WorkerSupervisorError::ConfigRejected => {
+            ServiceError::Refused(UnsupportedReason::EngineConfigRejected)
+        }
+        crate::helper::WorkerSupervisorError::Cancelled => ServiceError::Cancelled,
+        _ => ServiceError::Unavailable,
+    }
+}
+
 fn endpoint(
     server: &yonik_import::ParsedServer,
 ) -> Result<(Option<IpAddr>, crate::TransportProtocol), ServiceError> {
+    let refused = ServiceError::Refused(UnsupportedReason::ServerEndpoint);
     let address = server.endpoint().host().parse().ok();
     if address.is_some_and(|ip| !crate::host::valid_proxy_ip(ip)) {
-        return Err(ServiceError::Unsupported);
+        return Err(refused);
     }
-    let protocol = crate::system_proxy_transport(server).ok_or(ServiceError::Unsupported)?;
+    let protocol = crate::system_proxy_transport(server).ok_or(refused)?;
     Ok((address, protocol))
 }
 
@@ -1187,12 +1225,21 @@ fn checked_route(route: &KernelRoute, owner: Ownership, table: u32) -> Result<u3
                 .map(|value| (value.kind, value.value.len()))
                 .collect::<Vec<_>>()
         );
-        return Err(ServiceError::Unsupported);
+        return Err(ServiceError::Refused(UnsupportedReason::ProxyRoute));
     }
     route
         .output_interface
         .map(|index| index.get())
-        .ok_or(ServiceError::Unsupported)
+        .ok_or(ServiceError::Refused(UnsupportedReason::ProxyRoute))
+}
+
+/// Отказ проверки маршрута к DNS-серверу — `dns_route`, к прокси — `proxy_route`.
+fn route_refusal(error: ServiceError, dns: bool) -> ServiceError {
+    if dns {
+        error.with_reason(UnsupportedReason::DnsRoute)
+    } else {
+        error
+    }
 }
 
 /// Прямой выход worker в физическую сеть для Direct-правил политики.
@@ -1529,6 +1576,18 @@ impl Backend {
         request: crate::helper::profile_intent::FullProfileRequest,
         cancel: &mut Cancellation,
     ) -> Result<GuardArtifact, ServiceError> {
+        session_journal::journaled(
+            session_journal::Operation::PrepareFull,
+            self.prepare_full_profile_inner(uid, request, cancel),
+        )
+        .await
+    }
+    async fn prepare_full_profile_inner(
+        &mut self,
+        uid: u32,
+        request: crate::helper::profile_intent::FullProfileRequest,
+        cancel: &mut Cancellation,
+    ) -> Result<GuardArtifact, ServiceError> {
         use yonik_engine::native_profile::{OwnedIngress, OwnedRuntimePlan};
         request.preflight(cancel)?;
         // Exact graph/image/scope guard до listen/check/worker. Тот же sealed
@@ -1702,7 +1761,8 @@ impl Backend {
             let (route, capture) = lookup_route_captured(query, cancel, DEADLINE)
                 .await
                 .map_err(unavailable)?;
-            checked_route(&route, owner, plan.routing_table())?;
+            checked_route(&route, owner, plan.routing_table())
+                .map_err(|error| route_refusal(error, true))?;
             routes.push(ProfileRoute {
                 dns: true,
                 endpoint: address,
@@ -1715,7 +1775,8 @@ impl Backend {
         prepared.revalidate(cancel).map_err(unavailable)?;
         let mut transports = Vec::with_capacity(routes.len());
         for captured in &routes {
-            let index = checked_route(&captured.route, owner, plan.routing_table())?;
+            let index = checked_route(&captured.route, owner, plan.routing_table())
+                .map_err(|error| route_refusal(error, captured.dns))?;
             transports.push(
                 crate::managed_network::firewall::BoundTransport::new(
                     captured.endpoint,
@@ -1871,20 +1932,35 @@ impl Backend {
         request: crate::helper::service::SystemBundleRequest,
         cancel: &mut Cancellation,
     ) -> Result<GuardArtifact, ServiceError> {
+        session_journal::journaled(
+            session_journal::Operation::PrepareBundle,
+            self.prepare_bundle_profile_inner(uid, request, cancel),
+        )
+        .await
+    }
+    async fn prepare_bundle_profile_inner(
+        &mut self,
+        uid: u32,
+        request: crate::helper::service::SystemBundleRequest,
+        cancel: &mut Cancellation,
+    ) -> Result<GuardArtifact, ServiceError> {
         if self.has_session() || self.worker_uncertain {
             return Err(ServiceError::Busy);
         }
+        // Правила для приложений требуют подтверждённого процесса-клиента.
+        let attribution = ServiceError::Refused(UnsupportedReason::AttributionUnavailable);
         self.ensure_peer_attestation(
-            Arc::clone(request.peer.as_ref().ok_or(ServiceError::Unsupported)?),
+            Arc::clone(request.peer.as_ref().ok_or(attribution)?),
             cancel,
         )
-        .await?;
+        .await
+        .map_err(|error| error.or_reason(UnsupportedReason::AttributionUnavailable))?;
         request
             .peer
             .as_ref()
-            .ok_or(ServiceError::Unsupported)?
+            .ok_or(attribution)?
             .verify_identity()
-            .map_err(|_| ServiceError::Unsupported)?;
+            .map_err(|_| attribution)?;
         let intent = request.intent;
         if intent.digest().map_err(|_| ServiceError::InvalidRequest)? != intent.intent_digest
             || !intent.requirements.system_tun
@@ -1971,7 +2047,11 @@ impl Backend {
     ) -> Result<GuardArtifact, ServiceError> {
         diagnostic_result(
             "prepare_system_profile",
-            self.prepare_profile_inner(uid, request, None, cancel).await,
+            session_journal::journaled(
+                session_journal::Operation::Prepare,
+                self.prepare_profile_inner(uid, request, None, cancel),
+            )
+            .await,
         )
     }
     async fn prepare_profile_inner(
@@ -1992,7 +2072,7 @@ impl Backend {
             request.fake_dns_domains.is_some() || (!attribution_required && bundle.is_none());
         // Без прямого выхода worker Direct по имени был бы молча сброшен nft.
         if !direct_egress_supported && policy.as_deref().is_some_and(has_named_direct) {
-            return Err(ServiceError::Unsupported);
+            return Err(ServiceError::Refused(UnsupportedReason::Policy));
         }
         let resolved_cidrs = request.fake_dns_domains.is_some()
             && request.fake_dns_policy_resolver.is_some()
@@ -2007,24 +2087,23 @@ impl Backend {
                 });
         if let Some(suffixes) = &request.fake_dns_domains {
             if attribution_required || bundle.is_some() {
-                return Err(ServiceError::Unsupported);
+                return Err(ServiceError::Refused(UnsupportedReason::Policy));
             }
             if let Some(policy) = policy.as_ref().filter(|_| !resolved_cidrs) {
                 yonik_engine::validate_scoped_fake_dns_policy(policy.policy(), suffixes)
-                    .map_err(|_| ServiceError::Unsupported)?;
+                    .map_err(|_| ServiceError::Refused(UnsupportedReason::Policy))?;
             }
             self.fake_dns.check_cold_start()?;
         }
         if attribution_required {
-            self.ensure_peer_attestation(
-                Arc::clone(request.peer.as_ref().ok_or(ServiceError::Unsupported)?),
-                cancel,
-            )
-            .await?;
-            let admission_uid = worker_uid().map_err(|_| ServiceError::Unsupported)?;
+            let refused = ServiceError::Refused(UnsupportedReason::AttributionUnavailable);
+            self.ensure_peer_attestation(Arc::clone(request.peer.as_ref().ok_or(refused)?), cancel)
+                .await
+                .map_err(|error| error.or_reason(UnsupportedReason::AttributionUnavailable))?;
+            let admission_uid = worker_uid().map_err(|_| refused)?;
             crate::attribution::preflight(true, request.peer.as_deref(), admission_uid)
                 .await
-                .map_err(|_| ServiceError::Unsupported)?;
+                .map_err(|_| refused)?;
         }
         let server = request
             .server
@@ -2065,13 +2144,15 @@ impl Backend {
         }
         .map_err(unavailable)?;
         let direct_egress = match &policy {
+            // Direct-правила, которые нельзя обслужить на этой сети, — свойство политики.
             Some(policy) if direct_egress_supported => direct_egress(
                 policy,
                 &baseline,
                 worker_uid,
                 plan.socket_mark(),
                 fake_dns_requested,
-            )?,
+            )
+            .map_err(|error| error.or_reason(UnsupportedReason::Policy))?,
             _ => DirectEgress::default(),
         };
         let fake_dns = match request.fake_dns_domains {
@@ -2093,13 +2174,16 @@ impl Backend {
                     policy.as_ref().filter(|_| resolved_cidrs).cloned(),
                     cancel,
                 )
-                .await?;
+                .await
+                .map_err(|error| error.or_reason(UnsupportedReason::ResolverLayout))?;
                 Some(Arc::new(prepared))
             }
             None => None,
         };
         let (plan, resolver_tls) = if let Some(fake_dns) = &fake_dns {
-            ResolvedTlsEgress::prepare(fake_dns, plan, &baseline, owner, cancel).await?
+            ResolvedTlsEgress::prepare(fake_dns, plan, &baseline, owner, cancel)
+                .await
+                .map_err(|error| error.or_reason(UnsupportedReason::ResolverTls))?
         } else {
             (plan, None)
         };
@@ -2116,7 +2200,7 @@ impl Backend {
                     .iter()
                     .any(|zone| zone.domain.matches(&name))
             }) {
-                return Err(ServiceError::Unsupported);
+                return Err(ServiceError::Refused(UnsupportedReason::Policy));
             }
             let saved = self
                 .private_dns_zones
@@ -2178,7 +2262,8 @@ impl Backend {
                 Err(_) => cancel.check().map_err(|_| ServiceError::Cancelled)?,
             }
         }
-        let (endpoint, route, route_capture) = selected.ok_or(ServiceError::Unsupported)?;
+        let (endpoint, route, route_capture) =
+            selected.ok_or(ServiceError::Refused(UnsupportedReason::ProxyRoute))?;
         let config = if let Some(policy) = policy.as_ref() {
             let probe =
                 TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).map_err(unavailable)?;
@@ -2274,12 +2359,13 @@ impl Backend {
                 let (route, capture) = lookup_route_captured(query, cancel, DEADLINE)
                     .await
                     .map_err(unavailable)?;
-                let index = checked_route(&route, owner, plan.routing_table())?;
+                let index = checked_route(&route, owner, plan.routing_table())
+                    .map_err(|error| route_refusal(error, true))?;
                 if expected_link.is_some_and(|expected| expected != index)
                     || fake_dns.uses_resolve1()
                         && !session_fake_dns::usable_resolver_link(&baseline, index)
                 {
-                    return Err(ServiceError::Unsupported);
+                    return Err(ServiceError::Refused(UnsupportedReason::DnsRoute));
                 }
                 routes.push(ProfileRoute {
                     dns: true,
@@ -2345,15 +2431,18 @@ impl Backend {
                 self.worker_uncertain = false;
             }
             cancel.check().map_err(|_| ServiceError::Cancelled)?;
-            if result.is_none() {
-                self.snapshot()?;
-                return Err(if self.worker_uncertain || !watch.is_open() {
-                    ServiceError::Unavailable
-                } else {
-                    stale()
-                });
-            }
-            return Err(ServiceError::Unsupported);
+            return Err(match result {
+                None => {
+                    self.snapshot()?;
+                    if self.worker_uncertain || !watch.is_open() {
+                        ServiceError::Unavailable
+                    } else {
+                        stale()
+                    }
+                }
+                Some(Err(error)) => worker_check_error(error),
+                Some(Ok(())) => ServiceError::Unavailable,
+            });
         }
         self.worker_uncertain = false;
         if let Some(bootstrap) = &bootstrap {
@@ -2450,6 +2539,21 @@ impl Backend {
     }
 
     pub(super) async fn apply_profile(
+        &mut self,
+        uid: u32,
+        artifact: Arc<SessionArtifact>,
+        stamp: NetworkStamp,
+        output: Option<crate::output_transport::ValidatedWriters>,
+        cancel: &mut Cancellation,
+    ) -> Result<ProtectionState, ServiceError> {
+        session_journal::journaled(
+            session_journal::Operation::Apply,
+            self.apply_profile_inner(uid, artifact, stamp, output, cancel),
+        )
+        .await
+    }
+
+    async fn apply_profile_inner(
         &mut self,
         uid: u32,
         artifact: Arc<SessionArtifact>,

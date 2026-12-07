@@ -496,5 +496,6 @@ mod tests;
 
 mod service;
 pub use service::{
-    ProtectionHost, ProtectionState, ServiceError, SystemProfileRequest, run_system_service,
+    ProtectionHost, ProtectionState, ServiceError, SystemProfileRequest, UnsupportedReason,
+    run_system_service,
 };

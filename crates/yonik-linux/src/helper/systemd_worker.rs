@@ -58,6 +58,8 @@ pub enum WorkerSupervisorError {
     NotEmpty,
     RecoveryRequired,
     UnitProofGap,
+    /// Worker подтвердил, что ядро прокси отвергло конфиг при проверке.
+    ConfigRejected,
 }
 impl std::fmt::Display for WorkerSupervisorError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -72,6 +74,7 @@ impl std::fmt::Display for WorkerSupervisorError {
             Self::NotEmpty => "Завершение worker не подтверждено",
             Self::UnitProofGap => "Не подтверждён unit/kernel proof worker",
             Self::RecoveryRequired => "Требуется восстановление worker",
+            Self::ConfigRejected => "Ядро прокси отвергло конфигурацию",
         })
     }
 }
@@ -1918,12 +1921,20 @@ fn send_ordinary_payload(
     // общего срока оркестратора, включая время активации службы.
     let ack = payload
         .send_output_before(stream, mode, output, deadline.into_std())
-        .map_err(|_| WorkerSupervisorError::Protocol)?;
+        .map_err(transfer_error)?;
     // Относительный тайм-аут сокета может округлить остаток срока вверх.
     if Instant::now() >= deadline {
         return Err(WorkerSupervisorError::Timeout);
     }
     Ok(ack)
+}
+
+/// Отказ ядра на конфиге сохраняется; прочие сбои канала остаются Protocol.
+pub(super) fn transfer_error(error: crate::worker::WorkerError) -> WorkerSupervisorError {
+    match error {
+        crate::worker::WorkerError::Rejected => WorkerSupervisorError::ConfigRejected,
+        _ => WorkerSupervisorError::Protocol,
+    }
 }
 
 async fn bounded<T>(
