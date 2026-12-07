@@ -5843,6 +5843,8 @@ async fn run(
                     match result {
                         Ok((session, result)) => {
                             actor.state.system_tun_available = session.as_ref().is_some_and(SystemSession::system_tun_available);
+                            // Без сессии Flight не дошёл до helper: Prepare не отправлялся.
+                            let reached_helper = session.is_some();
                             system_session = session;
                             if !stale {
                                 if let Some(request_id) = flight.request_id {
@@ -5854,7 +5856,7 @@ async fn run(
                                 actor.state.system_state = "Unknown";
                                 actor.state.status = "Unknown";
                             } else {
-                                if flight.connecting || (flight.mutating && result.is_err()) { system_active = !matches!(result, Err(ClientError::Unsupported(_) | ClientError::Denied | ClientError::InvalidRequest | ClientError::Busy)); }
+                                if flight.connecting || (flight.mutating && result.is_err()) { system_active = flight_may_be_active(flight.connecting, reached_helper, &result); }
                                 if flight.stopping {
                                     system_active = !matches!(result, Ok(SystemState::NoManagedPolicy | SystemState::VerifiedRules | SystemState::RecoveryRequired));
                                     system_stop = false;
@@ -5873,6 +5875,8 @@ async fn run(
                                     },
                                     Err(error) => {
                                         record_system(&mut actor.state, SystemState::Unknown);
+                                        // Состояние helper неизвестно, но это подключение сеть не меняло.
+                                        if flight.connecting && !reached_helper { actor.state.status = "Disconnected"; }
                                         actor.state.contextual_error(false, ContextFailure { error: DesktopError(system_error(error)), cause: helper_cause(error) });
                                         actor.state.helper_generation = Some(flight.generation);
                                         actor.state.error_contexts.set_generation(Slot::Error, helper_cause(error), Some(flight.generation));
@@ -8639,6 +8643,26 @@ mod helper_refusal_tests {
     }
 }
 
+/// Может ли после ошибки мутирующей операции остаться сессия helper. Отказы
+/// helper окончательны; подключение, не получившее клиента системной шины
+/// (helper не установлен или шина недоступна), ничего не отправляло.
+fn flight_may_be_active(
+    connecting: bool,
+    reached_helper: bool,
+    result: &std::result::Result<SystemState, ClientError>,
+) -> bool {
+    if connecting && !reached_helper {
+        return false;
+    }
+    !matches!(
+        result,
+        Err(ClientError::Unsupported(_)
+            | ClientError::Denied
+            | ClientError::InvalidRequest
+            | ClientError::Busy)
+    )
+}
+
 /// Одна ограниченная операция. Владение session возвращается даже после отмены RPC.
 pub(crate) enum Operation {
     FullProfile(Box<yonik_linux::helper::profile_intent::FullProfileRequest>),
@@ -8938,6 +8962,34 @@ mod policy_connect_tests {
 #[cfg(test)]
 mod system_recovery_tests {
     use super::*;
+
+    #[test]
+    fn подключение_без_клиента_шины_не_оставляет_сессию() {
+        for error in [
+            ClientError::Unavailable,
+            ClientError::Deadline,
+            ClientError::Cancelled,
+        ] {
+            assert!(!flight_may_be_active(true, false, &Err(error)));
+            // Клиент был: исход Prepare/Apply неизвестен, нужен Stop.
+            assert!(flight_may_be_active(true, true, &Err(error)));
+            // Stop без клиента не доказывает, что прежняя сессия снята.
+            assert!(flight_may_be_active(false, false, &Err(error)));
+        }
+        for refusal in [
+            ClientError::Unsupported(None),
+            ClientError::Denied,
+            ClientError::InvalidRequest,
+            ClientError::Busy,
+        ] {
+            assert!(!flight_may_be_active(true, true, &Err(refusal)));
+        }
+        assert!(flight_may_be_active(
+            true,
+            true,
+            &Ok(SystemState::TunnelStarting)
+        ));
+    }
 
     #[test]
     fn неопределённый_state_сохраняет_барьер_и_unlock() {
