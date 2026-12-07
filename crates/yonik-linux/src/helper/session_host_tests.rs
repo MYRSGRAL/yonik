@@ -789,31 +789,14 @@ fn worker_check_separates_engine_rejection_from_infrastructure() {
     }
 }
 
+// WireGuard сам по себе больше не отказ: решают маршруты к DNS и к ответам
+// (`session_bootstrap::tests`), а приватное имя отклоняется до любого DNS.
 #[tokio::test]
-async fn bootstrap_refuses_wireguard_and_private_names_before_any_dns() {
+async fn bootstrap_refuses_private_names_before_any_dns() {
     let owner = crate::managed_network::Ownership::new(1000, 77, 1, 1, 2).unwrap();
     let (_keep, mut cancel) = crate::Cancellation::new();
     let private = std::collections::BTreeSet::new();
     let topology = egress_topology(false);
-    assert!(
-        topology
-            .links
-            .iter()
-            .any(|link| link.kind.as_deref() == Some(b"wireguard"))
-    );
-    let result = super::BootstrapAddress::resolve(
-        &"proxy.example".parse().unwrap(),
-        &private,
-        &topology,
-        owner,
-        987,
-        &mut cancel,
-    )
-    .await;
-    assert_eq!(
-        result.err(),
-        Some(ServiceError::Refused(UnsupportedReason::VpnConflict))
-    );
     let result = super::BootstrapAddress::resolve(
         &"proxy.local".parse().unwrap(),
         &private,

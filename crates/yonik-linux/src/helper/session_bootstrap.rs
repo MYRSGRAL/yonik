@@ -2,7 +2,7 @@
 use super::{DEADLINE, checked_route, diagnostic_result, stale, unavailable};
 use crate::host::valid_proxy_ip;
 use crate::{
-    Cancellation, KernelRoute, LinuxTopology, RouteQuery, TransportProtocol,
+    Cancellation, KernelRoute, LinuxLink, LinuxTopology, RouteQuery, TransportProtocol,
     attribution::broker::kernel::{Listener, tcp_server_socket},
     helper::{
         ServiceError, UnsupportedReason, memory::ByteBudget, resolver_stub::CaptureCredits,
@@ -67,14 +67,9 @@ impl BootstrapAddress {
         if !permits_name(name, private) {
             return Err(ServiceError::Refused(UnsupportedReason::ServerEndpoint));
         }
-        // Ответ DNS при WireGuard мог бы прийти через туннель другого VPN.
-        if baseline
-            .links
-            .iter()
-            .any(|link| link.kind.as_deref() == Some(b"wireguard"))
-        {
-            return Err(ServiceError::Refused(UnsupportedReason::VpnConflict));
-        }
+        // При WireGuard ответ не должен прийти через туннель другого VPN:
+        // маршрут к DNS-серверу проверяет BoundRoute, маршрут к каждому
+        // ответу — Prepare (`answer_route`).
         Self::resolve_with_host_dns(name, baseline, owner, table, cancel).await
     }
 
@@ -104,6 +99,7 @@ impl BootstrapAddress {
                             // выбирает upstream: запрос идёт по lo без метки и
                             // без проверки uplink. Ответы по-прежнему проходят
                             // valid_proxy_ip и проверку маршрута в Prepare.
+                            require_observable_dns_path(baseline)?;
                             lookup(name, peer, plain, None, cancel).await?
                         } else {
                             if !valid_proxy_ip(address) || is_reserved_fake(address) {
@@ -114,6 +110,7 @@ impl BootstrapAddress {
                         }
                     }
                     ResolverSource::Resolved(_, snapshot) => {
+                        require_observable_dns_path(baseline)?;
                         let daemon = snapshot.daemon.as_ref().ok_or(layout)?;
                         (lookup_resolved(name, owner.namespace(), daemon, cancel).await?, Vec::new())
                     }
@@ -164,6 +161,52 @@ impl BootstrapAddress {
 
 fn fresh(valid_until: Instant, boot_valid_until: Duration, now: Instant, boot: Duration) -> bool {
     now < valid_until && boot < boot_valid_until
+}
+
+fn is_wireguard(link: &LinuxLink) -> bool {
+    link.kind.as_deref() == Some(b"wireguard")
+}
+
+fn is_wireguard_link(baseline: &LinuxTopology, index: u32) -> bool {
+    baseline
+        .links
+        .iter()
+        .any(|link| link.index == index && is_wireguard(link))
+}
+
+/// Резолвер, который сам выбирает upstream (systemd-resolved, локальный
+/// демон), может переслать запрос через туннель WireGuard, и helper этого не
+/// видит. Поэтому при WireGuard имя подтверждает только сервер из
+/// `resolv.conf`, маршрут к которому проверен.
+fn require_observable_dns_path(baseline: &LinuxTopology) -> Result<(), ServiceError> {
+    if baseline.links.iter().any(is_wireguard) {
+        Err(ServiceError::Refused(UnsupportedReason::VpnConflict))
+    } else {
+        Ok(())
+    }
+}
+
+/// Линк маршрута к DNS-серверу: запрос привязывается к физическому uplink,
+/// маршрут через WireGuard — конфликт с другим VPN.
+fn resolver_link(baseline: &LinuxTopology, index: u32) -> Result<NonZeroU32, ServiceError> {
+    let refused = ServiceError::Refused(UnsupportedReason::DnsRoute);
+    if is_wireguard_link(baseline, index) {
+        return Err(ServiceError::Refused(UnsupportedReason::VpnConflict));
+    }
+    if !super::session_fake_dns::usable_resolver_link(baseline, index) {
+        return Err(refused);
+    }
+    NonZeroU32::new(index).ok_or(refused)
+}
+
+/// Адрес прокси из DNS не уходит в туннель WireGuard: иначе имя, проверенное
+/// через физическую сеть, вело бы в сеть другого VPN.
+pub(super) fn answer_route(baseline: &LinuxTopology, index: u32) -> Result<(), ServiceError> {
+    if is_wireguard_link(baseline, index) {
+        Err(ServiceError::Refused(UnsupportedReason::VpnConflict))
+    } else {
+        Ok(())
+    }
 }
 
 fn permits_name(name: &DomainName, private: &BTreeSet<String>) -> bool {
@@ -312,13 +355,9 @@ impl BoundRoute {
         let (kernel, capture) = reread_changed_route(query, cancel, DEADLINE)
             .await
             .map_err(unavailable)?;
-        let refused = ServiceError::Refused(UnsupportedReason::DnsRoute);
         let index = checked_route(&kernel, owner, table)
             .map_err(|error| error.with_reason(UnsupportedReason::DnsRoute))?;
-        if !super::session_fake_dns::usable_resolver_link(baseline, index) {
-            return Err(refused);
-        }
-        let index = NonZeroU32::new(index).ok_or(refused)?;
+        let index = resolver_link(baseline, index)?;
         Ok(Self {
             kernel,
             capture,
@@ -523,6 +562,76 @@ mod tests {
         for name in ["proxy.example", "a.notcorp.example"] {
             assert!(permits_name(&name.parse().unwrap(), &private));
         }
+    }
+
+    const UPLINK: u32 = 2;
+    const WIREGUARD: u32 = 4;
+    const MODEM: u32 = 5;
+
+    fn host_links(with_wireguard: bool) -> LinuxTopology {
+        use super::super::{ARPHRD_ETHER, IFF_UP};
+        const ARPHRD_NONE: u16 = 0xfffe;
+        let link = |index: u32, name: &str, link_type: u16, kind: Option<&[u8]>| crate::LinuxLink {
+            index,
+            link_type,
+            flags: IFF_UP,
+            name: name.as_bytes().to_vec(),
+            alias: None,
+            mtu: Some(1500),
+            master: None,
+            parent: None,
+            kind: kind.map(Vec::from),
+            operational_state: Some(6),
+            unknown: vec![],
+        };
+        let mut links = vec![
+            link(UPLINK, "wlan0", ARPHRD_ETHER, None),
+            link(MODEM, "wwan0", ARPHRD_NONE, None),
+        ];
+        if with_wireguard {
+            links.push(link(WIREGUARD, "wg0", ARPHRD_NONE, Some(b"wireguard")));
+        }
+        LinuxTopology {
+            namespace: crate::NetworkNamespace {
+                device: 1,
+                inode: 2,
+            },
+            links,
+            addresses: vec![],
+            routes: vec![],
+            rules: vec![],
+            nexthops: vec![],
+        }
+    }
+
+    #[test]
+    fn wireguard_without_route_through_it_keeps_bootstrap_available() {
+        let topology = host_links(true);
+        // DNS-сервер и ответ за физическим uplink: WireGuard не мешает.
+        assert_eq!(
+            resolver_link(&topology, UPLINK).map(NonZeroU32::get),
+            Ok(UPLINK)
+        );
+        assert_eq!(answer_route(&topology, UPLINK), Ok(()));
+        // Ответ через модем — не другой VPN, решает обычная проверка маршрута.
+        assert_eq!(answer_route(&topology, MODEM), Ok(()));
+        // Без WireGuard прежние источники DNS не ограничены.
+        assert_eq!(require_observable_dns_path(&host_links(false)), Ok(()));
+    }
+
+    #[test]
+    fn route_through_wireguard_is_a_vpn_conflict() {
+        let topology = host_links(true);
+        let conflict = ServiceError::Refused(UnsupportedReason::VpnConflict);
+        assert_eq!(resolver_link(&topology, WIREGUARD), Err(conflict));
+        assert_eq!(answer_route(&topology, WIREGUARD), Err(conflict));
+        // resolved и loopback-демон сами выбирают upstream: путь не виден.
+        assert_eq!(require_observable_dns_path(&topology), Err(conflict));
+        // Не-Ethernet линк без WireGuard по-прежнему неверный маршрут DNS.
+        assert_eq!(
+            resolver_link(&topology, MODEM).map(NonZeroU32::get),
+            Err(ServiceError::Refused(UnsupportedReason::DnsRoute))
+        );
     }
 
     #[test]

@@ -2236,6 +2236,7 @@ impl Backend {
         let port = NonZeroU16::new(port).ok_or(ServiceError::Unavailable)?;
         let tun = plan.compiler_tun().map_err(unavailable)?;
         let mut selected = None;
+        let mut no_route = ServiceError::Refused(UnsupportedReason::ProxyRoute);
         let candidates = endpoint
             .into_iter()
             .chain(bootstrap.iter().flat_map(BootstrapAddress::addresses));
@@ -2250,7 +2251,10 @@ impl Backend {
                 .await
                 .map_err(unavailable)
                 .and_then(|(route, capture)| {
-                    checked_route(&route, owner, plan.routing_table())?;
+                    let index = checked_route(&route, owner, plan.routing_table())?;
+                    if bootstrap.is_some() {
+                        session_bootstrap::answer_route(&baseline, index)?;
+                    }
                     Ok((address, route, capture))
                 });
             match route {
@@ -2259,11 +2263,16 @@ impl Backend {
                     break;
                 }
                 Err(error) if bootstrap.is_none() => return Err(error),
-                Err(_) => cancel.check().map_err(|_| ServiceError::Cancelled)?,
+                Err(error) => {
+                    // Причина «другой VPN» точнее общего отказа маршрута.
+                    if error == ServiceError::Refused(UnsupportedReason::VpnConflict) {
+                        no_route = error;
+                    }
+                    cancel.check().map_err(|_| ServiceError::Cancelled)?
+                }
             }
         }
-        let (endpoint, route, route_capture) =
-            selected.ok_or(ServiceError::Refused(UnsupportedReason::ProxyRoute))?;
+        let (endpoint, route, route_capture) = selected.ok_or(no_route)?;
         let config = if let Some(policy) = policy.as_ref() {
             let probe =
                 TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).map_err(unavailable)?;
