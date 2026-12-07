@@ -220,7 +220,8 @@ def script(url: str, width: int, height: int) -> list[dict[str, object]]:
         expect={"profileSelect_1": {"highlighted": True}},
         capture="selected-server.png",
     )
-    # Новая установка: «По правилам» с RU Direct и исключениями. Строка режима
+    # Новая установка: «По правилам» с RU Direct и исключениями; черновик
+    # записан при первом запуске (ревизия 1). Строка режима
     # на главном экране ведёт в раздел; режим и исключения меняются одной
     # командой, «Свои правила» свёрнуты и не удаляются в «Всё через VPN».
     rules_chip = {"text": {"contains": "По правилам · РФ напрямую"}}
@@ -250,7 +251,7 @@ def script(url: str, width: int, height: int) -> list[dict[str, object]]:
     )
     click(
         "routingAdvancedToggle",
-        when={"routing_mode": "all", "routing_revision": 1},
+        when={"routing_mode": "all", "routing_revision": 2},
         expect={
             "routingModeAll": {"highlighted": True},
             "routingModeDescription": {
@@ -269,17 +270,17 @@ def script(url: str, width: int, height: int) -> list[dict[str, object]]:
     )
     click(
         "routingModeRules",
-        when={"routing_lan_direct": False, "routing_revision": 2},
+        when={"routing_lan_direct": False, "routing_revision": 3},
         expect={"routingLanDirect": {"checked": False}},
     )
     click(
         "routingRuDirect",
-        when={"routing_mode": "rules", "routing_revision": 3},
+        when={"routing_mode": "rules", "routing_revision": 4},
         expect={"routingModeDescription": rules_ru},
     )
     click(
         "routingRuDirect",
-        when={"routing_ru_direct": False, "routing_revision": 4},
+        when={"routing_ru_direct": False, "routing_revision": 5},
         expect={
             "routingRuDirect": {"checked": False},
             "routingModeDescription": {
@@ -292,7 +293,7 @@ def script(url: str, width: int, height: int) -> list[dict[str, object]]:
     # правилам, удаление правила снимает запрет.
     click(
         "routingEditorTab",
-        when={"routing_ru_direct": True, "routing_revision": 5},
+        when={"routing_ru_direct": True, "routing_revision": 6},
         expect={"routingAdvancedModeBanner": {"visible": False}},
     )
     steps.append(ui("text", "routingExecutable", value="/usr/bin/fixture-app"))
@@ -322,7 +323,7 @@ def script(url: str, width: int, height: int) -> list[dict[str, object]]:
         },
     )
     navigate(
-        0, when={"connect_blocker": None, "can_connect": True, "routing_revision": 7}
+        0, when={"connect_blocker": None, "can_connect": True, "routing_revision": 8}
     )
     check({"mainConnectBlockerAction": {"visible": False}})
     click(

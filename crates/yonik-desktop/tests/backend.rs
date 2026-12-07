@@ -88,15 +88,16 @@ fn stop_acknowledges_queued_routing_mutation_and_allows_retry() {
                 .expect("ограниченное ожидание");
         }
     });
+    // Новая установка сохраняет черновик при первом запуске (ревизия 1).
     app.wait(|v| v["ready"] == true);
-    app.send(json!({"command":"routing_default", "expected_revision":0, "request_id":77, "action":"block"}));
+    app.send(json!({"command":"routing_default", "expected_revision":1, "request_id":77, "action":"block"}));
     app.send(json!({"command":"stop"}));
     let (lock, condition) = &*gate;
     *lock.lock().expect("release") = true;
     condition.notify_all();
     let cancelled = app.wait(|v| v["routing_ack"]["request_id"] == 77);
     assert_eq!(cancelled["routing_ack"]["error"], "cancelled");
-    app.send(json!({"command":"routing_default", "expected_revision":0, "request_id":78, "action":"block"}));
+    app.send(json!({"command":"routing_default", "expected_revision":1, "request_id":78, "action":"block"}));
     let saved = app.wait(|v| v["routing_ack"]["request_id"] == 78);
     assert!(saved["routing_ack"]["error"].is_null());
     app.close();
@@ -304,6 +305,11 @@ fn connect_blocker_names_the_reason_and_guards_connect_dispatch() {
     assert_eq!(initial["routing_local_vpn_direct"], true);
     assert_eq!(initial["routing"]["ru_direct"]["enabled"], true);
     assert!(initial["active_routing_revision"].is_null());
+    // Черновик новой установки записан при первом запуске без полей выбора:
+    // следующий запуск с подпиской не примет её за обновление.
+    assert_eq!(initial["routing_revision"], 1);
+    assert!(initial["routing"].get("mode").is_none());
+    assert!(initial["routing"].get("lan_direct").is_none());
     app.send(json!({"command":"add_source","name":"Источник","url":url,"local_exception":true,"route":"direct"}));
     app.wait(|v| v["source_id"].is_i64());
     app.send(json!({"command":"refresh"}));
@@ -315,7 +321,7 @@ fn connect_blocker_names_the_reason_and_guards_connect_dispatch() {
     // исключениями: причина видна в снимке, а connect отклоняется с тем же
     // ключом до обращения к helper.
     app.send(
-        json!({"command":"edit_routing","expected_revision":0,"request_id":1,
+        json!({"command":"edit_routing","expected_revision":1,"request_id":1,
         "create":true,"confirm_broad":false,"rule":{"id":1,"enabled":true,
         "executables":["/usr/bin/fixture-app"],"domains":[],"destinations":[],"action":"direct"}}),
     );
@@ -337,14 +343,17 @@ fn connect_blocker_names_the_reason_and_guards_connect_dispatch() {
     );
     let stale = app.wait(|v| v["routing_ack"]["request_id"] == 2);
     assert_eq!(stale["routing_ack"]["error"], "routing_stale");
-    assert_eq!(stale["routing_lan_direct"], true);
+    // Без явного выбора LAN с правилом по программе выключена (ADR-014):
+    // причину держат сети других VPN.
+    assert_eq!(stale["routing_lan_direct"], false);
+    assert_eq!(stale["routing_local_vpn_direct"], true);
     app.send(
         json!({"command":"routing_simple","mode":"rules","lan":false,"ru_direct":true,
-        "local_vpn":false,"expected_revision":1,"request_id":3}),
+        "local_vpn":false,"expected_revision":2,"request_id":3}),
     );
     let fixed = app.wait(|v| v["routing_ack"]["request_id"] == 3);
     assert!(fixed["routing_ack"]["error"].is_null());
-    assert_eq!(fixed["routing_revision"], 2);
+    assert_eq!(fixed["routing_revision"], 3);
     assert_eq!(fixed["routing_lan_direct"], false);
     assert_eq!(fixed["routing_local_vpn_direct"], false);
     assert_eq!(fixed["routing"]["rules"].as_array().map(Vec::len), Some(1));
@@ -2051,7 +2060,8 @@ fn local_text_partial_approval_reopen_and_network_controls_fail_closed() {
     app.send(json!({"command":"routing_default", "request_id":88, "expected_revision":0, "action":"direct"}));
     let busy = app.wait(|v| v["routing_ack"]["request_id"] == 88);
     assert_eq!(busy["routing_ack"]["error"], "busy");
-    assert_eq!(busy["routing_revision"], 0);
+    // Черновик новой установки записан при первом запуске.
+    assert_eq!(busy["routing_revision"], 1);
     assert_eq!(busy["maintenance_available"], true);
     app.send(json!({"command":"approve_refresh"}));
     let saved = app.wait(|v| v["pending"].is_null() && v["total"] == 1);

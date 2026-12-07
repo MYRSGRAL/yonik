@@ -2064,6 +2064,70 @@ impl Actor {
         Ok(())
     }
 
+    /// Черновик маршрутизации при запуске (ADR-014, ADR-017).
+    ///
+    /// Без строки черновика новая установка получает значения ADR-014 и сразу
+    /// их сохраняет: иначе следующий запуск, когда появятся подписки, принял
+    /// бы её за обновление. Установка прежней версии (есть файл настроек или
+    /// источники) держит в памяти прежний черновик по умолчанию и ничего не
+    /// пишет: обновление не включает RU Direct и исключения сетей VPN без
+    /// согласия и не мешает откату.
+    async fn restore_routing(&mut self, preferences_found: bool) {
+        const STORAGE_TIMEOUT: Duration = Duration::from_secs(5);
+        let stored =
+            tokio::time::timeout(STORAGE_TIMEOUT, self.routing_repository().routing_draft())
+                .await
+                .unwrap_or(Err(yonik_linux::RepositoryError::Storage));
+        let draft = match stored {
+            Ok(None) => {
+                // Ошибка чтения источников — тоже признак прежней установки:
+                // молча менять маршрутизацию хуже, чем не включить умолчания.
+                let existing = preferences_found
+                    || !matches!(
+                        tokio::time::timeout(STORAGE_TIMEOUT, self.routing_repository().list_ids()).await,
+                        Ok(Ok(ids)) if ids.is_empty()
+                    );
+                if existing {
+                    crate::editor::Draft::default()
+                } else {
+                    let draft = crate::editor::Draft::new_install(presets::BUILTIN_SNAPSHOT);
+                    // Сбой записи оставляет черновик в памяти: его сохранит
+                    // первое изменение маршрутизации.
+                    if let Ok(Ok(revision)) = tokio::time::timeout(
+                        STORAGE_TIMEOUT,
+                        self.routing_repository()
+                            .save_routing_draft(0, draft.json().into_bytes()),
+                    )
+                    .await
+                    {
+                        self.routing_revision = Some(revision);
+                    }
+                    draft
+                }
+            }
+            Ok(Some((revision, raw))) => match std::str::from_utf8(&raw)
+                .ok()
+                .and_then(|s| crate::editor::Draft::parse(s).ok())
+            {
+                Some(draft) => {
+                    self.routing_revision = Some(revision);
+                    draft
+                }
+                None => return self.routing_storage_failed(),
+            },
+            Err(_) => return self.routing_storage_failed(),
+        };
+        self.state.routing = draft;
+        self.state.routing_preset = None;
+        self.refresh_routing_preset();
+    }
+    fn routing_storage_failed(&mut self) {
+        self.routing_revision = None;
+        self.state
+            .error_contexts
+            .clear(crate::diagnostics::context::Slot::Error);
+        self.state.error = Some("routing_storage");
+    }
     /// Разрешает политику с пресетом один раз на черновик, а не на каждый
     /// emit. Замена `routing` сбрасывает кеш. Неудача повторяется не чаще
     /// `PRESET_RETRY`: временно недоступный пресет не блокирует System до
@@ -4423,6 +4487,7 @@ async fn run(
     };
     config.startup_observer.emit(StartupPhase::Preferences);
     let (preferences_store, preferences, warning) = Store::open(&config.data_dir);
+    let preferences_found = preferences_store.found_on_open();
     state.language = preferences.language.clone();
     state.subscription_interval_seconds = preferences.subscription_interval_seconds;
     state.subscription_background = preferences.subscription_background;
@@ -4474,48 +4539,7 @@ async fn run(
     if let Some(controller) = &actor.presets {
         actor.state.presets = controller.status();
     }
-    match tokio::time::timeout(
-        Duration::from_secs(5),
-        actor.routing_repository().routing_draft(),
-    )
-    .await
-    .unwrap_or(Err(yonik_linux::RepositoryError::Storage))
-    {
-        // Черновика ещё нет: значения новой установки (ADR-014). Он
-        // записывается первым изменением маршрутизации.
-        Ok(None) => {
-            actor.state.routing = crate::editor::Draft::new_install(presets::BUILTIN_SNAPSHOT);
-            actor.state.routing_preset = None;
-            actor.refresh_routing_preset();
-        }
-        Ok(Some((revision, raw))) => match std::str::from_utf8(&raw)
-            .ok()
-            .and_then(|s| crate::editor::Draft::parse(s).ok())
-        {
-            Some(draft) => {
-                actor.state.routing = draft;
-                actor.state.routing_preset = None;
-                actor.routing_revision = Some(revision);
-                actor.refresh_routing_preset();
-            }
-            None => {
-                actor.routing_revision = None;
-                actor
-                    .state
-                    .error_contexts
-                    .clear(crate::diagnostics::context::Slot::Error);
-                actor.state.error = Some("routing_storage");
-            }
-        },
-        Err(_) => {
-            actor.routing_revision = None;
-            actor
-                .state
-                .error_contexts
-                .clear(crate::diagnostics::context::Slot::Error);
-            actor.state.error = Some("routing_storage");
-        }
-    }
+    actor.restore_routing(preferences_found).await;
     actor.state.startup.custody = config.startup_custody.take();
     actor.state.startup.xdg_root = config.startup_xdg_root.clone();
     actor.state.startup.owner = tokio::time::timeout(
@@ -6432,6 +6456,91 @@ mod routing_regressions {
         crate::editor::Draft::parse(std::str::from_utf8(&raw).expect("UTF-8")).expect("черновик")
     }
     #[tokio::test]
+    async fn обновление_без_черновика_сохраняет_прежнюю_маршрутизацию() {
+        use crate::editor::RoutingMode;
+        let (mut actor, lock, path) = fixture().await;
+        let previous = |actor: &Actor| {
+            let routing = &actor.state.routing;
+            assert_eq!(routing.effective_mode(), RoutingMode::All);
+            assert!(!routing.ru_direct_enabled() && !routing.local_vpn_direct);
+            assert_eq!(
+                routing_exclusions(routing),
+                yonik_linux::system_client::LocalExclusions {
+                    lan: true,
+                    local_vpn: false
+                }
+            );
+            // Черновик не записывается: откат читает БД как прежде.
+            assert_eq!(actor.routing_revision, Some(0));
+        };
+        // Настройки v3 прежней версии без строки routing_draft.
+        actor.restore_routing(true).await;
+        previous(&actor);
+        assert!(
+            actor
+                .routing_repository()
+                .routing_draft()
+                .await
+                .expect("хранилище")
+                .is_none()
+        );
+        // Подписка без файла настроек — тоже установка прежней версии.
+        actor
+            .routing_repository()
+            .create_source(b"fixture".to_vec())
+            .await
+            .expect("источник");
+        actor.state.routing = crate::editor::Draft::new_install(presets::BUILTIN_SNAPSHOT);
+        actor.restore_routing(false).await;
+        previous(&actor);
+        assert!(
+            actor
+                .routing_repository()
+                .routing_draft()
+                .await
+                .expect("хранилище")
+                .is_none()
+        );
+        drop(actor);
+        drop(lock);
+        std::fs::remove_dir_all(path).expect("fixture");
+    }
+    #[tokio::test]
+    async fn новая_установка_сохраняет_умолчания_при_первом_запуске() {
+        use crate::editor::RoutingMode;
+        let (mut actor, lock, path) = fixture().await;
+        let defaults = |actor: &Actor| {
+            let routing = &actor.state.routing;
+            assert_eq!(routing.effective_mode(), RoutingMode::Rules);
+            assert!(routing.effective_lan() && routing.local_vpn_direct);
+            assert_eq!(
+                routing.active_preset().map(|r| r.snapshot.as_str()),
+                Some(presets::BUILTIN_SNAPSHOT)
+            );
+        };
+        actor.restore_routing(false).await;
+        defaults(&actor);
+        assert_eq!(actor.routing_revision, Some(1));
+        let stored = stored_draft(&actor).await;
+        assert_eq!(stored.json(), actor.state.routing.json());
+        assert!(stored.mode.is_none() && stored.lan_direct.is_none());
+        // Следующий запуск после добавления подписки не принимает установку
+        // за обновление: умолчания уже сохранены.
+        actor
+            .routing_repository()
+            .create_source(b"fixture".to_vec())
+            .await
+            .expect("источник");
+        actor.state.routing = crate::editor::Draft::default();
+        actor.routing_revision = Some(0);
+        actor.restore_routing(true).await;
+        defaults(&actor);
+        assert_eq!(actor.routing_revision, Some(1));
+        drop(actor);
+        drop(lock);
+        std::fs::remove_dir_all(path).expect("fixture");
+    }
+    #[tokio::test]
     async fn routing_simple_сохраняет_выбор_одной_ревизией_и_проверяет_cas() {
         use crate::editor::RoutingMode;
         let (mut actor, lock, path) = fixture().await;
@@ -6792,7 +6901,12 @@ mod routing_regressions {
         assert_eq!(actor.state.routing.rules.len(), 1);
         // Правило по программе поддерживается (атрибуцию проверяет helper), но
         // helper не совмещает атрибуцию с исключениями LAN и других VPN.
+        // Черновик прежней версии без выбора LAN подключается как раньше:
+        // LAN по умолчанию для него выключена.
         actor.state.routing = rule(1, serde_json::json!({"executables": ["/fixture/app"]}));
+        assert_eq!(actor.state.routing.lan_direct, None);
+        check(&mut actor, None);
+        actor.state.routing.lan_direct = Some(true);
         check(&mut actor, Some(ConnectBlocker::RoutingExclusionsAppRules));
         assert_eq!(
             serde_json::to_value(actor.state.connect_blocker).expect("dto"),

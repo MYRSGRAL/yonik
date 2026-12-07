@@ -154,7 +154,10 @@ Russian list are kept but do not apply until you switch back to Rule-based.
 **Local network direct** (router, printers, NAS) and **Other VPN networks
 direct** (WireGuard or OpenVPN started before connecting) apply in both modes;
 DNS queries to local devices still go through the VPN. A new installation starts
-with Rule-based and all three exceptions on. Custom rules, “Other traffic”, a
+with Rule-based and all three exceptions on. After an upgrade from the previous
+version, if you never changed routing, the previous behaviour stays: Everything
+through VPN with the local network direct, without the Russian list or other VPN
+networks. Custom rules, “Other traffic”, a
 custom Russian list and the route check live in the collapsed **Custom rules**
 block. Per-application rules can’t be combined with the local network and other
 VPN exceptions yet: turn one of them off. Changes apply when connecting; while a
@@ -164,8 +167,9 @@ application rule together with the exceptions), the section names the reason and
 the current connection keeps running. A full Xray profile sets its own routing.
 
 Do not roll back to the previous version after installing this one: if you
-changed the mode or exceptions, the previous version cannot read the routing
-draft.
+changed the mode, the Russian sites switch or the exceptions, the previous
+version cannot read the routing draft. It then cannot connect to subscription
+servers or change routing until you reinstall this version.
 
 The routing draft supports destination `tcp`/`udp` and ports 1–65535
 (for example `443,8000-8080`, up to 16 ranges per rule). These are destination

@@ -112,6 +112,7 @@ pub(crate) struct Store {
     path: PathBuf,
     original: Option<Vec<u8>>,
     blocked: bool,
+    found_on_open: bool,
     pub(crate) sync_directory: fn(&Path) -> std::io::Result<()>,
 }
 impl Store {
@@ -121,6 +122,7 @@ impl Store {
             path,
             original: None,
             blocked: false,
+            found_on_open: false,
             sync_directory: |path| File::open(path)?.sync_all(),
         };
         let settings = match store.read() {
@@ -139,8 +141,14 @@ impl Store {
             Err(_) => None,
         };
         store.blocked = settings.is_none();
+        store.found_on_open = store.original.is_some() || store.blocked;
         let warning = store.blocked;
         (store, settings.unwrap_or_default(), warning)
+    }
+    /// Был ли файл настроек при открытии: признак установки прежней версии.
+    /// Нечитаемый или отвергнутый файл тоже считается найденным.
+    pub(crate) fn found_on_open(&self) -> bool {
+        self.found_on_open
     }
     pub(crate) fn directory(&self) -> &Path {
         self.path.parent().expect("каталог настроек")
@@ -459,10 +467,14 @@ mod tests {
         fs::create_dir(&dir).expect("fixture");
         let (mut store, mut p, warning) = Store::open(&dir);
         assert!(!warning);
+        // Признак прежней установки — файл до открытия, а не после записи.
+        assert!(!store.found_on_open());
         p.language = "en".into();
         p.engine = "sing-box".into();
         store.save(&p).expect("сохранение");
+        assert!(!store.found_on_open());
         let original = fs::read(&store.path).expect("исходник");
+        assert!(Store::open(&dir).0.found_on_open());
         assert_eq!(Store::open(&dir).1.engine, "sing-box");
         assert_eq!(fs::read(&store.path).expect("после чтения"), original);
         assert_eq!(Store::open(&dir).1.language, "en");
@@ -479,6 +491,7 @@ mod tests {
             fs::write(&store.path, raw).expect("fixture");
             let (mut broken, _, warning) = Store::open(&dir);
             assert!(warning);
+            assert!(broken.found_on_open());
             assert!(broken.save(&p).is_err());
             assert_eq!(fs::read(&store.path).expect("исходник"), raw);
         }
