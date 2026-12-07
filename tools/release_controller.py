@@ -462,11 +462,23 @@ class LocalRunner:
 
 
 def build_env(task: Path, commit: str) -> dict[str, str]:
+    # cc-rs подмешивает C/C++ флаги окружения в объекты CXX-Qt: makepkg-флаги
+    # с -flto дают slim LTO-объекты, которые rustc не линкует.
     env = {
         key: value
         for key, value in os.environ.items()
         if not key.startswith(("CARGO_", "RUST", "GO", "GIT_", "YONIK_"))
-        and key not in ("RUSTFLAGS", "RUSTDOCFLAGS", "LD_PRELOAD", "LD_LIBRARY_PATH")
+        and key
+        not in (
+            "RUSTFLAGS",
+            "RUSTDOCFLAGS",
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+            "CFLAGS",
+            "CXXFLAGS",
+            "CPPFLAGS",
+            "LDFLAGS",
+        )
     }
     env.update(
         PATH=str(RUST_BIN) + os.pathsep + env.get("PATH", os.defpath),
