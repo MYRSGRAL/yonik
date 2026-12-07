@@ -1,6 +1,26 @@
 use super::*;
 
 #[test]
+fn check_verdict_separates_config_rejection_from_signal_termination() {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::ExitStatus;
+    assert_eq!(check_verdict(ExitStatus::from_raw(0)), Ok(()));
+    // wait-status: код выхода в старшем байте.
+    assert_eq!(
+        check_verdict(ExitStatus::from_raw(1 << 8)),
+        Err(WorkerError::Rejected)
+    );
+    // SIGKILL (OOM/остановка cgroup), SIGTERM, SIGSYS (seccomp) на Linux.
+    for signal in [9, 15, 31] {
+        assert_eq!(
+            check_verdict(ExitStatus::from_raw(signal)),
+            Err(WorkerError::Check),
+            "signal {signal}"
+        );
+    }
+}
+
+#[test]
 fn rejection_ack_is_distinct_from_checked_and_accepted() {
     use std::io::Read;
     let statuses = [ACK_CHECKED, ACK_ACCEPTED, ACK_REJECTED];

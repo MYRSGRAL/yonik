@@ -1215,20 +1215,21 @@ async fn check_assets(
         let mut check =
             tokio::process::Command::from(configured_assets(binary, config, true, assets)?);
         check.kill_on_drop(true);
-        // Ненулевой код самой проверки — отказ на конфиге, а не сбой запуска.
-        if !check
-            .status()
-            .await
-            .map_err(|_| WorkerError::Check)?
-            .success()
-        {
-            return Err(WorkerError::Rejected);
-        }
-        Ok(())
+        check_verdict(check.status().await.map_err(|_| WorkerError::Check)?)
     };
     tokio::time::timeout(CONFIG_CHECK_TIMEOUT, operation)
         .await
         .map_err(|_| WorkerError::Timeout)?
+}
+/// Только обычный выход с ненулевым кодом — отказ ядра на конфиге. Завершение
+/// сигналом (OOM-kill по MemoryMax, SIGSYS sandbox, SIGKILL при остановке
+/// cgroup) — сбой инфраструктуры, а не несовместимость профиля.
+fn check_verdict(status: std::process::ExitStatus) -> Result<(), WorkerError> {
+    match status.code() {
+        Some(0) => Ok(()),
+        Some(_) => Err(WorkerError::Rejected),
+        None => Err(WorkerError::Check),
+    }
 }
 const ACK_CHECKED: u8 = 1;
 const ACK_ACCEPTED: u8 = 2;
