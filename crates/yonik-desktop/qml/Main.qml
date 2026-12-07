@@ -475,6 +475,7 @@ ApplicationWindow {
             routing_preset_unavailable: ["Список «Российские сервисы напрямую» недоступен. Проверьте его в «Маршрутизация → Пресеты» или выключите.", "The “Russian services direct” list is unavailable. Check it in Routing → Presets or turn it off."],
             routing_invalid: ["Правила маршрутизации повреждены или превышают лимит. Проверьте их в разделе «Маршрутизация».", "Routing rules are damaged or exceed the limit. Review them in Routing."],
             full_profile_unsupported: ["Этот полный профиль Xray нельзя подключить. Выберите другой сервер.", "This full Xray profile cannot be connected. Choose another server."],
+            full_profile_runtime_missing: ["Компонент Xray для полных профилей не установлен системным пакетом или не подходит к нему. Переустановите пакет yonik.", "The Xray component for full profiles is missing from the system package or does not match it. Reinstall the yonik package."],
             server_unsupported_system: ["Сервер работал только через локальный прокси (устаревший REALITY с ALPN h2) и не поддерживается системным подключением. Выберите другой сервер.", "This server only worked through the local proxy (legacy REALITY with ALPN h2) and is not supported by the system connection. Choose another server."],
             helper_busy: ["Системный помощник выполняет операцию. Подождите.", "The system helper is busy. Please wait."],
             routing_rule_unsupported: ["Правило маршрутизации нельзя применить: условие не поддерживается. Выключите или измените правило в «Маршрутизация → Правила».", "A routing rule cannot be applied: its condition is unsupported. Disable or edit the rule in Routing → Rules."],
@@ -1684,7 +1685,17 @@ ApplicationWindow {
                                             text: "TCP"
                                             font.weight: Font.DemiBold
                                         }
-                                        HelpButton { explanation: window.tr("Три прямые TCP-пробы через обычную сеть. Не проверяет HTTPS, авторизацию или скорость. DNS и TCP вместе — до 5 секунд. После смены сети повторите проверку.", "Three direct TCP samples over the regular network. Does not check HTTPS, authentication or throughput. DNS and TCP together take up to 5 seconds. Rerun after network changes.") + "\n" + window.networkObservationText() }
+                                        // Сокеты GUI без метки обхода во время сессии идут в системный TUN.
+                                        HelpButton { explanation: (window.state.can_stop
+                                            ? window.tr("Три TCP-пробы через текущее подключение: задержка других серверов включает путь через текущий сервер. Не проверяет HTTPS, авторизацию или скорость. DNS и TCP вместе — до 5 секунд. После смены сети повторите проверку.", "Three TCP samples through the current connection: latency to other servers includes the path through the current server. Does not check HTTPS, authentication or throughput. DNS and TCP together take up to 5 seconds. Rerun after network changes.")
+                                            : window.tr("Три прямые TCP-пробы через обычную сеть. Не проверяет HTTPS, авторизацию или скорость. DNS и TCP вместе — до 5 секунд. После смены сети повторите проверку.", "Three direct TCP samples over the regular network. Does not check HTTPS, authentication or throughput. DNS and TCP together take up to 5 seconds. Rerun after network changes.")) + "\n" + window.networkObservationText() }
+                                    }
+                                    SmallLabel {
+                                        objectName: "tcpRouteNote"
+                                        Layout.fillWidth: true
+                                        visible: !!window.state.can_stop
+                                        text: window.tr("Подключение активно: пробы других серверов идут через него, а не напрямую.", "Connection is active: samples to other servers go through it, not directly.")
+                                        wrapMode: Text.Wrap
                                     }
                                     RowLayout {
                                         Layout.fillWidth: true

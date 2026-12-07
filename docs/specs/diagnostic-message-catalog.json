@@ -275,6 +275,14 @@
       "retryable": false
     },
     {
+      "code": "FULL_PROFILE_RUNTIME_MISSING",
+      "message_key": "full_profile_runtime_missing",
+      "ru": "Компонент Xray для полных профилей не установлен системным пакетом или не подходит к нему. Переустановите пакет yonik.",
+      "en": "The Xray component for full profiles is missing from the system package or does not match it. Reinstall the yonik package.",
+      "stage": "operation",
+      "retryable": false
+    },
+    {
       "code": "SERVER_UNSUPPORTED_SYSTEM",
       "message_key": "server_unsupported_system",
       "ru": "Сервер работал только через локальный прокси (устаревший REALITY с ALPN h2) и не поддерживается системным подключением. Выберите другой сервер.",
