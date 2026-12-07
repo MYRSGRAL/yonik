@@ -222,7 +222,9 @@ tray, otherwise the window appears.
 Closing the window with a working tray can hide it and leave the session running.
 Choose **Quit and Disconnect** in the tray or at the end of **Settings** for full
 exit and wait for shutdown. Without a tray (for example, GNOME without the
-AppIndicator extension), closing the window performs **Quit and Disconnect**. Relaunching with
+AppIndicator extension), closing the window performs **Quit and Disconnect**. If
+the tray disappears temporarily (for example, while the shell restarts), closing
+the window neither hides it nor disconnects the VPN: quit from **Settings**. Relaunching with
 the same data-dir restores the existing instance. If the outcome of Stop is
 unknown, repeat Stop if offered and retain a sanitized error description.
 
