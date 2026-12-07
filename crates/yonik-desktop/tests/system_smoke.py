@@ -197,12 +197,16 @@ def fixture(address: str, scenario: str, log: Path) -> None:
 
 def run(binary: Path, output: Path, scenario: str) -> None:
     output.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="yonik-system-qt-") as temporary:
+    with (
+        tempfile.TemporaryDirectory(prefix="yonik-system-qt-") as temporary,
+        tempfile.TemporaryDirectory(prefix="ysr-") as runtime_name,
+    ):
         root = Path(temporary)
-        # Собственный runtime-каталог: GLib/dconf фикстуры и приложение иначе
-        # оставляют файлы в общем XDG_RUNTIME_DIR, который CI проверяет на пустоту.
-        runtime = root / "runtime"
-        runtime.mkdir(mode=0o700)
+        # Собственный runtime-каталог 0700: приложение создаёт в нём lock ключа
+        # (tofu-key-creation), а CI проверяет общий XDG_RUNTIME_DIR на пустоту.
+        # Путь короткий: UNIX-сокет приложения с SHA-256 в имени должен
+        # укладываться в 107 байт.
+        runtime = Path(runtime_name)
         isolated = {**os.environ, "XDG_RUNTIME_DIR": str(runtime)}
         daemon = subprocess.Popen(
             ["dbus-daemon", "--session", "--nofork", "--print-address=1"],
