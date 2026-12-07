@@ -283,6 +283,14 @@
       "retryable": false
     },
     {
+      "code": "SYSTEM_VERSION_MISMATCH",
+      "message_key": "system_version_mismatch",
+      "ru": "Версии приложения и системного помощника не совпадают. Перезапустите помощник (systemctl restart yonik-helper) или приложение.",
+      "en": "The application and system helper versions do not match. Restart the helper (systemctl restart yonik-helper) or the application.",
+      "stage": "operation",
+      "retryable": false
+    },
+    {
       "code": "SYSTEM_UNAVAILABLE",
       "message_key": "system_unavailable",
       "ru": "Helper недоступен. Проверьте состояние сети.",

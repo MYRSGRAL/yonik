@@ -8297,6 +8297,7 @@ fn system_error(error: ClientError) -> &'static str {
         ClientError::Busy => "busy",
         ClientError::OwnerLost => "system_owner_lost",
         ClientError::Deadline | ClientError::Timeout => "system_timeout",
+        ClientError::Protocol => "system_version_mismatch",
         _ => "system_unavailable",
     }
 }
@@ -8330,6 +8331,23 @@ mod helper_refusal_tests {
             ))),
             "system_vpn_conflict"
         );
+    }
+
+    /// Рассинхрон версий GUI и helper советует перезапуск, а не проверку сети.
+    #[test]
+    fn protocol_error_maps_to_version_mismatch() {
+        let context = crate::diagnostics::context::ErrorContext::new(
+            Slot::Error,
+            helper_cause(ClientError::Protocol),
+            None,
+        );
+        assert_eq!(
+            system_error(ClientError::Protocol),
+            "system_version_mismatch"
+        );
+        assert_eq!(context.message_key, "system_version_mismatch");
+        assert_eq!(context.code, "SYSTEM_VERSION_MISMATCH");
+        assert_eq!(system_error(ClientError::Unavailable), "system_unavailable");
     }
 }
 
