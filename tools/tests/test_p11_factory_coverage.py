@@ -66,6 +66,15 @@ class FactoryCoverage(unittest.TestCase):
         }
         dto_keys = dto_match_keys(source) - neutral
         self.assertEqual(dto_keys - keys, set())
+        # Причины недоступности Connect возвращает guard dispatch как DesktopError.
+        blocker = (ROOT / "crates/yonik-desktop/src/connect_blocker.rs").read_text()
+        blocker_body = blocker.split("fn key(self)", 1)[1].split("\n    }\n", 1)[0]
+        blocker_keys = set(re.findall(r'=>\s*"([a-z_]+)"', blocker_body))
+        self.assertTrue(
+            {"routing_local_vpn_system", "routing_rule_unsupported", "helper_busy"}
+            <= blocker_keys
+        )
+        factories.update(blocker_keys)
         # Startup вынесен в приватный модуль, но его operation errors остаются
         # частью того же закрытого catalog/GUI контракта.
         startup = (ROOT / "crates/yonik-desktop/src/startup_application.rs").read_text()

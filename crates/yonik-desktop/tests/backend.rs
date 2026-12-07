@@ -618,6 +618,42 @@ fn fixture_with_requests(
 }
 
 #[test]
+fn connect_blocker_names_the_reason_and_guards_connect_dispatch() {
+    const PROFILE: &str = "trojan://fixture-password@example.invalid:443#Первый";
+    let directory = Directory::new();
+    let (url, server) = fixture(vec![PROFILE]);
+    let mut app = Harness::new(directory.config());
+    app.wait(|v| v["ready"] == true);
+    app.send(json!({"command":"add_source","name":"Источник","url":url,"local_exception":true,"route":"direct"}));
+    app.wait(|v| v["source_id"].is_i64());
+    app.send(json!({"command":"refresh"}));
+    let loaded = app.wait(|v| v["profiles"].as_array().is_some_and(|p| p.len() == 1));
+    app.send(json!({"command":"select_profile","id":loaded["profiles"][0]["id"],"revision":loaded["revision"]}));
+    let ready = app.wait(|v| v["can_connect"] == true);
+    assert!(ready["connect_blocker"].is_null());
+    // Правило по программе не поддерживается в Local: причина видна в снимке,
+    // а команда connect отклоняется с тем же ключом до запуска ядра.
+    app.send(
+        json!({"command":"edit_routing","expected_revision":0,"request_id":1,
+        "create":true,"confirm_broad":false,"rule":{"id":5,"enabled":true,
+        "executables":["/fixture/app"],"domains":[],"destinations":[],"action":"direct"}}),
+    );
+    let blocked = app.wait(|v| v["routing_ack"]["request_id"] == 1);
+    assert!(blocked["routing_ack"]["error"].is_null());
+    assert_eq!(
+        blocked["connect_blocker"],
+        json!({"code":"routing_rule_unsupported","rule_id":5,"target":"routing_rules"})
+    );
+    assert_eq!(blocked["can_connect"], false);
+    app.send(json!({"command":"connect"}));
+    let refused = app.wait(|v| v["connection_error"] == "routing_rule_unsupported");
+    assert_eq!(refused["can_stop"], false);
+    assert!(refused["active_name"].is_null());
+    app.close();
+    server.join().expect("HTTP fixture завершён");
+}
+
+#[test]
 fn real_subscription_approval_revision_and_favorite() {
     const CLEAN: &str = "trojan://fixture-password@example.invalid:443#Первый";
     const PARTIAL: &str =
