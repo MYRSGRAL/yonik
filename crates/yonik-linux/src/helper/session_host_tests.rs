@@ -735,6 +735,48 @@ fn proxy_route_refusals_carry_proxy_route_reason() {
 }
 
 #[test]
+fn bootstrap_answer_only_through_another_vpn_is_a_vpn_conflict() {
+    use super::ProxyRouteSelection;
+    let owner = crate::managed_network::Ownership::new(1000, 77, 1, 1, 2).unwrap();
+    let topology = egress_topology(false);
+    let uplink = proxy_kernel_route(owner);
+    let mut wireguard = uplink.clone();
+    wireguard.output_interface = std::num::NonZeroU32::new(4);
+    let mut unpinned = uplink.clone();
+    unpinned.nexthop_id = Some(7);
+    let proxy_route = ServiceError::Refused(UnsupportedReason::ProxyRoute);
+    let vpn_conflict = ServiceError::Refused(UnsupportedReason::VpnConflict);
+
+    // Единственный ответ bootstrap ведёт в WireGuard: перебор не прерывается,
+    // итог — vpn_conflict, а не proxy_route.
+    let mut selection = ProxyRouteSelection::new(owner, 987, Some(&topology));
+    assert_eq!(selection.accept(Ok(&wireguard)), Ok(false));
+    assert_eq!(selection.refusal(), vpn_conflict);
+    // Следующий ответ через uplink выбирается.
+    assert_eq!(selection.accept(Ok(&uplink)), Ok(true));
+
+    // Без маршрута через другой VPN остаётся общий отказ маршрута.
+    let mut selection = ProxyRouteSelection::new(owner, 987, Some(&topology));
+    assert_eq!(selection.accept(Ok(&unpinned)), Ok(false));
+    assert_eq!(selection.accept(Err(ServiceError::Unavailable)), Ok(false));
+    assert_eq!(selection.refusal(), proxy_route);
+    // Причина vpn_conflict не теряется после следующего неудачного ответа.
+    assert_eq!(selection.accept(Ok(&wireguard)), Ok(false));
+    assert_eq!(selection.accept(Ok(&unpinned)), Ok(false));
+    assert_eq!(selection.refusal(), vpn_conflict);
+
+    // Литеральный адрес: маршрут через WireGuard выбран пользователем явно,
+    // а ошибка маршрута сразу завершает Prepare.
+    let mut selection = ProxyRouteSelection::new(owner, 987, None);
+    assert_eq!(selection.accept(Ok(&wireguard)), Ok(true));
+    assert_eq!(selection.accept(Ok(&unpinned)), Err(proxy_route));
+    assert_eq!(
+        selection.accept(Err(ServiceError::Unavailable)),
+        Err(ServiceError::Unavailable)
+    );
+}
+
+#[test]
 fn refusal_reason_refinement_keeps_other_errors() {
     use crate::helper::PreparedError;
     let dns = UnsupportedReason::DnsRoute;
@@ -1702,16 +1744,27 @@ fn system_config_without_fake_dns_resolves_application_dns_in_the_tunnel() {
             yonik_engine::compile_system_policy(server, engine, port, probe, policy.policy(), &tun)
                 .unwrap()
         };
-        let plain_config = || yonik_engine::compile_system(server, engine, port, &tun).unwrap();
         let public = || DirectEgress::Public(expected_public_direct());
+        // Та же функция собирает конфиг в Prepare для всех веток без Fake DNS.
         // Публичный Direct бывает только у политики.
-        for (name, config, egress) in [
-            ("policy", policy_config(), DirectEgress::default()),
-            ("policy public", policy_config(), public()),
-            ("plain", plain_config(), DirectEgress::default()),
+        for (name, policy, egress) in [
+            (
+                "policy",
+                Some((policy.policy(), probe)),
+                DirectEgress::default(),
+            ),
+            ("policy public", Some((policy.policy(), probe)), public()),
+            ("plain", None, DirectEgress::default()),
         ] {
+            let compile = super::SystemCompile {
+                server,
+                endpoint: "192.0.2.1".parse().unwrap(),
+                engine,
+                port,
+                tun: &tun,
+            };
             let value = json(
-                super::system_dns(config, &egress, false)
+                super::compile_without_fake_dns(compile, policy, None, &egress)
                     .unwrap_or_else(|error| panic!("{engine:?} {name}: {error:?}")),
             );
             // Перехват порта 53 стоит выше RU Direct, LAN и действия по умолчанию.

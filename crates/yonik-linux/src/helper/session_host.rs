@@ -1240,6 +1240,55 @@ fn checked_route(route: &KernelRoute, owner: Ownership, table: u32) -> Result<u3
         .ok_or(ServiceError::Refused(UnsupportedReason::ProxyRoute))
 }
 
+/// Выбор адреса прокси: литерал из профиля или ответы bootstrap по порядку.
+struct ProxyRouteSelection<'a> {
+    owner: Ownership,
+    table: u32,
+    /// Снимок сети при bootstrap: ответ DNS не должен вести в туннель
+    /// другого VPN, а отказ одного ответа не прерывает перебор.
+    bootstrap: Option<&'a LinuxTopology>,
+    refusal: ServiceError,
+}
+
+impl<'a> ProxyRouteSelection<'a> {
+    fn new(owner: Ownership, table: u32, bootstrap: Option<&'a LinuxTopology>) -> Self {
+        Self {
+            owner,
+            table,
+            bootstrap,
+            refusal: ServiceError::Refused(UnsupportedReason::ProxyRoute),
+        }
+    }
+
+    /// `Ok(true)` — маршрут годен; `Ok(false)` — проверить следующий ответ
+    /// bootstrap; ошибка — отказ всей подготовки.
+    fn accept(&mut self, route: Result<&KernelRoute, ServiceError>) -> Result<bool, ServiceError> {
+        let checked = route.and_then(|route| {
+            let index = checked_route(route, self.owner, self.table)?;
+            if let Some(baseline) = self.bootstrap {
+                session_bootstrap::answer_route(baseline, index)?;
+            }
+            Ok(())
+        });
+        match checked {
+            Ok(()) => Ok(true),
+            Err(error) if self.bootstrap.is_none() => Err(error),
+            Err(error) => {
+                // Причина «другой VPN» точнее общего отказа маршрута.
+                if error == ServiceError::Refused(UnsupportedReason::VpnConflict) {
+                    self.refusal = error;
+                }
+                Ok(false)
+            }
+        }
+    }
+
+    /// Итог, если ни один кандидат не подошёл.
+    fn refusal(&self) -> ServiceError {
+        self.refusal
+    }
+}
+
 /// Отказ проверки маршрута к DNS-серверу — `dns_route`, к прокси — `proxy_route`.
 fn route_refusal(error: ServiceError, dns: bool) -> ServiceError {
     if dns {
@@ -1290,6 +1339,69 @@ fn system_dns(
     } else {
         config.with_tunnel_dns(&yonik_engine::TunnelDns::builtin())
     }
+}
+
+/// Общие входы сборки конфига системной сессии.
+struct SystemCompile<'a> {
+    server: &'a yonik_import::ParsedServer,
+    /// Проверенный адрес прокси: литерал профиля или ответ bootstrap.
+    endpoint: IpAddr,
+    engine: yonik_engine::Engine,
+    port: NonZeroU16,
+    tun: &'a yonik_engine::SystemTun,
+}
+
+/// Конфиг worker без Fake DNS: политика (с портом probe) или полный туннель,
+/// путь bundle — по закреплённой политике клиента. Адрес прокси закрепляется,
+/// DNS приложений перехватывается в TUN (`system_dns`).
+fn compile_without_fake_dns(
+    compile: SystemCompile<'_>,
+    policy: Option<(&yonik_engine::resource_bundle::Policy, NonZeroU16)>,
+    bundle: Option<&BundleCompile>,
+    direct_egress: &DirectEgress,
+) -> Result<yonik_engine::CompiledConfig, ServiceError> {
+    let SystemCompile {
+        server,
+        endpoint,
+        engine,
+        port,
+        tun,
+    } = compile;
+    let unsupported = |_| ServiceError::Unsupported;
+    let config = match (policy, bundle) {
+        (Some((policy, probe_port)), Some(bundle)) => {
+            let bound = yonik_engine::resource_bundle::BoundPolicy::bind(
+                policy,
+                bundle.revision,
+                &bundle.identity,
+                bundle.resources.as_ref(),
+                bundle.bindings.clone(),
+            )
+            .map_err(|_| ServiceError::InvalidRequest)?;
+            yonik_engine::compile_system_bound_policy(
+                server,
+                engine,
+                port,
+                probe_port,
+                &bound,
+                bundle.revision,
+                &bundle.identity,
+                tun,
+            )
+            .map_err(|_| ServiceError::Unsupported)?
+        }
+        (Some((policy, probe_port)), None) => {
+            yonik_engine::compile_system_policy(server, engine, port, probe_port, policy, tun)
+                .map_err(|_| ServiceError::Unsupported)?
+        }
+        (None, _) => {
+            yonik_engine::compile_system(server, engine, port, tun).map_err(unsupported)?
+        }
+    };
+    let config = config
+        .bind_system_proxy_address(server, endpoint)
+        .map_err(unsupported)?;
+    system_dns(config, direct_egress, bundle.is_some()).map_err(unsupported)
 }
 
 /// Direct по имени из sniffing ведёт к произвольному публичному IP, поэтому
@@ -2272,7 +2384,11 @@ impl Backend {
         let port = NonZeroU16::new(port).ok_or(ServiceError::Unavailable)?;
         let tun = plan.compiler_tun().map_err(unavailable)?;
         let mut selected = None;
-        let mut no_route = ServiceError::Refused(UnsupportedReason::ProxyRoute);
+        let mut selection = ProxyRouteSelection::new(
+            owner,
+            plan.routing_table(),
+            bootstrap.as_ref().map(|_| &baseline),
+        );
         let candidates = endpoint
             .into_iter()
             .chain(bootstrap.iter().flat_map(BootstrapAddress::addresses));
@@ -2285,81 +2401,50 @@ impl Backend {
                 .with_transport(protocol, None, Some(server.endpoint().port()));
             let route = lookup_route_captured(query, cancel, DEADLINE)
                 .await
-                .map_err(unavailable)
-                .and_then(|(route, capture)| {
-                    let index = checked_route(&route, owner, plan.routing_table())?;
-                    if bootstrap.is_some() {
-                        session_bootstrap::answer_route(&baseline, index)?;
-                    }
-                    Ok((address, route, capture))
-                });
-            match route {
-                Ok(route) => {
-                    selected = Some(route);
-                    break;
-                }
-                Err(error) if bootstrap.is_none() => return Err(error),
-                Err(error) => {
-                    // Причина «другой VPN» точнее общего отказа маршрута.
-                    if error == ServiceError::Refused(UnsupportedReason::VpnConflict) {
-                        no_route = error;
-                    }
-                    cancel.check().map_err(|_| ServiceError::Cancelled)?
-                }
+                .map_err(unavailable);
+            if selection.accept(
+                route
+                    .as_ref()
+                    .map(|(route, _)| route)
+                    .map_err(|error| *error),
+            )? {
+                let (route, capture) = route?;
+                selected = Some((address, route, capture));
+                break;
             }
+            cancel.check().map_err(|_| ServiceError::Cancelled)?;
         }
-        let (endpoint, route, route_capture) = selected.ok_or(no_route)?;
-        let config = if let Some(policy) = policy.as_ref() {
-            let probe =
-                TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).map_err(unavailable)?;
-            let probe_port = NonZeroU16::new(probe.local_addr().map_err(unavailable)?.port())
-                .ok_or(ServiceError::Unavailable)?;
-            if let Some(fake_dns) = &fake_dns {
+        let (endpoint, route, route_capture) = selected.ok_or(selection.refusal())?;
+        // Порт probe занят на время сборки и освобождается до проверки worker.
+        let probe = policy
+            .as_ref()
+            .map(|_| TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)))
+            .transpose()
+            .map_err(unavailable)?;
+        let policy_probe = match (policy.as_ref(), &probe) {
+            (Some(policy), Some(probe)) => Some((
+                policy.policy(),
+                NonZeroU16::new(probe.local_addr().map_err(unavailable)?.port())
+                    .ok_or(ServiceError::Unavailable)?,
+            )),
+            _ => None,
+        };
+        let config = match (&fake_dns, policy_probe) {
+            (Some(fake_dns), Some((policy, probe_port))) => {
                 yonik_engine::compile_system_fake_dns_policy_at(
                     &server,
                     endpoint,
                     request.engine,
                     port,
                     probe_port,
-                    policy.policy(),
+                    policy,
                     &tun,
                     &fake_dns.config,
                     fake_dns.suffixes(),
                 )
                 .map_err(|_| ServiceError::Unsupported)?
-            } else if let Some(bundle) = &bundle {
-                let bound = yonik_engine::resource_bundle::BoundPolicy::bind(
-                    policy.policy(),
-                    bundle.revision,
-                    &bundle.identity,
-                    bundle.resources.as_ref(),
-                    bundle.bindings.clone(),
-                )
-                .map_err(|_| ServiceError::InvalidRequest)?;
-                yonik_engine::compile_system_bound_policy(
-                    &server,
-                    request.engine,
-                    port,
-                    probe_port,
-                    &bound,
-                    bundle.revision,
-                    &bundle.identity,
-                    &tun,
-                )
-                .map_err(|_| ServiceError::Unsupported)?
-            } else {
-                yonik_engine::compile_system_policy(
-                    &server,
-                    request.engine,
-                    port,
-                    probe_port,
-                    policy.policy(),
-                    &tun,
-                )
-                .map_err(|_| ServiceError::Unsupported)?
             }
-        } else if let Some(fake_dns) = &fake_dns {
-            yonik_engine::compile_system_fake_dns_bridge_at(
+            (Some(fake_dns), None) => yonik_engine::compile_system_fake_dns_bridge_at(
                 &server,
                 endpoint,
                 request.engine,
@@ -2367,21 +2452,22 @@ impl Backend {
                 &tun,
                 &fake_dns.config,
             )
-            .map_err(|_| ServiceError::Unsupported)?
-        } else {
-            yonik_engine::compile_system(&server, request.engine, port, &tun)
-                .map_err(|_| ServiceError::Unsupported)?
-        };
-        let config = if fake_dns.is_some() {
-            config
-        } else {
-            let config = config
-                .bind_system_proxy_address(&server, endpoint)
-                .map_err(|_| ServiceError::Unsupported)?;
-            system_dns(config, &direct_egress, bundle.is_some())
-                .map_err(|_| ServiceError::Unsupported)?
+            .map_err(|_| ServiceError::Unsupported)?,
+            (None, policy_probe) => compile_without_fake_dns(
+                SystemCompile {
+                    server: &server,
+                    endpoint,
+                    engine: request.engine,
+                    port,
+                    tun: &tun,
+                },
+                policy_probe,
+                bundle.as_ref(),
+                &direct_egress,
+            )?,
         }
         .with_local_runtime_logging();
+        drop(probe);
         // Перехват есть только без Fake DNS и вне пути bundle (см. system_dns).
         let tunnel_link_dns = fake_dns.is_none()
             && bundle.is_none()
