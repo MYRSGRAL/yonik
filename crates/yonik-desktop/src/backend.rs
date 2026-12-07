@@ -5569,7 +5569,7 @@ async fn run(
                     actor.state.system_busy = true;
                     actor.state.system_state = "Unknown";
                     actor.state.status = "Unknown";
-                    if let Some(flight) = &system_flight { flight.cancel.send_replace(true); }
+                    if let Some(flight) = &mut system_flight { flight.background = false; flight.cancel.send_replace(true); }
                 }
                 if let Some(job) = &preset_job { preset_stopping = true; actor.state.presets.stopping = true; job.stop(); }
                 proxy_session.send_replace(None);
@@ -5684,13 +5684,18 @@ async fn run(
                     actor.emit();
                 }
             }
-            _ = system_poll.tick(), if actor.state.connection_mode == ConnectionMode::System && system_flight.is_none() && system_session.is_some() && !quitting => {
+            // Опрос нужен, только пока сессия может быть активна: после Stop или
+            // NoManagedPolicy состояние helper меняют лишь действия пользователя
+            // (ADR-008). Фоновый State не занимает helper для UI: при активной
+            // сессии Connect и так закрыт, а `system_busy` мигал бы каждые 2 с.
+            _ = system_poll.tick(), if actor.state.connection_mode == ConnectionMode::System && system_active && system_flight.is_none() && system_session.is_some() && !quitting => {
                 if system_session.as_ref().is_some_and(|session| session.snapshot() == SystemState::Unknown) {
                     record_system(&mut actor.state, SystemState::Unknown); actor.emit();
                 }
                 let generation = control.generation.load(Ordering::SeqCst);
-                system_flight = Some(Flight::start(system_session.take(), Operation::State, system_revision(&actor), generation, actor.event_log.clone()));
-                actor.state.system_busy = true; actor.emit();
+                let mut flight = Flight::start(system_session.take(), Operation::State, system_revision(&actor), generation, actor.event_log.clone());
+                flight.background = true;
+                system_flight = Some(flight);
             }
             _ = &mut provider => {},
             changed = system_policy.changed(), if provider_enabled => {
@@ -5763,7 +5768,9 @@ async fn run(
             }
             _ = network_changed(&mut network) => {
                 actor.state.system_tun_available = false;
-                if let Some(flight) = system_flight.as_ref().filter(|f| f.connecting) {
+                // После отправки Apply сеть меняет сам helper; итог подключения
+                // он сверяет сам, а активную сессию дальше проверяет опрос State.
+                if let Some(flight) = system_flight.as_ref().filter(|f| f.cancels_on_network_change()) {
                     flight.cancel.send_replace(true);
                     system_stop = true;
                 }
@@ -6434,6 +6441,11 @@ async fn run(
                     // прислать только подтверждение системного режима.
                     Command::SetConnectionMode { mode: ConnectionMode::System } => Ok(()),
                     Command::SetConnectionMode { mode: ConnectionMode::Local } => Err(DesktopError("invalid_input").into()),
+                    // Ручная проверка состояния присоединяется к уже идущему фоновому State.
+                    Command::SystemState if system_flight.as_ref().is_some_and(|flight| flight.background) => {
+                        if let Some(flight) = system_flight.as_mut() { flight.background = false; }
+                        actor.state.status = "Unknown"; Ok(())
+                    }
                     Command::SystemState | Command::SystemUnlock => {
                         if actor.state.connection_mode != ConnectionMode::System || system_flight.is_some() || (system_active && matches!(envelope.command, Command::SystemUnlock)) { Err(DesktopError("busy").into()) }
                         else {
@@ -6544,7 +6556,7 @@ async fn run(
                     }
                 }
 
-                actor.state.system_busy = system_flight.is_some();
+                actor.state.system_busy = system_flight.as_ref().is_some_and(|flight| !flight.background);
                 actor.emit();
             }
         }
@@ -8442,6 +8454,60 @@ pub(crate) enum Operation {
     Unlock,
     State,
 }
+/// Окно, в котором смена сети отменяет подключение: только до отправки Apply.
+/// В Apply helper сам создаёт TUN, маршруты, RPDB-правила и DNS линка, а
+/// NetworkMonitor GUI не отличает эти изменения от внешних. Исходную сеть
+/// helper сверяет сам и на внешнюю смену отвечает ошибкой Apply. Окно
+/// закрывается до отправки Apply, поэтому собственные изменения helper,
+/// наблюдаемые только после неё, уже видят его закрытым.
+#[derive(Clone)]
+struct NetworkCancelWindow(Arc<AtomicBool>);
+impl NetworkCancelWindow {
+    fn new(open: bool) -> Self {
+        Self(Arc::new(AtomicBool::new(open)))
+    }
+    fn close(&self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+    fn is_open(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// Граница Apply; тест подменяет IPC фейковой сессией.
+trait ApplyStep {
+    async fn apply_step(
+        &mut self,
+        revision: ProfileRevision,
+        deadline: tokio::time::Instant,
+        cancel: Cancellation,
+    ) -> std::result::Result<SystemState, ClientError>;
+}
+impl ApplyStep for SystemSession {
+    async fn apply_step(
+        &mut self,
+        revision: ProfileRevision,
+        deadline: tokio::time::Instant,
+        cancel: Cancellation,
+    ) -> std::result::Result<SystemState, ClientError> {
+        self.apply(revision, deadline, cancel).await
+    }
+}
+
+/// Apply после успешного Prepare. Окно отмены по сети закрывается до
+/// отправки Apply; после ошибки Prepare Apply не отправляется.
+async fn apply_after_prepare(
+    session: &mut impl ApplyStep,
+    prepared: std::result::Result<(), ClientError>,
+    window: &NetworkCancelWindow,
+    revision: ProfileRevision,
+    deadline: tokio::time::Instant,
+    cancel: Cancellation,
+) -> std::result::Result<SystemState, ClientError> {
+    prepared?;
+    window.close();
+    session.apply_step(revision, deadline, cancel).await
+}
 pub(crate) struct Flight {
     pub cancel: tokio::sync::watch::Sender<bool>,
     pub task: tokio::task::JoinHandle<(
@@ -8456,8 +8522,15 @@ pub(crate) struct Flight {
     pub connecting: bool,
     stopping: bool,
     pub mutating: bool,
+    network_cancel: NetworkCancelWindow,
+    /// Фоновый опрос State: не показывается как занятый helper (`system_busy`).
+    pub background: bool,
 }
 impl Flight {
+    /// Отменять ли этот Flight по событию NetworkMonitor.
+    pub fn cancels_on_network_change(&self) -> bool {
+        self.connecting && self.network_cancel.is_open()
+    }
     pub fn start(
         session: Option<SystemSession>,
         operation: Operation,
@@ -8475,6 +8548,8 @@ impl Flight {
         };
         let stopping = matches!(operation, Operation::Stop);
         let mutating = !matches!(operation, Operation::State);
+        let network_cancel = NetworkCancelWindow::new(connecting);
+        let apply_window = network_cancel.clone();
         let (cancel, cancellation) = Cancellation::new();
         let task = tokio::spawn(async move {
             if matches!(&operation, Operation::FullProfile(request) if yonik_linux::full_profile_request_preflight(yonik_linux::FullProfileMode::System, request).is_err())
@@ -8500,18 +8575,23 @@ impl Flight {
             session.revise(revision);
             let result = match operation {
                 Operation::FullProfile(request) => {
-                    match session
+                    let prepared = session
                         .prepare_full_profile(revision, &request, deadline, cancellation.clone())
-                        .await
-                    {
-                        Ok(()) => session.apply(revision, deadline, cancellation).await,
-                        Err(error) => Err(error),
-                    }
+                        .await;
+                    apply_after_prepare(
+                        &mut session,
+                        prepared,
+                        &apply_window,
+                        revision,
+                        deadline,
+                        cancellation,
+                    )
+                    .await
                 }
                 // Флаг `system_tun` из Capabilities здесь не проверяется:
                 // допустимость политики без атрибуции решает helper.
                 Operation::PolicyConnect(server, engine, policy, _) => {
-                    match session
+                    let prepared = session
                         .prepare_policy(
                             revision,
                             &server,
@@ -8520,11 +8600,16 @@ impl Flight {
                             deadline,
                             cancellation.clone(),
                         )
-                        .await
-                    {
-                        Ok(()) => session.apply(revision, deadline, cancellation).await,
-                        Err(error) => Err(error),
-                    }
+                        .await;
+                    apply_after_prepare(
+                        &mut session,
+                        prepared,
+                        &apply_window,
+                        revision,
+                        deadline,
+                        cancellation,
+                    )
+                    .await
                 }
                 Operation::Stop => session.stop(deadline, cancellation).await,
                 Operation::Unlock => session.unlock(deadline, cancellation).await,
@@ -8543,7 +8628,103 @@ impl Flight {
             connecting,
             stopping,
             mutating,
+            network_cancel,
+            background: false,
         }
+    }
+}
+
+#[cfg(test)]
+mod network_cancel_tests {
+    use super::*;
+
+    /// Сессия без IPC: запоминает, было ли окно открыто в момент Apply.
+    struct RecordingApply<'a> {
+        window: &'a NetworkCancelWindow,
+        open_at_apply: Option<bool>,
+    }
+    impl ApplyStep for RecordingApply<'_> {
+        async fn apply_step(
+            &mut self,
+            _revision: ProfileRevision,
+            _deadline: tokio::time::Instant,
+            _cancel: Cancellation,
+        ) -> std::result::Result<SystemState, ClientError> {
+            self.open_at_apply = Some(self.window.is_open());
+            Ok(SystemState::TunnelStarting)
+        }
+    }
+
+    fn flight(connecting: bool, window: NetworkCancelWindow) -> Flight {
+        Flight {
+            cancel: watch::channel(false).0,
+            task: tokio::spawn(async { (None, Ok(SystemState::Unknown)) }),
+            generation: 0,
+            revision: ProfileRevision {
+                source: 0,
+                profile: 0,
+                generation: 0,
+            },
+            routing_revision: None,
+            request_id: None,
+            source_generation: None,
+            connecting,
+            stopping: false,
+            mutating: connecting,
+            network_cancel: window,
+            background: !connecting,
+        }
+    }
+
+    /// Собственные TUN, маршруты, RPDB и DNS линка helper создаёт в Apply:
+    /// событие NetworkMonitor после отправки Apply не отменяет подключение.
+    #[tokio::test]
+    async fn смена_сети_отменяет_подключение_только_до_apply() {
+        let revision = ProfileRevision {
+            source: 1,
+            profile: 1,
+            generation: 1,
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let window = NetworkCancelWindow::new(true);
+        let connect = flight(true, window.clone());
+        assert!(connect.cancels_on_network_change(), "Prepare ещё идёт");
+        let mut session = RecordingApply {
+            window: &window,
+            open_at_apply: None,
+        };
+        let (_keep, cancel) = Cancellation::new();
+        let state = apply_after_prepare(&mut session, Ok(()), &window, revision, deadline, cancel)
+            .await
+            .expect("Apply");
+        assert_eq!(state, SystemState::TunnelStarting);
+        assert_eq!(session.open_at_apply, Some(false), "окно закрыто до Apply");
+        assert!(!connect.cancels_on_network_change());
+
+        // Ошибка Prepare: Apply не отправляется, отмена по сети остаётся.
+        let window = NetworkCancelWindow::new(true);
+        let mut session = RecordingApply {
+            window: &window,
+            open_at_apply: None,
+        };
+        let (_keep, cancel) = Cancellation::new();
+        assert_eq!(
+            apply_after_prepare(
+                &mut session,
+                Err(ClientError::Busy),
+                &window,
+                revision,
+                deadline,
+                cancel
+            )
+            .await,
+            Err(ClientError::Busy)
+        );
+        assert_eq!(session.open_at_apply, None);
+        assert!(window.is_open());
+
+        // Фоновый State по сети не отменяется.
+        assert!(!flight(false, NetworkCancelWindow::new(false)).cancels_on_network_change());
     }
 }
 
