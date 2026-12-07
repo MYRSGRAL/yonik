@@ -75,12 +75,42 @@ class TrayCleanupTests(unittest.TestCase):
                 side_effect=RuntimeError("fixture failed"),
             ):
                 with self.assertRaises((FileExistsError, RuntimeError)):
-                    tray.active(Path("unused-binary"), Path("unused-engines"), output)
+                    tray.active(Path("unused-binary"), output)
             self.assertTrue(
                 not thread.return_value.start.called
                 or (loop.quit.called and thread.return_value.join.called),
                 "ошибка до try/finally оставила GLib thread без cleanup",
             )
+
+
+class ActiveScenarioTests(unittest.TestCase):
+    def test_hidden_step_follows_close_of_connected_session(self) -> None:
+        steps = tray.tray_steps("http://127.0.0.1:9/")
+        close = steps[tray.HIDDEN_STEP - 1]
+        self.assertEqual(close["ui"], {"action": "close"})
+        self.assertEqual(close["when"]["status"], "TunnelStarting")
+        self.assertEqual(close["when"]["tray_state"], "connected")
+
+    def test_trace_requires_tray_to_follow_system_status(self) -> None:
+        events = [
+            {"status": "TunnelStarting", "tray_state": "connected", "step": 5},
+            {"status": "VerifiedRules", "tray_state": "attention", "step": 7},
+            {"status": "NoManagedPolicy", "tray_state": "disconnected", "step": 8},
+            {"status": "VerifiedRules", "closed": True, "step": 10},
+        ]
+        tray.check_active_trace(events, 10)
+        for broken in (
+            # Снятый статус локального прокси больше не считается подключением.
+            {"status": "Connected", "tray_state": "connected"},
+            {"status": "TunnelStarting", "tray_state": "unknown"},
+            {"status": "Unknown", "tray_state": "connected"},
+        ):
+            with self.subTest(broken=broken), self.assertRaises(RuntimeError):
+                tray.check_active_trace([broken, *events], 10)
+        with self.assertRaises(RuntimeError):
+            tray.check_active_trace(events[1:], 10)
+        with self.assertRaises(RuntimeError):
+            tray.check_active_trace(events, 11)
 
 
 class ProcessLifetimeTests(unittest.TestCase):

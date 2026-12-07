@@ -26,6 +26,17 @@ class DesktopTraceTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             smoke.validate_trace_metadata([{"credentials": "secret"}])
 
+    def test_trace_accepts_only_known_tray_states(self) -> None:
+        for state in sorted(smoke.TRAY_STATES):
+            with self.subTest(state=state):
+                smoke.validate_trace_metadata(
+                    [{"status": "TunnelStarting", "tray_state": state}]
+                )
+        # Снятые статусы локального прокси и текст меню в trace не допускаются.
+        for value in ("Connected", "Limited", "Подключено", None, 1, {}):
+            with self.subTest(value=value), self.assertRaises(RuntimeError):
+                smoke.validate_trace_metadata([{"tray_state": value}])
+
     def test_trace_is_bounded_and_ignores_incomplete_last_record(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "trace"

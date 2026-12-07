@@ -1,4 +1,4 @@
-"""Изолированные Qt tray regression: fallback и активная SOCKS-сессия."""
+"""Изолированные Qt tray regression: fallback и активная системная сессия."""
 
 from __future__ import annotations
 
@@ -6,55 +6,23 @@ import argparse
 import json
 import os
 import signal
-import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
-from desktop_smoke import Fixture, free_port, step
+from desktop_smoke import Fixture, step
 from desktop_ui_smoke import execute
-from engine_compile import UUID
-from engine_host import peer
 
-
-def enable_subreaper() -> None:
-    """Только изолированный negative supervisor усыновляет потомков при abort Qt."""
-    import ctypes
-
-    library = ctypes.CDLL(None, use_errno=True)
-    library.prctl.argtypes = [ctypes.c_int] + [ctypes.c_ulong] * 4
-    # Linux PR_SET_CHILD_SUBREAPER: локальный атрибут процесса, не host-настройка.
-    if library.prctl(36, 1, 0, 0, 0) != 0:
-        raise OSError(ctypes.get_errno(), "PR_SET_CHILD_SUBREAPER")
-
-
-def direct_children() -> set[int]:
-    children: set[int] = set()
-    for task in Path("/proc/self/task").iterdir():
-        try:
-            children.update(int(pid) for pid in (task / "children").read_text().split())
-        except FileNotFoundError:
-            continue  # Поток завершился между перечислением task и чтением children.
-    return children
-
-
-def reap_adopted(baseline: set[int]) -> None:
-    """Убрать только новых собственных детей после reap Qt; peer исключён baseline."""
-    deadline = time.monotonic() + 3
-    while children := direct_children() - baseline:
-        for pid in children:
-            descriptor = os.pidfd_open(pid)
-            try:
-                signal.pidfd_send_signal(descriptor, signal.SIGKILL)
-            finally:
-                os.close(descriptor)
-            os.waitpid(pid, os.WNOHANG)
-        if time.monotonic() >= deadline:
-            raise RuntimeError("Усыновлённые ядра не завершились за 3 секунды")
-        time.sleep(0.02)
+# Fake helper `Network1` из COMPONENT-смока системной сессии.
+SYSTEM_SMOKE = (
+    Path(__file__).resolve().parents[1] / "crates/yonik-desktop/tests/system_smoke.py"
+)
 
 
 def wait_exit(process: subprocess.Popen, timeout: float) -> int:
@@ -122,37 +90,111 @@ def run(binary: Path, output: Path) -> None:
         )
 
 
-def assert_cleanup_retained(
-    snapshot: dict, *, process_alive: bool, engine_alive: bool, listener_held: bool
-) -> None:
-    """Принять только видимую ошибку с подтверждёнными удержанными ресурсами."""
-    if not (
-        snapshot.get("error") == "cleanup_failed"
-        and snapshot.get("closed") is False
-        and snapshot.get("window_visible") is True
-        and snapshot.get("can_stop") is True
-        and snapshot.get("status") == "CleanupError"
-        and process_alive
-        and engine_alive
-        and listener_held
-    ):
-        raise RuntimeError(
-            "cleanup_failed не подтверждает удержание ресурсов и видимость диагностики"
+@contextmanager
+def fake_helper(log: Path) -> Iterator[str]:
+    """Частная системная шина с fake helper (сценарий normal).
+
+    Stop оставляет блокировку `verified_rules`, Unlock снимает её.
+    """
+    daemon = subprocess.Popen(
+        ["dbus-daemon", "--session", "--nofork", "--print-address=1"],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert daemon.stdout is not None
+        address = daemon.stdout.readline().strip()
+        service = subprocess.Popen(
+            [
+                sys.executable,
+                str(SYSTEM_SMOKE),
+                "--fixture",
+                address,
+                "normal",
+                str(log),
+            ],
+            stdout=subprocess.PIPE,
+            text=True,
         )
+        try:
+            assert service.stdout is not None
+            if service.stdout.readline().strip() != "ready":
+                raise RuntimeError("Не запущен собственный fake helper")
+            yield address
+        finally:
+            service.terminate()
+            service.wait(timeout=5)
+    finally:
+        daemon.terminate()
+        daemon.wait(timeout=5)
 
 
-def active(
-    binary: Path, engines: Path, output: Path, cleanup_negative: str | None = None
-) -> None:
-    """Настоящие Qt SNI, IPC relaunch и SOCKS traffic без пользовательской bus."""
+def tray_steps(subscription: str) -> list[dict[str, object]]:
+    """Сценарий трея: подключение, скрытие, отключение, снятие блокировки, выход."""
+    connected = {"can_stop": True, "status": "TunnelStarting"}
+    return [
+        step(
+            {"ready": True},
+            "add_source",
+            name="Локальный",
+            url=subscription,
+            local_exception=True,
+            route="direct",
+        ),
+        step({"sources_count": 1, "busy": False}, "refresh"),
+        step({"profiles_count": 1, "busy": False}, "select_profile", id=1, revision=1),
+        {
+            "when": {"selected_profile": 1, "can_connect": True},
+            "ui": {"action": "menuConnect"},
+        },
+        # Активная системная сессия: трей «Подключено» с галочкой.
+        {"when": {**connected, "tray_state": "connected"}, "ui": {"action": "close"}},
+        {
+            "when": {"can_stop": True, "tray_available": True},
+            "ui_when": {"window": {"visible": True}},
+            "ui": {"action": "close"},
+        },
+        {
+            "when": {"can_stop": True},
+            "ui_when": {"window": {"visible": True}},
+            "ui": {"action": "menuDisconnect"},
+        },
+        # Блокировка kill switch после Stop не выглядит ни подключением,
+        # ни отключением.
+        {
+            "when": {
+                "status": "VerifiedRules",
+                "can_stop": False,
+                "system_busy": False,
+                "tray_state": "attention",
+            },
+            "command": {"command": "system_unlock"},
+        },
+        {
+            "when": {
+                "system_state": "NoManagedPolicy",
+                "system_busy": False,
+                "can_connect": True,
+                "tray_state": "disconnected",
+            },
+            "ui": {"action": "menuConnect"},
+        },
+        {"when": {**connected, "tray_state": "connected"}, "ui": {"action": "quit"}},
+    ]
+
+
+# Значение счётчика step в trace сразу после close активной сессии.
+HIDDEN_STEP = 5
+
+
+def active(binary: Path, output: Path) -> None:
+    """Настоящие Qt SNI, IPC relaunch и системная сессия с fake helper."""
     output.mkdir(parents=True, exist_ok=False)
     import dbus
     import dbus.service
     from dbus.mainloop.glib import DBusGMainLoop
     from gi.repository import GLib
 
-    if cleanup_negative:
-        enable_subreaper()
     DBusGMainLoop(set_as_default=True)
     bus = dbus.SessionBus(private=True)
     bus.set_exit_on_disconnect(False)
@@ -189,80 +231,15 @@ def active(
                 QT_QPA_PLATFORMTHEME="kde",
                 QT_QUICK_BACKEND="software",
             )
-            port, socks = free_port(), free_port()
             handler = type(
                 "LocalFixture",
                 (Fixture,),
-                {"body": f"vless://{UUID}@127.0.0.1:{port}#Локальный".encode()},
+                {"body": b"trojan://synthetic@192.0.2.1:443#Synthetic"},
             )
             server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
             http = threading.Thread(target=server.serve_forever)
             http.start()
-            steps = [
-                step(
-                    {"ready": True},
-                    "add_source",
-                    name="Локальный",
-                    url=f"http://127.0.0.1:{server.server_port}/",
-                    local_exception=True,
-                    route="direct",
-                ),
-                step({"sources_count": 1, "busy": False}, "refresh"),
-                step(
-                    {"profiles_count": 1, "busy": False},
-                    "select_profile",
-                    id=1,
-                    revision=1,
-                ),
-                step(
-                    {"selected_profile": 1},
-                    "set_probe_target",
-                    url="https://127.0.0.1:1/",
-                    expected_status=204,
-                ),
-                {
-                    "when": {"selected_profile": 1, "probe_custom": True},
-                    "ui": {"action": "menuConnect"},
-                },
-                {
-                    "when": {"can_stop": True, "status": "Limited"},
-                    "ui": {"action": "close"},
-                },
-                {
-                    "when": {"can_stop": True, "tray_available": True},
-                    "ui_when": {"window": {"visible": True}},
-                    "ui": {"action": "close"},
-                },
-                {
-                    "when": {"can_stop": True},
-                    "ui_when": {"window": {"visible": True}},
-                    "ui": {"action": "menuDisconnect"},
-                },
-                {
-                    "when": {"status": "Disconnected", "can_stop": False},
-                    "ui": {"action": "menuConnect"},
-                },
-                {
-                    "when": {"status": "Limited", "can_stop": True},
-                    "ui": {"action": "quit"},
-                },
-            ]
-            if cleanup_negative:
-                steps = steps[:6] + [
-                    {
-                        "when": {"can_stop": True, "status": "Limited"},
-                        "ui": {
-                            "action": "quit"
-                            if cleanup_negative == "quit"
-                            else "menuDisconnect"
-                        },
-                    },
-                    {
-                        "when": {"error": "cleanup_failed", "closed": False},
-                        "ui_when": {"window": {"visible": True}},
-                        "ui": {"action": "close"},
-                    },
-                ]
+            steps = tray_steps(f"http://127.0.0.1:{server.server_port}/")
             script = root / "script.json"
             script.write_text(json.dumps({"steps": steps}, ensure_ascii=False))
             trace = output / "trace.jsonl"
@@ -272,30 +249,18 @@ def active(
                 "--data-dir",
                 str(root / "data"),
                 "--engine-dir",
-                str(engines),
-                "--listen-port",
-                str(socks),
+                str(root / "empty-engines"),
             ]
             try:
-                with peer(
-                    engines / "xray-26.10.31/xray",
-                    "xray",
-                    root,
-                    port=port,
-                    target_ports=str(server.server_port),
-                ):
-                    baseline_children = direct_children() if cleanup_negative else set()
+                with fake_helper(output / "rpc.jsonl") as address:
+                    os.environ["DBUS_SYSTEM_BUS_ADDRESS"] = address
                     process = subprocess.Popen(
                         command
                         + ["--smoke-script", str(script), "--smoke-trace", str(trace)],
                         stderr=(output / "stderr.log").open("wb"),
                         start_new_session=True,
-                        stdin=subprocess.PIPE
-                        if cleanup_negative
-                        else subprocess.DEVNULL,
+                        stdin=subprocess.DEVNULL,
                     )
-                    core_fds: list[int] = []
-                    release_sent = False
                     try:
                         deadline = time.monotonic() + 35
                         hidden = False
@@ -309,132 +274,13 @@ def active(
                                 else []
                             )
                             if any(
-                                e.get("step") == 6
+                                e.get("step") == HIDDEN_STEP
                                 and e.get("window_visible") is False
-                                and e.get("status") == "Limited"
+                                and e.get("status") == "TunnelStarting"
+                                and e.get("tray_state") == "connected"
                                 for e in events
                             ):
                                 hidden = True
-                                children = {
-                                    pid
-                                    for task in Path(
-                                        f"/proc/{process.pid}/task"
-                                    ).iterdir()
-                                    for pid in (task / "children").read_text().split()
-                                }
-                                core_fds = [os.pidfd_open(int(pid)) for pid in children]
-                                if len(children) != 1:
-                                    raise RuntimeError(
-                                        "Ожидалось ровно одно активное ядро"
-                                    )
-                                subprocess.run(
-                                    [
-                                        "curl",
-                                        "--silent",
-                                        "--fail",
-                                        "--max-time",
-                                        "3",
-                                        "--noproxy",
-                                        "",
-                                        "--socks5-hostname",
-                                        f"127.0.0.1:{socks}",
-                                        f"http://127.0.0.1:{server.server_port}/",
-                                    ],
-                                    check=True,
-                                    stdout=subprocess.DEVNULL,
-                                )
-                                if cleanup_negative:
-                                    negative_deadline = time.monotonic() + 5
-                                    failure = None
-                                    while time.monotonic() < negative_deadline:
-                                        snapshots = [
-                                            json.loads(line)
-                                            for line in trace.read_text().splitlines()
-                                        ]
-                                        failures = [
-                                            event
-                                            for event in snapshots
-                                            if event.get("error") == "cleanup_failed"
-                                            and event.get("window_visible") is True
-                                            and event.get("step") == len(steps)
-                                        ]
-                                        if failures:
-                                            failure = failures[-1]
-                                            break
-                                        time.sleep(0.05)
-                                    # Проверяем устойчивое no-exit, затем реальный listener и PID.
-                                    time.sleep(0.5)
-                                    alive = (
-                                        os.waitid(
-                                            os.P_PID,
-                                            process.pid,
-                                            os.WEXITED | os.WNOHANG | os.WNOWAIT,
-                                        )
-                                        is None
-                                    )
-                                    with socket.socket() as probe:
-                                        held = (
-                                            probe.connect_ex(("127.0.0.1", socks)) == 0
-                                        )
-                                    assert_cleanup_retained(
-                                        failure or {},
-                                        process_alive=alive,
-                                        engine_alive=all(
-                                            Path(f"/proc/{pid}").exists()
-                                            for pid in children
-                                        ),
-                                        listener_held=held,
-                                    )
-                                    for filename in (
-                                        "backend.jsonl",
-                                        "diagnostics.json",
-                                    ):
-                                        (output / filename).write_bytes(
-                                            (root / filename).read_bytes()
-                                        )
-                                    backend_events = [
-                                        json.loads(line)
-                                        for line in (root / "backend.jsonl")
-                                        .read_text()
-                                        .splitlines()
-                                    ]
-                                    keys = ("error", "closed", "status", "can_stop")
-                                    if not any(
-                                        all(
-                                            event.get(key) == failure.get(key)
-                                            for key in keys
-                                        )
-                                        for event in backend_events
-                                    ):
-                                        raise RuntimeError(
-                                            "Qt snapshot не найден в actual DesktopHost callback"
-                                        )
-                                    diagnostics = json.loads(
-                                        (root / "diagnostics.json").read_text()
-                                    )
-                                    if not any(
-                                        error.get("message_key") == "cleanup_failed"
-                                        for error in diagnostics.get("errors", [])
-                                    ):
-                                        raise RuntimeError(
-                                            "Нет cleanup_failed в экспорте диагностики"
-                                        )
-                                    (output / "held.json").write_text(
-                                        json.dumps(
-                                            {
-                                                "mode": cleanup_negative,
-                                                "snapshot": failure,
-                                                "process_alive": alive,
-                                                "engine_pids": sorted(children),
-                                                "listener_held": held,
-                                            }
-                                        )
-                                    )
-                                    assert process.stdin is not None
-                                    process.stdin.write(b"r")
-                                    process.stdin.flush()
-                                    release_sent = True
-                                    break
                                 # Исчезновение владельца и новый владелец на private bus.
                                 registrations_before = len(registered)
                                 owner_before = bus.get_unique_name()
@@ -471,96 +317,43 @@ def active(
                                 break
                             time.sleep(0.05)
                         code = wait_exit(process, 8)
-                        if cleanup_negative:
-                            (output / "backend-final.jsonl").write_bytes(
-                                (root / "backend.jsonl").read_bytes()
-                            )
-                        if (
-                            not hidden
-                            or (not cleanup_negative and len(registered) < 2)
-                            or code != 0
-                        ):
+                        if not hidden or len(registered) < 2 or code != 0:
                             raise RuntimeError(
                                 f"Active tray: hidden={hidden}, registered={bool(registered)}, exit={code}"
                             )
                         events = [
                             json.loads(line) for line in trace.read_text().splitlines()
                         ]
-                        if not events[-1].get("closed") or events[-1].get(
-                            "step"
-                        ) != len(steps):
-                            raise RuntimeError(
-                                "Quit не подтвердил завершение всех шагов"
-                            )
-                        if any(Path(f"/proc/{pid}").exists() for pid in children):
-                            raise RuntimeError("После Quit осталось первое ядро")
-                        with socket.socket() as probe:
-                            if probe.connect_ex(("127.0.0.1", socks)) == 0:
-                                raise RuntimeError(
-                                    "После Quit SOCKS listener остался открыт"
-                                )
+                        check_active_trace(events, len(steps))
+                        calls = [
+                            json.loads(line)["method"]
+                            for line in (output / "rpc.jsonl").read_text().splitlines()
+                        ]
+                        if calls.count("Apply") != 2 or "Unlock" not in calls:
+                            raise RuntimeError("Fake helper не подтвердил две сессии")
                         (output / "result.json").write_text(
                             json.dumps(
                                 {
-                                    "hidden_traffic": True,
-                                    "relaunch": not cleanup_negative,
-                                    "watcher_restart": not cleanup_negative,
-                                    "cleanup_negative": cleanup_negative,
-                                    "menu_connect_disconnect": not cleanup_negative
-                                    or cleanup_negative == "stop",
-                                    "cleanup_failed_retained": bool(cleanup_negative),
+                                    "hidden_session": True,
+                                    "relaunch": True,
+                                    "watcher_restart": True,
+                                    "menu_connect_disconnect": True,
+                                    "tray_states": sorted(
+                                        {
+                                            event["tray_state"]
+                                            for event in events
+                                            if "tray_state" in event
+                                        }
+                                    ),
                                     "stop_quit": True,
                                     "registered": len(registered),
                                 }
                             )
                         )
                     finally:
-                        # PID Qt ещё не reap: его непосредственные дети принадлежат стенду.
-                        if not core_fds:
-                            try:
-                                tasks = Path(f"/proc/{process.pid}/task")
-                                pending = {
-                                    pid
-                                    for task in tasks.iterdir()
-                                    for pid in (task / "children").read_text().split()
-                                }
-                                for pid in pending:
-                                    try:
-                                        core_fds.append(os.pidfd_open(int(pid)))
-                                    except ProcessLookupError:
-                                        pass
-                            except FileNotFoundError:
-                                pass
-                        if cleanup_negative and process.stdin is not None:
-                            try:
-                                if not release_sent:
-                                    process.stdin.write(b"r")
-                                    process.stdin.flush()
-                            except BrokenPipeError:
-                                pass  # Fixture уже завершён; ниже выполняется reap/kill.
-                            finally:
-                                try:
-                                    process.stdin.close()
-                                except BrokenPipeError:
-                                    pass  # Повторный flush после закрытия fixture pipe.
-
-                            try:
-                                wait_exit(process, 5)
-                            except subprocess.TimeoutExpired:
-                                pass
-                        try:
-                            stop_group(process)
-                        finally:
-                            for descriptor in core_fds:
-                                try:
-                                    signal.pidfd_send_signal(descriptor, signal.SIGKILL)
-                                except ProcessLookupError:
-                                    pass
-                                finally:
-                                    os.close(descriptor)
-                            if cleanup_negative:
-                                reap_adopted(baseline_children)
+                        stop_group(process)
             finally:
+                os.environ.pop("DBUS_SYSTEM_BUS_ADDRESS", None)
                 server.shutdown()
                 server.server_close()
                 http.join(timeout=3)
@@ -577,13 +370,32 @@ def active(
                     raise RuntimeError("GLib thread не завершился за 3 секунды")
 
 
+def check_active_trace(events: list[dict], steps: int) -> None:
+    """Все шаги пройдены, а «Подключено» в трее бывает только при TunnelStarting."""
+    if not events or not events[-1].get("closed") or events[-1].get("step") != steps:
+        raise RuntimeError("Quit не подтвердил завершение всех шагов")
+    if any(
+        (event.get("tray_state") == "connected")
+        != (event.get("status") == "TunnelStarting")
+        for event in events
+    ):
+        raise RuntimeError("Трей и статус системной сессии расходятся")
+    if not {"connected", "attention", "disconnected"} <= {
+        event.get("tray_state") for event in events
+    }:
+        raise RuntimeError("Trace не прошёл подключение, блокировку и отключение")
+
+
 def main() -> int:
     """Запустить проверку, не подключаясь к пользовательской D-Bus."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--engine-dir", type=Path)
-    parser.add_argument("--cleanup-negative", choices=("stop", "quit"))
+    parser.add_argument(
+        "--active",
+        action="store_true",
+        help="SNI-трей и системная сессия с fake helper на частной шине",
+    )
     parser.add_argument("--isolated", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not args.isolated:
@@ -597,26 +409,12 @@ def main() -> int:
                 "--output",
                 str(args.output.resolve()),
                 "--isolated",
-                *(
-                    ["--cleanup-negative", args.cleanup_negative]
-                    if args.cleanup_negative
-                    else []
-                ),
-                *(
-                    ["--engine-dir", str(args.engine_dir.resolve())]
-                    if args.engine_dir
-                    else []
-                ),
+                *(["--active"] if args.active else []),
             ],
             check=False,
         ).returncode
-    if args.engine_dir:
-        active(
-            args.binary.resolve(strict=True),
-            args.engine_dir.resolve(strict=True),
-            args.output.resolve(),
-            args.cleanup_negative,
-        )
+    if args.active:
+        active(args.binary.resolve(strict=True), args.output.resolve())
     else:
         run(args.binary.resolve(strict=True), args.output.resolve())
     return 0

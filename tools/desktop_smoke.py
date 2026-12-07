@@ -19,6 +19,12 @@ from engine_smoke import run_sandbox
 LOG = logging.getLogger("desktop-smoke")
 
 
+# Ключи trayState() в application.cpp: без текста, только перечень.
+TRAY_STATES = frozenset(
+    {"connected", "attention", "error", "pending", "unknown", "disconnected"}
+)
+
+
 def validate_trace_metadata(events: list[dict[str, Any]]) -> None:
     """Отклоняет поля вне безопасной схемы smoke trace."""
     allowed = {
@@ -41,6 +47,7 @@ def validate_trace_metadata(events: list[dict[str, Any]]) -> None:
         "probe_present",
         "window_visible",
         "tray_available",
+        "tray_state",
     }
     if any(set(event) - allowed for event in events):
         raise RuntimeError("Trace содержит поля вне разрешённых metadata")
@@ -48,6 +55,9 @@ def validate_trace_metadata(events: list[dict[str, Any]]) -> None:
         for key in ("window_visible", "tray_available"):
             if key in event and type(event[key]) is not bool:
                 raise RuntimeError("Lifecycle metadata должны быть булевыми")
+        state = event.get("tray_state", "disconnected")
+        if not isinstance(state, str) or state not in TRAY_STATES:
+            raise RuntimeError("tray_state вне перечня состояний трея")
 
 
 class Fixture(BaseHTTPRequestHandler):
