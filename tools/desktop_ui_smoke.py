@@ -370,8 +370,10 @@ def script(url: str, width: int, height: int) -> list[dict[str, object]]:
     # «Запуск»: только два переключателя; цели автоподключения ещё нет —
     # подключение не удалось, а запоминается лишь успешное.
     click("homeButton")
+    click("settingsScheduleButton")
+    # expect — предусловие следующего действия: раздел «Запуск» уже открыт.
     click(
-        "settingsScheduleButton",
+        "homeButton",
         expect={
             "autostartIntoTray": {"visible": True, "checked": False},
             "startupAutoconnect": {"visible": True, "checked": False},
@@ -382,7 +384,6 @@ def script(url: str, width: int, height: int) -> list[dict[str, object]]:
         },
         capture="startup.png",
     )
-    click("homeButton")
     click("settingsAppearanceButton")
     steps.append(
         ui(
