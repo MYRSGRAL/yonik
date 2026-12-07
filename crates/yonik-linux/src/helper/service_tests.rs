@@ -825,3 +825,117 @@ async fn native_eligibility_default_host_is_data_only_and_honors_cancel() {
     assert_eq!(host.effects.load(Ordering::SeqCst), 0);
     assert_eq!(host.profile_prepares.load(Ordering::SeqCst), 0);
 }
+
+#[test]
+fn refusal_reason_is_closed_snake_case_and_optional_on_wire() {
+    let mut seen = std::collections::HashSet::new();
+    for reason in UnsupportedReason::ALL {
+        let text = reason.as_str();
+        assert!(seen.insert(text), "{text}");
+        assert!(
+            text.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'),
+            "{text}"
+        );
+        assert_eq!(UnsupportedReason::from_wire(text), Some(reason));
+        for error in [
+            ServiceError::Refused(reason),
+            ServiceError::Prepared(PreparedError::Refused(reason)),
+            ServiceError::from(as_prepared(ServiceError::Refused(reason))),
+        ] {
+            assert_eq!(error.reason(), Some(reason));
+            let body: serde_json::Value = serde_json::from_str(&error_body(error)).unwrap();
+            assert_eq!(
+                body,
+                serde_json::json!({"version":1,"error":"unsupported","reason":text})
+            );
+        }
+    }
+    assert_eq!(UnsupportedReason::from_wire("future_reason"), None);
+    assert_eq!(UnsupportedReason::from_wire(""), None);
+    // Отказ без причины и прочие ошибки сохраняют прежнюю форму без reason.
+    for (error, code) in [
+        (ServiceError::Unsupported, "unsupported"),
+        (
+            ServiceError::Prepared(PreparedError::Unsupported),
+            "unsupported",
+        ),
+        (ServiceError::Busy, "busy"),
+        (ServiceError::Unavailable, "unavailable"),
+        (ServiceError::InvalidRequest, "invalid_request"),
+    ] {
+        assert_eq!(error.reason(), None);
+        let body: serde_json::Value = serde_json::from_str(&error_body(error)).unwrap();
+        assert_eq!(body, serde_json::json!({"version":1,"error":code}));
+    }
+}
+
+struct RefusingHost(UnsupportedReason);
+impl ProtectionHost for RefusingHost {
+    type Artifact = Artifact;
+    async fn prepare(
+        &mut self,
+        _: u32,
+        _: bool,
+        _: Cancellation,
+    ) -> Result<(Artifact, PreparedContext), ServiceError> {
+        Err(ServiceError::Unsupported)
+    }
+    async fn prepare_profile(
+        &mut self,
+        _: u32,
+        _: SystemProfileRequest,
+        _: Cancellation,
+    ) -> Result<(Artifact, PreparedContext), ServiceError> {
+        Err(ServiceError::Refused(self.0))
+    }
+    fn context(&self, _: u32) -> Result<PreparedContext, ServiceError> {
+        Err(ServiceError::Unavailable)
+    }
+    async fn apply(
+        &mut self,
+        _: u32,
+        _: &Artifact,
+        _: Cancellation,
+    ) -> Result<ProtectionState, ServiceError> {
+        Err(ServiceError::Unavailable)
+    }
+    async fn stop(&mut self, _: u32, _: Cancellation) -> Result<ProtectionState, ServiceError> {
+        Err(ServiceError::Unavailable)
+    }
+    async fn unlock(&mut self, _: u32, _: Cancellation) -> Result<ProtectionState, ServiceError> {
+        Err(ServiceError::Unavailable)
+    }
+    async fn state(&mut self, _: u32, _: Cancellation) -> Result<ProtectionState, ServiceError> {
+        Ok(ProtectionState::NoManagedPolicy)
+    }
+}
+
+/// Причина проходит factory брокера (`PreparedError`) и доходит до тела ошибки.
+#[tokio::test]
+async fn prepared_refusal_keeps_reason_through_broker_and_bus() {
+    let f = Fixture::real_host(RefusingHost(UnsupportedReason::VpnConflict)).await;
+    let error_json = |result: Result<serde_json::Value, zbus::Error>| {
+        let Err(zbus::Error::MethodError(name, _, reply)) = result else {
+            panic!("ожидалась D-Bus ошибка helper")
+        };
+        assert_eq!(name.as_str(), "cloud.highpriority.yonik.Network1.Error");
+        let (json,): (String,) = reply.body().deserialize().unwrap();
+        serde_json::from_str::<serde_json::Value>(&json).unwrap()
+    };
+    assert_eq!(
+        error_json(f.call("Prepare", &profile_frame()).await),
+        serde_json::json!({"version":1,"error":"unsupported","reason":"vpn_conflict"})
+    );
+    // Общий отказ без причины не получает поле reason.
+    assert_eq!(
+        error_json(
+            f.call(
+                "Prepare",
+                r#"{"version":1,"mode":"public_protection","allow_lan":false}"#,
+            )
+            .await
+        ),
+        serde_json::json!({"version":1,"error":"unsupported"})
+    );
+    f.shutdown().await;
+}

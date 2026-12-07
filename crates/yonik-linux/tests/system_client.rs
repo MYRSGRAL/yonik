@@ -286,6 +286,48 @@ async fn real_bus_contract_errors_cancellation_and_owner_fence() {
             Err(expected)
         );
     }
+    // Поле reason необязательно: прежний helper без него и будущая причина
+    // дают общий отказ, а не ошибку протокола.
+    use yonik_linux::system_client::UnsupportedReason;
+    let mut reasons = vec![
+        (
+            "{\"version\":1,\"error\":\"unsupported\"}".to_owned(),
+            ClientError::Unsupported(None),
+        ),
+        (
+            "{\"version\":1,\"error\":\"unsupported\",\"reason\":\"future_reason\"}".to_owned(),
+            ClientError::Unsupported(None),
+        ),
+        (
+            "{\"version\":1,\"error\":\"unsupported\",\"reason\":null}".to_owned(),
+            ClientError::Unsupported(None),
+        ),
+        (
+            "{\"version\":1,\"error\":\"busy\",\"reason\":\"vpn_conflict\"}".to_owned(),
+            ClientError::Busy,
+        ),
+        (
+            "{\"version\":1,\"error\":\"unsupported\",\"reason\":42}".to_owned(),
+            ClientError::Protocol,
+        ),
+    ];
+    for reason in UnsupportedReason::ALL {
+        reasons.push((
+            format!(
+                "{{\"version\":1,\"error\":\"unsupported\",\"reason\":\"{}\"}}",
+                reason.as_str()
+            ),
+            ClientError::Unsupported(Some(reason)),
+        ));
+    }
+    for (json, expected) in reasons {
+        *response.lock().await = format!("error:{json}");
+        assert_eq!(
+            client.state(deadline(), cancel.clone()).await,
+            Err(expected),
+            "{json}"
+        );
+    }
     assert_eq!(
         client
             .stop(Instant::now() + Duration::from_millis(30), cancel.clone())
@@ -567,7 +609,7 @@ async fn adapter_gate_revision_and_unknown_cleanup() {
                     .unwrap();
                 Ok(())
             } else {
-                Err(ClientError::Unsupported)
+                Err(ClientError::Unsupported(None))
             }
         );
         if system_tun {

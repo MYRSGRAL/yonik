@@ -23,6 +23,8 @@ const MAX_JSON: usize = 64 * 1024;
 const DBUS_START_REPLY_SUCCESS: u32 = 1;
 const DBUS_START_REPLY_ALREADY_RUNNING: u32 = 2;
 
+pub use crate::helper::UnsupportedReason;
+
 struct FakeDnsProfile<'a> {
     domains: &'a [String],
     policy: Option<&'a yonik_engine::policy_wire::SystemPolicy>,
@@ -32,7 +34,8 @@ struct FakeDnsProfile<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClientError {
     InvalidRequest,
-    Unsupported,
+    /// `None` — причина не передана или незнакома этому клиенту.
+    Unsupported(Option<UnsupportedReason>),
     Busy,
     Denied,
     InvalidHandle,
@@ -121,11 +124,15 @@ struct StateReply {
     version: u32,
     state: State,
 }
+/// Без `deny_unknown_fields` (ADR-017): новое поле в ответе об ошибке от более
+/// свежего helper не должно превращать известный отказ в ошибку протокола.
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ErrorReply {
     version: u32,
     error: String,
+    /// Helper без поля `reason` остаётся совместимым.
+    #[serde(default)]
+    reason: Option<String>,
 }
 fn decode<T: serde::de::DeserializeOwned>(json: &str) -> Result<T, ClientError> {
     if json.len() > MAX_JSON || !json.trim_start().starts_with('{') {
@@ -159,7 +166,12 @@ fn helper_error(json: &str) -> ClientError {
     }
     match reply.error.as_str() {
         "invalid_request" => ClientError::InvalidRequest,
-        "unsupported" => ClientError::Unsupported,
+        "unsupported" => ClientError::Unsupported(
+            reply
+                .reason
+                .as_deref()
+                .and_then(UnsupportedReason::from_wire),
+        ),
         "busy" => ClientError::Busy,
         "authorization" => ClientError::Denied,
         "invalid_handle" => ClientError::InvalidHandle,
@@ -458,7 +470,7 @@ impl SystemClient {
             .await
         {
             Ok(json) => json,
-            Err(ClientError::Unsupported) => {
+            Err(ClientError::Unsupported(_)) => {
                 return Ok(NativePrepareEligibility {
                     version: 1,
                     can_prepare_attribution: false,
@@ -790,7 +802,7 @@ impl SystemClient {
             .await?
             .canonical_fd_transport
         {
-            return Err(ClientError::Unsupported);
+            return Err(ClientError::Unsupported(None));
         }
         let intent = request.digest().map_err(|_| ClientError::InvalidRequest)?;
         let json = request.encode().map_err(|_| ClientError::InvalidRequest)?;
@@ -883,6 +895,48 @@ pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(60);
 pub mod output;
 
 pub use output::PreparedOutput;
+
+#[cfg(test)]
+mod error_reply_tests {
+    use super::*;
+
+    #[test]
+    fn extra_error_fields_keep_the_same_classification() {
+        for (plain, expected) in [
+            (
+                r#"{"version":1,"error":"unsupported","reason":"vpn_conflict""#,
+                ClientError::Unsupported(Some(UnsupportedReason::VpnConflict)),
+            ),
+            (
+                r#"{"version":1,"error":"unsupported""#,
+                ClientError::Unsupported(None),
+            ),
+            (r#"{"version":1,"error":"busy""#, ClientError::Busy),
+            (r#"{"version":1,"error":"future""#, ClientError::Protocol),
+        ] {
+            assert_eq!(helper_error(&format!("{plain}}}")), expected, "{plain}");
+            let extended = format!(r#"{plain},"stage":"route_check","hint":{{"n":1}}}}"#);
+            assert_eq!(helper_error(&extended), expected, "{extended}");
+        }
+    }
+
+    #[test]
+    fn error_reply_still_requires_version_and_code() {
+        for json in [
+            r#"{"error":"busy","stage":"route_check"}"#,
+            r#"{"version":1,"stage":"route_check"}"#,
+            r#"{"version":2,"error":"busy","stage":"route_check"}"#,
+            r#"{"version":1,"error":"busy","version":1}"#,
+        ] {
+            assert_eq!(helper_error(json), ClientError::Protocol, "{json}");
+        }
+        let oversized = format!(
+            r#"{{"version":1,"error":"busy","stage":"{}"}}"#,
+            "x".repeat(MAX_JSON)
+        );
+        assert_eq!(helper_error(&oversized), ClientError::Protocol);
+    }
+}
 
 #[cfg(test)]
 mod tests {

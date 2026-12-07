@@ -6,13 +6,13 @@ use yonik_engine::Engine;
 use yonik_import::ServerIntent;
 use yonik_linux::{
     Cancellation,
-    system_client::{ClientError, PreparedOutput, State, SystemClient},
+    system_client::{ClientError, PreparedOutput, State, SystemClient, UnsupportedReason},
 };
 
 pub(crate) fn ensure_engine_available(engine: Engine) -> Result<(), ClientError> {
     match engine {
         Engine::Xray => Ok(()),
-        Engine::SingBox => Err(ClientError::Unsupported),
+        Engine::SingBox => Err(ClientError::Unsupported(None)),
     }
 }
 
@@ -27,7 +27,7 @@ pub(crate) fn validate_fake_dns_policy(
         return Ok(());
     }
     yonik_engine::validate_scoped_fake_dns_policy(policy, suffixes)
-        .map_err(|_| ClientError::Unsupported)
+        .map_err(|_| ClientError::Unsupported(Some(UnsupportedReason::Policy)))
 }
 
 pub(crate) struct FakeDnsOptions {
@@ -123,7 +123,7 @@ impl SystemSession {
             .await?
             .system_tun
         {
-            return Err(ClientError::Unsupported);
+            return Err(ClientError::Unsupported(None));
         }
         let prepared = self
             .client
@@ -162,7 +162,7 @@ impl SystemSession {
                     .await?
                     .can_prepare_attribution)
         {
-            return Err(ClientError::Unsupported);
+            return Err(ClientError::Unsupported(None));
         }
         let prepared = self
             .client
@@ -222,7 +222,7 @@ impl SystemSession {
         self.fence(revision)?;
         cancel.check().map_err(|_| ClientError::Cancelled)?;
         yonik_linux::full_profile_request_preflight(yonik_linux::FullProfileMode::System, request)
-            .map_err(|_| ClientError::Unsupported)?;
+            .map_err(|_| ClientError::Unsupported(None))?;
         let prepared = self
             .client
             .prepare_full_profile(request, deadline, cancel.clone())

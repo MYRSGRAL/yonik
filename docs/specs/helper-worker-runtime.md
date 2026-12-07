@@ -21,7 +21,13 @@ launcher копирует проверенный image в собственный
 среда очищена, stdout/stderr подавлены. Пользовательские SSL_CERT_* не наследуются.
 
 Check запускает version/config-check без runtime сетевых capability и отвечает
-Checked только после успеха. Run отвечает Accepted перед exec; это не Applied
+Checked (статус ACK `1`) только после успеха. Если сама проверка конфига
+(`xray run -test`, `sing-box check`) завершилась ненулевым кодом, Check отвечает
+Rejected (статус `3`) и завершается ошибкой: helper сообщает клиенту
+`unsupported` с причиной `engine_config_rejected`. Stderr ядра по-прежнему не
+захватывается. Прочие сбои Check (запуск, версия, таймаут, канал) ACK не дают и
+у helper считаются сбоем инфраструктуры (`unavailable`). Статус `3` допустим
+только для Check. Run отвечает Accepted (статус `2`) перед exec; это не Applied
 и не подтверждение TUN/сети. Нужны проверка unit/PID/invocation и actual health.
 
 ## Фиксированные units

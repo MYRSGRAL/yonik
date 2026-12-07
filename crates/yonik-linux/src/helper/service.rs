@@ -37,10 +37,83 @@ pub enum ProtectionState {
     Unknown,
 }
 
+/// Закрытый перечень уточнений отказа `unsupported`.
+///
+/// Значение уходит в IPC (`reason`) и в журнал helper; новые варианты
+/// добавляются только вместе с клиентским разбором и текстом desktop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum UnsupportedReason {
+    /// Политика маршрутизации не поддерживается выбранным путём helper.
+    Policy,
+    /// Атрибуция приложений недоступна на этом хосте или для этого клиента.
+    AttributionUnavailable,
+    /// Адрес или транспорт сервера нельзя использовать в системном TUN.
+    ServerEndpoint,
+    /// Штатный DNS ответил NXDOMAIN или REFUSED на имя сервера прокси.
+    ServerNameUnresolved,
+    /// Схема системного DNS (`/etc/resolv.conf`, resolved) не поддержана.
+    ResolverLayout,
+    /// DNS-over-TLS системного резолвера нельзя безопасно обслужить.
+    ResolverTls,
+    /// Маршрут к прокси или к DNS конфликтует с другим VPN.
+    VpnConflict,
+    /// Маршрут к серверу прокси не подходит для закрепления.
+    ProxyRoute,
+    /// Маршрут к системному DNS не идёт через допустимый линк.
+    DnsRoute,
+    /// Ядро прокси отвергло собранную конфигурацию при проверке.
+    EngineConfigRejected,
+    /// Не удалось опубликовать DNS туннеля при Apply.
+    DnsPublication,
+}
+
+impl UnsupportedReason {
+    pub const ALL: [Self; 11] = [
+        Self::Policy,
+        Self::AttributionUnavailable,
+        Self::ServerEndpoint,
+        Self::ServerNameUnresolved,
+        Self::ResolverLayout,
+        Self::ResolverTls,
+        Self::VpnConflict,
+        Self::ProxyRoute,
+        Self::DnsRoute,
+        Self::EngineConfigRejected,
+        Self::DnsPublication,
+    ];
+
+    /// Стабильный wire-идентификатор (snake_case).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Policy => "policy",
+            Self::AttributionUnavailable => "attribution_unavailable",
+            Self::ServerEndpoint => "server_endpoint",
+            Self::ServerNameUnresolved => "server_name_unresolved",
+            Self::ResolverLayout => "resolver_layout",
+            Self::ResolverTls => "resolver_tls",
+            Self::VpnConflict => "vpn_conflict",
+            Self::ProxyRoute => "proxy_route",
+            Self::DnsRoute => "dns_route",
+            Self::EngineConfigRejected => "engine_config_rejected",
+            Self::DnsPublication => "dns_publication",
+        }
+    }
+
+    /// Незнакомое значение не ошибка протокола: клиент показывает общий текст.
+    pub fn from_wire(value: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|reason| reason.as_str() == value)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ServiceError {
     InvalidRequest,
+    /// Отказ без уточнения причины.
     Unsupported,
+    /// Отказ с причиной из закрытого перечня.
+    Refused(UnsupportedReason),
     Busy,
     Authorization(AuthorizationError),
     Prepared(PreparedError),
@@ -84,10 +157,14 @@ impl std::fmt::Display for ServiceError {
 }
 impl std::error::Error for ServiceError {}
 impl ServiceError {
-    fn code(self) -> &'static str {
+    pub(super) fn code(self) -> &'static str {
         match self {
             Self::InvalidRequest => "invalid_request",
-            Self::Unsupported | Self::Prepared(PreparedError::Unsupported) => "unsupported",
+            Self::Unsupported
+            | Self::Refused(_)
+            | Self::Prepared(PreparedError::Unsupported | PreparedError::Refused(_)) => {
+                "unsupported"
+            }
             Self::Busy | Self::Prepared(PreparedError::Capacity) => "busy",
             Self::Authorization(_) | Self::Prepared(PreparedError::Authorization(_)) => {
                 "authorization"
@@ -99,6 +176,51 @@ impl ServiceError {
             Self::Prepared(_) | Self::Unavailable => "unavailable",
         }
     }
+
+    /// Причина отказа `unsupported`, если она известна.
+    pub fn reason(self) -> Option<UnsupportedReason> {
+        match self {
+            Self::Refused(reason) | Self::Prepared(PreparedError::Refused(reason)) => Some(reason),
+            _ => None,
+        }
+    }
+
+    /// Уточняет только отказ без причины; прочие ошибки и уже известная
+    /// причина сохраняются. Применяется на границе подсистемы.
+    pub(super) fn or_reason(self, reason: UnsupportedReason) -> Self {
+        match self {
+            Self::Unsupported => Self::Refused(reason),
+            Self::Prepared(PreparedError::Unsupported) => {
+                Self::Prepared(PreparedError::Refused(reason))
+            }
+            other => other,
+        }
+    }
+
+    /// Заменяет причину любого отказа `unsupported`: общий шаг (например,
+    /// проверка маршрута) получает смысл по месту вызова.
+    pub(super) fn with_reason(self, reason: UnsupportedReason) -> Self {
+        match self {
+            Self::Unsupported | Self::Refused(_) => Self::Refused(reason),
+            Self::Prepared(PreparedError::Unsupported | PreparedError::Refused(_)) => {
+                Self::Prepared(PreparedError::Refused(reason))
+            }
+            other => other,
+        }
+    }
+}
+
+/// Тело D-Bus ошибки: `reason` присутствует только у уточнённого отказа.
+fn error_body(error: ServiceError) -> String {
+    match error.reason() {
+        Some(reason) => serde_json::json!({
+            "version": 1,
+            "error": error.code(),
+            "reason": reason.as_str(),
+        }),
+        None => serde_json::json!({"version": 1, "error": error.code()}),
+    }
+    .to_string()
 }
 
 /// Проверенные transport-поля; UID приходит только из доверенного D-Bus transport.
@@ -841,6 +963,7 @@ fn as_prepared(error: ServiceError) -> PreparedError {
         ServiceError::Authorization(error) => PreparedError::Authorization(error),
         ServiceError::Busy => PreparedError::Capacity,
         ServiceError::Unsupported => PreparedError::Unsupported,
+        ServiceError::Refused(reason) => PreparedError::Refused(reason),
         ServiceError::Cancelled => PreparedError::Cancelled,
         _ => PreparedError::Unavailable,
     }
@@ -906,7 +1029,7 @@ async fn send_result(
         match result {
             Ok(json) => connection.reply(message, &(json,)).await,
             Err(error) => {
-                let json = serde_json::json!({"version":1,"error":error.code()}).to_string();
+                let json = error_body(error);
                 connection
                     .reply_error(message, "cloud.highpriority.yonik.Network1.Error", &(json,))
                     .await

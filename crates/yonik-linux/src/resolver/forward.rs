@@ -101,6 +101,11 @@ impl ForwardResponse {
         self.truncated
     }
 
+    /// RCODE заголовка (RFC 1035 §4.1.1); ID и вопрос уже сверены при приёме.
+    pub fn rcode(&self) -> u8 {
+        self.packet.get(3).map_or(0, |flags| flags & 0x0f)
+    }
+
     /// Отклоняет ответ, если любая IN A/AAAA запись содержит зарезервированный адрес.
     pub fn reject_addresses(
         &self,
@@ -663,6 +668,23 @@ mod tests {
                 .windows(4)
                 .any(|window| window == [0, 0, 0x80, 0])
         );
+        task.await.expect("server");
+    }
+
+    #[tokio::test]
+    async fn udp_returns_negative_answer_with_its_rcode() {
+        let (client, server, peer) = connected_udp().await;
+        let task = udp_server(server, |query, id| {
+            let mut response = answer(&query, id, false, true);
+            response[3] = (response[3] & 0xf0) | 3; // NXDOMAIN
+            response
+        })
+        .await;
+        let (_cancel_tx, mut cancel) = Cancellation::new();
+        let response = forward_udp(&client, peer, QUERY, Duration::from_secs(1), &mut cancel)
+            .await
+            .expect("forward");
+        assert_eq!(response.rcode(), 3);
         task.await.expect("server");
     }
 
