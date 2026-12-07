@@ -40,6 +40,7 @@ UID, пути, ifindex, argv, policy JSON и сетевые команды кл�
 | `policy` | политика маршрутизации не поддерживается выбранным путём helper |
 | `attribution_unavailable` | атрибуция приложений недоступна |
 | `server_endpoint` | адрес или транспорт сервера непригоден для TUN |
+| `server_name_unresolved` | штатный DNS ответил NXDOMAIN или REFUSED на имя сервера |
 | `resolver_layout` | схема системного DNS не поддержана |
 | `resolver_tls` | DNS-over-TLS резолвера нельзя безопасно обслужить |
 | `vpn_conflict` | маршрут к прокси или DNS конфликтует с другим VPN |

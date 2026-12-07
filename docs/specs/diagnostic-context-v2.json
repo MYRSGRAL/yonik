@@ -199,6 +199,16 @@
     ],
     "generation_required": true
   },
+  "helper_server_unresolved": {
+    "code": "SYSTEM_SERVER_UNRESOLVED",
+    "message_key": "system_server_unresolved",
+    "stage": "helper_prepare",
+    "slots": [
+      "error",
+      "connection"
+    ],
+    "generation_required": true
+  },
   "helper_resolver_layout": {
     "code": "SYSTEM_DNS_UNSUPPORTED",
     "message_key": "system_dns_unsupported",

@@ -132,6 +132,7 @@ pub enum Cause {
     HelperPolicyUnsupported,
     HelperAttributionUnavailable,
     HelperServerUnsupported,
+    HelperServerUnresolved,
     HelperResolverLayout,
     HelperResolverTls,
     HelperDnsRoute,
@@ -539,6 +540,11 @@ impl Cause {
                 "system_server_unsupported",
                 Stage::HelperPrepare,
             ),
+            Self::HelperServerUnresolved => (
+                "SYSTEM_SERVER_UNRESOLVED",
+                "system_server_unresolved",
+                Stage::HelperPrepare,
+            ),
             Self::HelperResolverLayout | Self::HelperResolverTls | Self::HelperDnsRoute => (
                 "SYSTEM_DNS_UNSUPPORTED",
                 "system_dns_unsupported",
@@ -687,6 +693,7 @@ mod tests {
             Cause::HelperPolicyUnsupported,
             Cause::HelperAttributionUnavailable,
             Cause::HelperServerUnsupported,
+            Cause::HelperServerUnresolved,
             Cause::HelperResolverLayout,
             Cause::HelperResolverTls,
             Cause::HelperDnsRoute,

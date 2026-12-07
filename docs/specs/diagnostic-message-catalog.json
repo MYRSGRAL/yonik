@@ -219,6 +219,14 @@
       "retryable": false
     },
     {
+      "code": "SYSTEM_SERVER_UNRESOLVED",
+      "message_key": "system_server_unresolved",
+      "ru": "DNS системы не вернул адрес сервера. Проверьте адрес сервера или укажите его IP-адрес.",
+      "en": "The system DNS returned no address for the server. Check the server address or use its IP address.",
+      "stage": "operation",
+      "retryable": false
+    },
+    {
       "code": "SYSTEM_DNS_UNSUPPORTED",
       "message_key": "system_dns_unsupported",
       "ru": "Настройка DNS этой системы не поддерживается системным подключением. Подробности — в журнале службы yonik-helper.",

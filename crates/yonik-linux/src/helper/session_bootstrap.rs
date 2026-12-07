@@ -74,9 +74,7 @@ impl BootstrapAddress {
         {
             return Err(ServiceError::Refused(UnsupportedReason::VpnConflict));
         }
-        Self::resolve_with_host_dns(name, baseline, owner, table, cancel)
-            .await
-            .map_err(|error| error.or_reason(UnsupportedReason::ResolverLayout))
+        Self::resolve_with_host_dns(name, baseline, owner, table, cancel).await
     }
 
     async fn resolve_with_host_dns(
@@ -91,18 +89,22 @@ impl BootstrapAddress {
             biased;
             _ = stop.cancelled() => Err(ServiceError::Cancelled),
             result = tokio::time::timeout(DEADLINE, async {
-                let source = diagnostic_result("bootstrap_source", read_source(cancel).await)?;
+                // ResolverLayout — только схема резолвера; отказ самого ответа
+                // DNS классифицируется в lookup по RCODE.
+                let layout = ServiceError::Refused(UnsupportedReason::ResolverLayout);
+                let source = diagnostic_result("bootstrap_source", read_source(cancel).await)
+                    .map_err(|error| error.or_reason(UnsupportedReason::ResolverLayout))?;
                 let (answers, routes) = match &source {
                     ResolverSource::Plain(_, plain) => {
-                        let &address = plain.nameservers().first().ok_or(ServiceError::Unsupported)?;
+                        let &address = plain.nameservers().first().ok_or(layout)?;
                         if !valid_proxy_ip(address) || is_reserved_fake(address) {
-                            return Err(ServiceError::Unsupported);
+                            return Err(layout);
                         }
                         let peer = SocketAddr::new(address, 53);
                         lookup(name, peer, plain, baseline, owner, table, cancel).await?
                     }
                     ResolverSource::Resolved(_, snapshot) => {
-                        let daemon = snapshot.daemon.as_ref().ok_or(ServiceError::Unsupported)?;
+                        let daemon = snapshot.daemon.as_ref().ok_or(layout)?;
                         (lookup_resolved(name, owner.namespace(), daemon, cancel).await?, Vec::new())
                     }
                 };
@@ -241,6 +243,8 @@ async fn lookup_resolved(
     if (first.inode, first.cookie) != (last.inode, last.cookie) {
         return Err(stale());
     }
+    answer_status(a.rcode())?;
+    answer_status(aaaa.rcode())?;
     a.reject_addresses(is_reserved_fake)
         .map_err(resolver_error)?;
     aaaa.reject_addresses(is_reserved_fake)
@@ -249,8 +253,9 @@ async fn lookup_resolved(
 }
 
 fn check_stub_peer(socket: Listener, daemon: &Daemon) -> Result<(), ServiceError> {
+    // Стаб 127.0.0.53 обслуживает не systemd-resolved: схема резолвера не та.
     if socket.uid != daemon.uid || socket.cgroup != daemon.group.1.get() || socket.inode == 0 {
-        return Err(ServiceError::Unsupported);
+        return Err(ServiceError::Refused(UnsupportedReason::ResolverLayout));
     }
     Ok(())
 }
@@ -363,6 +368,10 @@ async fn lookup(
         if second.as_ref().is_some_and(ForwardResponse::truncated) {
             continue;
         }
+        answer_status(first.rcode())?;
+        if let Some(second) = &second {
+            answer_status(second.rcode())?;
+        }
         let answers = match second {
             Some(second) => first.policy_address_pair(&second),
             None => first.policy_rrset(),
@@ -417,6 +426,26 @@ async fn query(
     Ok(response)
 }
 
+const RCODE_NO_ERROR: u8 = 0;
+const RCODE_SERVER_FAILURE: u8 = 2;
+const RCODE_NAME_ERROR: u8 = 3;
+const RCODE_REFUSED: u8 = 5;
+
+/// Отделяет отказ DNS по имени сервера от формально неверного ответа:
+/// policy_rrset отвергает любой ненулевой RCODE как `Untrusted`.
+fn answer_status(rcode: u8) -> Result<(), ServiceError> {
+    match rcode {
+        RCODE_NO_ERROR => Ok(()),
+        // Временный сбой апстрима: повтор может пройти.
+        RCODE_SERVER_FAILURE => Err(ServiceError::Unavailable),
+        RCODE_NAME_ERROR | RCODE_REFUSED => Err(ServiceError::Refused(
+            UnsupportedReason::ServerNameUnresolved,
+        )),
+        // FORMERR, NOTIMP и прочие: резолвер не обслуживает такой вопрос.
+        _ => Err(ServiceError::Unsupported),
+    }
+}
+
 fn resolver_error(error: ResolverError) -> ServiceError {
     match error {
         ResolverError::Cancelled => ServiceError::Cancelled,
@@ -456,6 +485,27 @@ mod tests {
         }
         for name in ["proxy.example", "a.notcorp.example"] {
             assert!(permits_name(&name.parse().unwrap(), &private));
+        }
+    }
+
+    #[test]
+    fn dns_rcode_is_not_reported_as_resolver_layout() {
+        assert_eq!(answer_status(RCODE_NO_ERROR), Ok(()));
+        assert_eq!(
+            answer_status(RCODE_SERVER_FAILURE),
+            Err(ServiceError::Unavailable)
+        );
+        for rcode in [RCODE_NAME_ERROR, RCODE_REFUSED] {
+            assert_eq!(
+                answer_status(rcode),
+                Err(ServiceError::Refused(
+                    UnsupportedReason::ServerNameUnresolved
+                ))
+            );
+        }
+        // FORMERR/NOTIMP остаются отказом без уточнения, не ResolverLayout.
+        for rcode in [1, 4] {
+            assert_eq!(answer_status(rcode), Err(ServiceError::Unsupported));
         }
     }
 }

@@ -8251,6 +8251,7 @@ fn helper_cause(error: ClientError) -> Cause {
             Reason::Policy => Cause::HelperPolicyUnsupported,
             Reason::AttributionUnavailable => Cause::HelperAttributionUnavailable,
             Reason::ServerEndpoint => Cause::HelperServerUnsupported,
+            Reason::ServerNameUnresolved => Cause::HelperServerUnresolved,
             Reason::ResolverLayout => Cause::HelperResolverLayout,
             Reason::ResolverTls => Cause::HelperResolverTls,
             Reason::DnsRoute => Cause::HelperDnsRoute,
@@ -8282,6 +8283,7 @@ fn system_error(error: ClientError) -> &'static str {
             Reason::Policy => "system_policy_unsupported",
             Reason::AttributionUnavailable => "system_attribution_unavailable",
             Reason::ServerEndpoint => "system_server_unsupported",
+            Reason::ServerNameUnresolved => "system_server_unresolved",
             Reason::ResolverLayout
             | Reason::ResolverTls
             | Reason::DnsRoute

@@ -49,6 +49,8 @@ pub enum UnsupportedReason {
     AttributionUnavailable,
     /// Адрес или транспорт сервера нельзя использовать в системном TUN.
     ServerEndpoint,
+    /// Штатный DNS ответил NXDOMAIN или REFUSED на имя сервера прокси.
+    ServerNameUnresolved,
     /// Схема системного DNS (`/etc/resolv.conf`, resolved) не поддержана.
     ResolverLayout,
     /// DNS-over-TLS системного резолвера нельзя безопасно обслужить.
@@ -66,10 +68,11 @@ pub enum UnsupportedReason {
 }
 
 impl UnsupportedReason {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Policy,
         Self::AttributionUnavailable,
         Self::ServerEndpoint,
+        Self::ServerNameUnresolved,
         Self::ResolverLayout,
         Self::ResolverTls,
         Self::VpnConflict,
@@ -85,6 +88,7 @@ impl UnsupportedReason {
             Self::Policy => "policy",
             Self::AttributionUnavailable => "attribution_unavailable",
             Self::ServerEndpoint => "server_endpoint",
+            Self::ServerNameUnresolved => "server_name_unresolved",
             Self::ResolverLayout => "resolver_layout",
             Self::ResolverTls => "resolver_tls",
             Self::VpnConflict => "vpn_conflict",
