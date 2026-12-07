@@ -461,7 +461,9 @@ mod tests {
             let (ru, _) = rest.split_once("\")")?;
             Some((ru.to_owned(), en.to_owned()))
         };
-        let mut parts = body.split("if (status == QStringLiteral(\"");
+        // Без `if (`: ветка `status.isEmpty() || status == ...` тоже должна
+        // попасть в перечень.
+        let mut parts = body.split("status == QStringLiteral(\"");
         parts.next();
         let mut result: Vec<_> = parts
             .map(|part| {
