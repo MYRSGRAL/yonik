@@ -16,7 +16,7 @@ use crate::{
             ForwardResponse, PolicyRrset, boottime_now, dns_question, forward_tcp, forward_udp,
             is_reserved_fake,
         },
-        inspect_host_resolv_conf, read_managed_resolv_conf, read_system_resolv_conf,
+        inspect_host_resolv_conf, read_host_resolv_conf,
         resolve1::{Resolve1TunSnapshot, read_bootstrap_resolve1_snapshot},
     },
 };
@@ -44,7 +44,8 @@ enum ResolverSource {
     Resolved(ResolvConfLayout, Box<Resolve1TunSnapshot>),
 }
 
-const RESOLVED_STUB: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 53), 53);
+const DNS_PORT: u16 = 53;
+const RESOLVED_STUB: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 53), DNS_PORT);
 static STUB_CAPTURE_BUDGET: LazyLock<(ByteBudget, ByteBudget, ByteBudget)> = LazyLock::new(|| {
     (
         ByteBudget::new(16),
@@ -97,11 +98,20 @@ impl BootstrapAddress {
                 let (answers, routes) = match &source {
                     ResolverSource::Plain(_, plain) => {
                         let &address = plain.nameservers().first().ok_or(layout)?;
-                        if !valid_proxy_ip(address) || is_reserved_fake(address) {
-                            return Err(layout);
+                        let peer = SocketAddr::new(address, DNS_PORT);
+                        if address.is_loopback() {
+                            // Локальный резолвер (blocky, dnsmasq, unbound) сам
+                            // выбирает upstream: запрос идёт по lo без метки и
+                            // без проверки uplink. Ответы по-прежнему проходят
+                            // valid_proxy_ip и проверку маршрута в Prepare.
+                            lookup(name, peer, plain, None, cancel).await?
+                        } else {
+                            if !valid_proxy_ip(address) || is_reserved_fake(address) {
+                                return Err(layout);
+                            }
+                            let scope = RouteScope { baseline, owner, table };
+                            lookup(name, peer, plain, Some(scope), cancel).await?
                         }
-                        let peer = SocketAddr::new(address, 53);
-                        lookup(name, peer, plain, baseline, owner, table, cancel).await?
                     }
                     ResolverSource::Resolved(_, snapshot) => {
                         let daemon = snapshot.daemon.as_ref().ok_or(layout)?;
@@ -171,10 +181,11 @@ async fn read_source(cancel: &mut Cancellation) -> Result<ResolverSource, Servic
     let (layout, plain) = tokio::task::spawn_blocking(|| {
         let layout = inspect_host_resolv_conf();
         let plain = match layout {
-            ResolvConfLayout::RegularFile => Some(read_system_resolv_conf()),
-            ResolvConfLayout::NetworkManager | ResolvConfLayout::Resolvconf => {
-                Some(read_managed_resolv_conf(layout))
-            }
+            // Снимок хоста по семантике glibc: fe80::%iface и серверы сверх
+            // трёх у NetworkManager не делают файл непригодным.
+            ResolvConfLayout::RegularFile
+            | ResolvConfLayout::NetworkManager
+            | ResolvConfLayout::Resolvconf => Some(read_host_resolv_conf(layout)),
             _ => None,
         }
         .transpose()
@@ -337,13 +348,20 @@ impl BoundRoute {
     }
 }
 
+/// Где искать маршрут к DNS-серверу из `resolv.conf`.
+#[derive(Clone, Copy)]
+struct RouteScope<'a> {
+    baseline: &'a LinuxTopology,
+    owner: Ownership,
+    table: u32,
+}
+
+/// `scope: None` — loopback-резолвер: сокет не привязывается к линку.
 async fn lookup(
     name: &DomainName,
     peer: SocketAddr,
     source: &PlainResolverSnapshot,
-    baseline: &LinuxTopology,
-    owner: Ownership,
-    table: u32,
+    scope: Option<RouteScope<'_>>,
     cancel: &mut Cancellation,
 ) -> Result<(PolicyRrset, Vec<BoundRoute>), ServiceError> {
     let mut routes = Vec::with_capacity(2);
@@ -351,18 +369,31 @@ async fn lookup(
         if source.bootstrap_tcp_only() && protocol == TransportProtocol::Udp {
             continue;
         }
-        let route = BoundRoute::capture(peer, protocol, baseline, owner, table, cancel).await?;
-        let first = query(name, 1, peer, protocol, &route, cancel).await?;
+        let route = match scope {
+            Some(scope) => Some(
+                BoundRoute::capture(
+                    peer,
+                    protocol,
+                    scope.baseline,
+                    scope.owner,
+                    scope.table,
+                    cancel,
+                )
+                .await?,
+            ),
+            None => None,
+        };
+        let first = query(name, 1, peer, protocol, route.as_ref(), cancel).await?;
         if first.truncated() {
-            routes.push(route);
+            routes.extend(route);
             continue;
         }
         let second = if source.bootstrap_ipv6_enabled() {
-            Some(query(name, 28, peer, protocol, &route, cancel).await?)
+            Some(query(name, 28, peer, protocol, route.as_ref(), cancel).await?)
         } else {
             None
         };
-        routes.push(route);
+        routes.extend(route);
         if second.as_ref().is_some_and(ForwardResponse::truncated) {
             continue;
         }
@@ -385,7 +416,7 @@ async fn query(
     kind: u16,
     peer: SocketAddr,
     protocol: TransportProtocol,
-    route: &BoundRoute,
+    route: Option<&BoundRoute>,
     cancel: &mut Cancellation,
 ) -> Result<ForwardResponse, ServiceError> {
     let question = dns_question(name, kind);
@@ -397,11 +428,15 @@ async fn query(
                 "[::]:0"
             };
             let socket = std::net::UdpSocket::bind(local).map_err(unavailable)?;
-            route.bind(&socket)?;
+            if let Some(route) = route {
+                route.bind(&socket)?;
+            }
             socket.set_nonblocking(true).map_err(unavailable)?;
             let socket = UdpSocket::from_std(socket).map_err(unavailable)?;
             socket.connect(peer).await.map_err(unavailable)?;
-            route.verify(cancel).await?;
+            if let Some(route) = route {
+                route.verify(cancel).await?;
+            }
             forward_udp(&socket, peer, &question, DEADLINE, cancel).await
         }
         TransportProtocol::Tcp => {
@@ -411,9 +446,13 @@ async fn query(
                 TcpSocket::new_v6()
             }
             .map_err(unavailable)?;
-            route.bind(&socket)?;
+            if let Some(route) = route {
+                route.bind(&socket)?;
+            }
             let mut stream = socket.connect(peer).await.map_err(unavailable)?;
-            route.verify(cancel).await?;
+            if let Some(route) = route {
+                route.verify(cancel).await?;
+            }
             forward_tcp(&mut stream, peer, &question, DEADLINE, cancel).await
         }
     }
