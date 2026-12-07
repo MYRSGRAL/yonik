@@ -23,7 +23,7 @@ DOCTYPE = (
     'Configuration 1.0//EN"'
 )
 XML_LANG = "{http://www.w3.org/XML/1998/namespace}lang"
-# Активная локальная сессия без пароля; SSH, cron и неактивные сеансы — отказ.
+# Активная локальная сессия без пароля; удалённые (SSH) и неактивные сессии — отказ.
 EXPECTED_DEFAULTS = {
     "allow_any": "no",
     "allow_inactive": "no",
