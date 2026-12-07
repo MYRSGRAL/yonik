@@ -124,7 +124,8 @@ ID 1 оставлен действующей public policy.
    подсеть VPN — `PrivateRoute::bound(prefix, ifindex, ifname)`: accept только
    через интерфейс этого VPN, затем drop. LAN — `LanException(prefix, ifindex)`
    на каждый линк префикса и группы mDNS (`224.0.0.251`, `ff02::fb`) на тех же
-   линках. Перед разрешениями LAN — drop TCP/UDP 53 и 853 с любым выходом, кроме
+   линках; next hop пакета обязан лежать в том же префиксе (on-link), так что
+   старая LAN после смены сети на том же линке не уходит через чужой шлюз. Перед разрешениями LAN — drop TCP/UDP 53 и 853 с любым выходом, кроме
    TUN ([порядок исключений](helper-public-block.md)). Prepare собирает ту же
    политику пробно: превышение общего лимита 128 даёт `local_exclusion_limit`,
    пересечение транспорта с подсетью VPN — `local_exclusion_overlap`, а не сбой

@@ -1658,10 +1658,22 @@ impl PublicBlockPolicy {
             }
         }
         for exception in &self.lan {
+            let family = if exception.prefix.address.is_ipv4() {
+                "ip"
+            } else {
+                "ip6"
+            };
             commands.push(rule(
                 table_name,
                 vec![
                     destination(exception.prefix.address, exception.prefix.expression()),
+                    // У on-link маршрута следующий узел — сам адрес назначения.
+                    // Без этой привязки устаревшее исключение после смены сети
+                    // на том же линке выпускало бы старую LAN через чужой шлюз.
+                    compare(
+                        json!({"rt":{"key":"nexthop","family":family}}),
+                        exception.prefix.expression(),
+                    ),
                     meta("oif", json!(exception.ifindex.get())),
                     json!({"accept": null}),
                 ],
@@ -2931,7 +2943,13 @@ mod tests {
                 ("udp".to_owned(), 853)
             ]
         );
-        assert_eq!(rules[9]["add"]["rule"]["expr"][2]["match"]["right"], 2);
+        let lan = &rules[9]["add"]["rule"]["expr"];
+        assert_eq!(
+            lan[2],
+            json!({"match":{"op":"==","left":{"rt":{"key":"nexthop","family":"ip"}},"right":{"prefix":{"addr":"10.0.0.0","len":8}}}})
+        );
+        assert_eq!(lan[3]["match"]["right"], 2);
+        assert_eq!(lan[4], json!({"accept":null}));
         assert_eq!(rules[10]["add"]["rule"]["expr"][0]["match"]["right"], 8);
         assert_eq!(rules.len(), 11);
     }
