@@ -67,9 +67,9 @@ impl BootstrapAddress {
         if !permits_name(name, private) {
             return Err(ServiceError::Refused(UnsupportedReason::ServerEndpoint));
         }
-        // При WireGuard ответ не должен прийти через туннель другого VPN:
-        // маршрут к DNS-серверу проверяет BoundRoute, маршрут к каждому
-        // ответу — Prepare (`answer_route`).
+        // Ответ не должен прийти через туннель другого VPN (WireGuard,
+        // AmneziaWG, L3 TUN): маршрут к DNS-серверу проверяет BoundRoute,
+        // маршрут к каждому ответу — Prepare (`answer_route`).
         Self::resolve_with_host_dns(name, baseline, owner, table, cancel).await
     }
 
@@ -163,23 +163,34 @@ fn fresh(valid_until: Instant, boot_valid_until: Duration, now: Instant, boot: D
     now < valid_until && boot < boot_valid_until
 }
 
-fn is_wireguard(link: &LinuxLink) -> bool {
-    link.kind.as_deref() == Some(b"wireguard")
+/// `link_type` L3-туннеля без канального заголовка (TUN, WireGuard).
+const ARPHRD_NONE: u16 = 0xfffe;
+
+/// Туннель другого VPN: ядерный WireGuard или AmneziaWG либо L3 TUN
+/// (wireguard-go, amneziawg-go, OpenVPN, Tailscale). Собственного TUN Yonik
+/// в снимке Prepare ещё нет. TAP (kind `tun`, Ethernet), модем (wwan) и ppp
+/// туннелем другого VPN не считаются: их решает обычная проверка маршрута.
+fn is_foreign_vpn_tunnel(link: &LinuxLink) -> bool {
+    match link.kind.as_deref() {
+        Some(b"wireguard" | b"amneziawg") => true,
+        Some(b"tun") => link.link_type == ARPHRD_NONE,
+        _ => false,
+    }
 }
 
-fn is_wireguard_link(baseline: &LinuxTopology, index: u32) -> bool {
+fn is_foreign_vpn_link(baseline: &LinuxTopology, index: u32) -> bool {
     baseline
         .links
         .iter()
-        .any(|link| link.index == index && is_wireguard(link))
+        .any(|link| link.index == index && is_foreign_vpn_tunnel(link))
 }
 
 /// Резолвер, который сам выбирает upstream (systemd-resolved, локальный
-/// демон), может переслать запрос через туннель WireGuard, и helper этого не
-/// видит. Поэтому при WireGuard имя подтверждает только сервер из
+/// демон), может переслать запрос через туннель другого VPN, и helper этого
+/// не видит. Поэтому при таком туннеле имя подтверждает только сервер из
 /// `resolv.conf`, маршрут к которому проверен.
 fn require_observable_dns_path(baseline: &LinuxTopology) -> Result<(), ServiceError> {
-    if baseline.links.iter().any(is_wireguard) {
+    if baseline.links.iter().any(is_foreign_vpn_tunnel) {
         Err(ServiceError::Refused(UnsupportedReason::VpnConflict))
     } else {
         Ok(())
@@ -187,10 +198,10 @@ fn require_observable_dns_path(baseline: &LinuxTopology) -> Result<(), ServiceEr
 }
 
 /// Линк маршрута к DNS-серверу: запрос привязывается к физическому uplink,
-/// маршрут через WireGuard — конфликт с другим VPN.
+/// маршрут через туннель другого VPN — конфликт с ним.
 fn resolver_link(baseline: &LinuxTopology, index: u32) -> Result<NonZeroU32, ServiceError> {
     let refused = ServiceError::Refused(UnsupportedReason::DnsRoute);
-    if is_wireguard_link(baseline, index) {
+    if is_foreign_vpn_link(baseline, index) {
         return Err(ServiceError::Refused(UnsupportedReason::VpnConflict));
     }
     if !super::session_fake_dns::usable_resolver_link(baseline, index) {
@@ -199,10 +210,10 @@ fn resolver_link(baseline: &LinuxTopology, index: u32) -> Result<NonZeroU32, Ser
     NonZeroU32::new(index).ok_or(refused)
 }
 
-/// Адрес прокси из DNS не уходит в туннель WireGuard: иначе имя, проверенное
-/// через физическую сеть, вело бы в сеть другого VPN.
+/// Адрес прокси из DNS не уходит в туннель другого VPN: иначе имя,
+/// проверенное через физическую сеть, вело бы в сеть этого VPN.
 pub(super) fn answer_route(baseline: &LinuxTopology, index: u32) -> Result<(), ServiceError> {
-    if is_wireguard_link(baseline, index) {
+    if is_foreign_vpn_link(baseline, index) {
         Err(ServiceError::Refused(UnsupportedReason::VpnConflict))
     } else {
         Ok(())
@@ -581,8 +592,12 @@ mod tests {
     const MODEM: u32 = 5;
 
     fn host_links(with_wireguard: bool) -> LinuxTopology {
+        host_links_with(with_wireguard.then_some((ARPHRD_NONE, &b"wireguard"[..])))
+    }
+
+    /// Uplink, модем и необязательный туннель с индексом `WIREGUARD`.
+    fn host_links_with(tunnel: Option<(u16, &[u8])>) -> LinuxTopology {
         use super::super::{ARPHRD_ETHER, IFF_UP};
-        const ARPHRD_NONE: u16 = 0xfffe;
         let link = |index: u32, name: &str, link_type: u16, kind: Option<&[u8]>| crate::LinuxLink {
             index,
             link_type,
@@ -600,8 +615,8 @@ mod tests {
             link(UPLINK, "wlan0", ARPHRD_ETHER, None),
             link(MODEM, "wwan0", ARPHRD_NONE, None),
         ];
-        if with_wireguard {
-            links.push(link(WIREGUARD, "wg0", ARPHRD_NONE, Some(b"wireguard")));
+        if let Some((link_type, kind)) = tunnel {
+            links.push(link(WIREGUARD, "vpn0", link_type, Some(kind)));
         }
         LinuxTopology {
             namespace: crate::NetworkNamespace {
@@ -644,6 +659,34 @@ mod tests {
             resolver_link(&topology, MODEM).map(NonZeroU32::get),
             Err(ServiceError::Refused(UnsupportedReason::DnsRoute))
         );
+    }
+
+    #[test]
+    fn amneziawg_and_userspace_tunnels_are_other_vpns() {
+        use super::super::ARPHRD_ETHER;
+        let conflict = ServiceError::Refused(UnsupportedReason::VpnConflict);
+        // Ядро AmneziaWG и wireguard-go/amneziawg-go/OpenVPN (L3 TUN).
+        for tunnel in [(ARPHRD_NONE, &b"amneziawg"[..]), (ARPHRD_NONE, b"tun")] {
+            let topology = host_links_with(Some(tunnel));
+            assert_eq!(
+                resolver_link(&topology, WIREGUARD).map(NonZeroU32::get),
+                Err(conflict),
+                "{tunnel:?}"
+            );
+            assert_eq!(
+                answer_route(&topology, WIREGUARD),
+                Err(conflict),
+                "{tunnel:?}"
+            );
+            assert_eq!(require_observable_dns_path(&topology), Err(conflict));
+            // Маршрут через физический uplink по-прежнему допустим.
+            assert_eq!(answer_route(&topology, UPLINK), Ok(()));
+            assert_eq!(answer_route(&topology, MODEM), Ok(()));
+        }
+        // TAP (kind tun, Ethernet) — не туннель другого VPN.
+        let tap = host_links_with(Some((ARPHRD_ETHER, b"tun")));
+        assert_eq!(answer_route(&tap, WIREGUARD), Ok(()));
+        assert_eq!(require_observable_dns_path(&tap), Ok(()));
     }
 
     #[test]
