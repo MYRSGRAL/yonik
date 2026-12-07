@@ -200,10 +200,11 @@ protected:
             if (QSystemTrayIcon::isSystemTrayAvailable()) {
                 window_.hide();
             } else {
-                // Без трея окно остаётся единственным доступным управлением сессией.
-                window_.show();
-                window_.raise();
-                window_.requestActivate();
+                // Без трея скрытое окно нельзя вернуть, а игнорировать закрытие
+                // нельзя: закрытие окна — «Выйти и отключиться» (Stop, затем
+                // Unlock, ADR-018). Окно остаётся видимым до closed: несостоявшийся
+                // выход показывает причину в нём же.
+                bridge_.shutdown();
             }
             return true;
         }
@@ -496,7 +497,7 @@ int run_application(const QString& dataDir, bool smokeTest, const QString& scree
                 showAction->trigger();
             }
             QJsonObject metadata;
-            for (const auto* key : {"status", "ready", "busy", "error", "revision", "selected_profile", "closed", "tcp_busy", "can_stop", "network_lock", "system_busy", "connectivity", "display_status"}) {
+            for (const auto* key : {"status", "ready", "busy", "error", "revision", "selected_profile", "closed", "tcp_busy", "can_stop", "network_lock", "system_busy", "connectivity", "display_status", "quit_failed"}) {
                 metadata.insert(QLatin1String(key), snapshot.value(QLatin1String(key)));
             }
             const auto sources = snapshot.value(QStringLiteral("sources")).toArray().size();

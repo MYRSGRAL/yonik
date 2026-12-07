@@ -1526,6 +1526,10 @@ struct Snapshot {
     /// ещё снимается, карточку «Сеть заблокирована» не показываем.
     #[serde(skip)]
     disconnecting: bool,
+    /// Выход не состоялся: helper не подтвердил Stop. Следующий выход (или
+    /// SIGINT/SIGTERM) завершает host без Stop и Unlock — блокировка kill
+    /// switch остаётся (ADR-018). Снимается любым `stop` и концом сессии.
+    quit_failed: bool,
     system_busy: bool,
     system_tun_available: bool,
     status: &'static str,
@@ -1652,6 +1656,7 @@ impl Snapshot {
             system_recovery_pending: false,
             network_lock_reason: None,
             disconnecting: false,
+            quit_failed: false,
             system_busy: false,
             system_tun_available: false,
             status: "Disconnected",
@@ -4995,7 +5000,15 @@ async fn run(
                 // Read-only State запуска уступает Stop и выходу без остановки сессии.
                 cancel_startup_probe(&mut system_flight);
                 if changed.is_err() { quitting = true; }
-                if system_active || system_flight.is_some() {
+                // Повторный выход после несостоявшегося (helper не подтвердил
+                // Stop) завершает host без Stop и Unlock: блокировка kill switch
+                // остаётся, как после потери controller (ADR-018). Любой `stop`
+                // возвращает обычный выход.
+                let abandon = (action.shutdown || quitting) && actor.state.quit_failed;
+                if !abandon { actor.state.quit_failed = false; }
+                if abandon {
+                    if let Some(flight) = &mut system_flight { flight.cancel.send_replace(true); }
+                } else if system_active || system_flight.is_some() {
                     system_stop |= system_active || system_flight.as_ref().is_some_and(|flight| flight.mutating);
                     // Приоритетный канал получают только Stop и Shutdown пользователя:
                     // явное отключение снимает блокировку, переподключение её держит.
@@ -5014,7 +5027,7 @@ async fn run(
                 // Выход в окне «Переподключиться»: нового подключения не будет, и
                 // выход — явное отключение, снимающее и эту блокировку (ADR-018).
                 // Сбой Unlock обрабатывается как при выходе с сессией.
-                if action.shutdown && reconnect_hold && !system_active && !system_stop {
+                if action.shutdown && reconnect_hold && !system_active && !system_stop && !abandon {
                     disconnect_unlock = true;
                     actor.state.system_busy = true;
                     actor.state.status = stop_status(true);
@@ -5160,6 +5173,8 @@ async fn run(
                     }
                     actor.state.system_busy = disconnect_unlock;
                     actor.state.can_stop = system_active || system_stop;
+                    // Сессии больше нет: выход снова обычный.
+                    if !actor.state.can_stop { actor.state.quit_failed = false; }
                     if !actor.state.can_stop { actor.state.active_name = None; actor.state.active_engine = None; actor.state.active_routing_revision = None; actor.state.active_routing_fingerprint = None; }
                     actor.emit();
                 }
@@ -6033,6 +6048,13 @@ async fn run(
             }
             system_stop = true;
         }
+        if quitting && actor.state.quit_failed {
+            // Выход без Stop и Unlock: отменённый State или иной RPC в полёте
+            // не возобновляет остановку.
+            system_stop = false;
+            disconnect_requested = false;
+            disconnect_unlock = false;
+        }
         if !system_stop {
             // Остановки не будет (например, подключение отменено до клиента
             // шины): намерение не переносится на следующий внутренний Stop.
@@ -6096,10 +6118,12 @@ async fn run(
             && refreshing.is_none()
             && tcp_running.is_none()
         {
-            if system_active {
+            if system_active && !actor.state.quit_failed {
                 quitting = false;
                 // Выход не состоялся: следующий `stop` — не выход, а
                 // планировщик, остановленный выходом, работает снова.
+                // Следующий выход завершит host без Stop (ADR-018).
+                actor.state.quit_failed = true;
                 control.rearm_shutdown(priority_seen);
                 resume_schedule(&mut actor, &mut scheduled, origin).await;
                 let generation = actor.state.error_generation;
