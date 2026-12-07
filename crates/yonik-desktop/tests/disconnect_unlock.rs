@@ -338,7 +338,9 @@ fn явное_отключение_снимает_блокировку_в_доч
         ),
         "{locked}"
     );
-    // Следующий State подтверждает блокировку; причина сохраняется.
+    // Без активной сессии фонового опроса нет (ADR-008): блокировку
+    // подтверждает ручной State, причина сохраняется.
+    probe.send(json!({"command":"system_state"}));
     let confirmed = probe.wait("State после сбоя", &|v| {
         v["status"] == "RecoveryRequired" && v["system_busy"] == false
     });
@@ -368,12 +370,14 @@ fn явное_отключение_снимает_блокировку_в_доч
         "{lost}"
     );
     assert_eq!(lost["can_connect"], true, "{lost}");
-    // Ещё один цикл State-poll: блокировку никто не снимает сам.
+    // Дольше интервала опроса: блокировку никто не снимает сам, а после
+    // обрыва сессии фоновый State не идёт (ADR-008) — её меняют только
+    // действия пользователя.
     let polls = helper.calls().len();
     probe.drain(Duration::from_millis(2500));
     assert!(
-        helper.calls()[polls..].contains(&"State"),
-        "poll продолжает сверку"
+        !helper.calls()[polls..].contains(&"State"),
+        "без активной сессии опроса нет"
     );
     assert!(
         effects(&helper, calls).is_empty(),

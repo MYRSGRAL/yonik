@@ -23,7 +23,7 @@ ApplicationWindow {
         running: true
         onTriggered: {
             // Только контролируемые snapshot; DesktopHost не инициализируется.
-            const keys = ["cancelled", "cleanup_failed", "storage", "invalid_json", "check_timeout", "dns_failed", "system_timeout"]
+            const keys = ["cancelled", "cleanup_failed", "storage", "invalid_json", "source_requires_vpn", "dns_failed", "system_timeout"]
             for (let locale of ["ru", "en"]) {
               window.language = locale
               for (let key of keys) {

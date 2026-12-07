@@ -1342,16 +1342,6 @@
     ],
     "generation_required": true
   },
-  "scheduler_service_unsupported_proxy": {
-    "code": "UNSUPPORTED_PROXY",
-    "message_key": "unsupported_proxy",
-    "stage": "scheduler_service",
-    "slots": [
-      "error",
-      "source"
-    ],
-    "generation_required": true
-  },
   "scheduler_service_source_requires_vpn": {
     "code": "SOURCE_REQUIRES_VPN",
     "message_key": "source_requires_vpn",
@@ -1688,56 +1678,6 @@
     "stage": "maintenance_drain",
     "slots": [
       "maintenance_ack"
-    ],
-    "generation_required": true
-  },
-  "probe_http_status": {
-    "code": "CHECK_HTTP_STATUS",
-    "message_key": "check_http_status",
-    "stage": "probe",
-    "slots": [
-      "error",
-      "connection"
-    ],
-    "generation_required": true
-  },
-  "probe_timeout": {
-    "code": "CHECK_TIMEOUT",
-    "message_key": "check_timeout",
-    "stage": "probe",
-    "slots": [
-      "error",
-      "connection"
-    ],
-    "generation_required": true
-  },
-  "probe_tls": {
-    "code": "CHECK_TLS",
-    "message_key": "check_tls",
-    "stage": "probe",
-    "slots": [
-      "error",
-      "connection"
-    ],
-    "generation_required": true
-  },
-  "probe_transport": {
-    "code": "CHECK_TRANSPORT",
-    "message_key": "check_transport",
-    "stage": "probe",
-    "slots": [
-      "error",
-      "connection"
-    ],
-    "generation_required": true
-  },
-  "probe_check_failed": {
-    "code": "CHECK_FAILED",
-    "message_key": "check_failed",
-    "stage": "probe",
-    "slots": [
-      "error",
-      "connection"
     ],
     "generation_required": true
   }
