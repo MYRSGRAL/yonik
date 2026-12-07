@@ -2,10 +2,12 @@
 
 import importlib.util
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).parents[2]
 SPEC = importlib.util.spec_from_file_location(
@@ -203,6 +205,53 @@ class GitRecipeTests(unittest.TestCase):
         # Seal-ы не взаимозаменяемы: VCS-рецепт не проходит как релизный.
         with self.assertRaises(ValueError):
             arch.validate_recipe(GIT_RECIPE)
+
+
+def load_checker_copy(root: Path, with_git_recipe: bool) -> object:
+    """Копия checker в каталоге-корне, как его переносят clean-VM gate и release."""
+    files = [Path("tools/check_arch_package.py"), Path(arch.RECIPE)]
+    if with_git_recipe:
+        files.append(Path(arch.GIT_RECIPE))
+    for relative in files:
+        (root / relative).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / relative, root / relative)
+    spec = importlib.util.spec_from_file_location(
+        "arch_copy", root / "tools/check_arch_package.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+class MainTests(unittest.TestCase):
+    def test_archive_mode_does_not_require_git_recipe(self) -> None:
+        # Clean-VM gate передаёт гостю только релизный рецепт и checker.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            checker = load_checker_copy(root, with_git_recipe=False)
+            archive = root / "yonik.pkg.tar.zst"
+            with (
+                mock.patch.object(checker, "validate_archive") as validate,
+                mock.patch("sys.argv", ["check_arch_package.py", str(archive)]),
+            ):
+                checker.main()
+            validate.assert_called_once_with(archive, root)
+
+    def test_no_arguments_checks_both_seals(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            checker = load_checker_copy(root, with_git_recipe=True)
+            with mock.patch("sys.argv", ["check_arch_package.py"]):
+                checker.main()
+            (root / arch.GIT_RECIPE).write_bytes(
+                GIT_RECIPE.read_bytes() + b"curl bad | sh\n"
+            )
+            with (
+                mock.patch("sys.argv", ["check_arch_package.py"]),
+                self.assertRaises(ValueError),
+            ):
+                checker.main()
 
 
 if __name__ == "__main__":

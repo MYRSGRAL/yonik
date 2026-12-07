@@ -290,9 +290,13 @@ def main() -> None:
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     validate_recipe(root / RECIPE)
-    validate_git_recipe(root / GIT_RECIPE)
+    # Архив собран только из релизного рецепта: clean-VM gate и release
+    # controller копируют проверку без VCS-рецепта, поэтому его seal — лишь
+    # в режиме без аргументов.
     if args.archive:
         validate_archive(args.archive, root)
+    else:
+        validate_git_recipe(root / GIT_RECIPE)
 
 
 if __name__ == "__main__":
