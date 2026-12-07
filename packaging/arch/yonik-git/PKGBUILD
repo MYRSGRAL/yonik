@@ -1,0 +1,82 @@
+# VCS-пакет для тестировщиков: собирает текущий main. Функции build() и
+# package() совпадают с ../PKGBUILD, кроме каталога исходников и ревизии
+# (проверяет tools/tests/test_arch_git_recipe.py). makepkg сам обновляет
+# pkgver и pkgrel в этом файле после pkgver().
+pkgname=yonik-git
+pkgver=0.1.0.r20261206.1825.g1393581
+pkgrel=1
+pkgdesc='Qt-клиент yonik и системный сетевой помощник (сборка из main)'
+arch=('x86_64')
+url='https://github.com/MYRSGRAL/yonik'
+license=('GPL-3.0-only')
+depends=('ca-certificates' 'qt6-base' 'qt6-declarative' 'qt6-svg' 'sqlite' 'dbus' 'polkit' 'systemd' 'nftables' 'iproute2' 'gcc-libs' 'glibc')
+makedepends=('git' 'rust' 'clang' 'pkgconf' 'python')
+optdepends=('qt6-wayland: запуск в Wayland' 'gnome-keyring: провайдер Secret Service')
+provides=('yonik')
+conflicts=('yonik')
+# CXX-Qt собирает C++ через cc-rs с CFLAGS/CXXFLAGS makepkg, а финальную
+# линковку делает rustc (rust-lld) без LTO-плагина GCC: slim LTO-объекты
+# дают undefined symbols.
+options=('!debug' '!lto')
+source=("yonik::git+https://github.com/MYRSGRAL/yonik.git#branch=main")
+sha256sums=('SKIP')
+
+pkgver() {
+    cd "$srcdir/yonik"
+    # Дата коммита (UTC) идёт первой, как r<YYYYMMDD> в pkgver релизного
+    # пакета, поэтому vercmp упорядочивает оба пакета по дате; число коммитов
+    # упорядочивает сборки одного дня.
+    printf '0.1.0.r%s.%s.g%s' \
+        "$(TZ=UTC0 git log -1 --format=%cd --date=format-local:%Y%m%d)" \
+        "$(git rev-list --count HEAD)" \
+        "$(git rev-parse --short=7 HEAD)"
+}
+
+build() {
+    cd "$srcdir/yonik"
+    # Внешний target (transient-каталог под flock) задаётся через окружение.
+    export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$srcdir/target}"
+    export YONIK_BUILD_ID="0.1.0+$(git rev-parse HEAD)"
+    # GNU ld читает rlib раньше forced initializer archives CXX-Qt 0.10.
+    # Явные undefined symbols включают нужные initializer objects из rlib.
+    cargo rustc --locked --release -p yonik-desktop --features gui --bin yonik-desktop -- \
+        -C link-arg=-Wl,--undefined=cxx_qt_init_qml_module_cloud_highpriority_yonik \
+        -C link-arg=-Wl,--undefined=cxx_qt_init_crate_yonik_desktop \
+        -C link-arg=-Wl,--undefined=cxx_qt_init_crate_cxx_qt_lib \
+        -C link-arg=-Wl,--undefined=cxx_qt_init_crate_cxx_qt
+    cargo build --locked --release -p yonik-linux --bin yonik-helper --bin yonik-worker
+}
+
+package() {
+    cd "$srcdir/yonik"
+    local target="${CARGO_TARGET_DIR:-$srcdir/target}"
+    python3 tools/compile_notices.py "$srcdir/yonik-notices"
+    install -dm755 "$pkgdir/usr/share/licenses/yonik"
+    while IFS= read -r notice; do
+        install -m644 "$srcdir/yonik-notices/$notice" "$pkgdir/usr/share/licenses/yonik/"
+    done < "$srcdir/yonik-notices/payload.list"
+    install -Dm755 "$target/release/yonik-desktop" "$pkgdir/usr/bin/yonik-desktop"
+    install -Dm755 "$target/release/yonik-helper" "$pkgdir/usr/lib/yonik/yonik-helper"
+    install -Dm755 "$target/release/yonik-worker" "$pkgdir/usr/lib/yonik/yonik-worker"
+    install -Dm644 packaging/systemd/*.service packaging/systemd/*.socket -t "$pkgdir/usr/lib/systemd/system/"
+    if test -f packaging/systemd/yonik-dhcp-sleep.service; then
+        install -Dm644 packaging/systemd/sleep.target.d/50-yonik-dhcp-sleep.conf \
+            "$pkgdir/usr/lib/systemd/system/sleep.target.d/50-yonik-dhcp-sleep.conf"
+    fi
+    install -Dm644 packaging/sysusers/* -t "$pkgdir/usr/lib/sysusers.d/"
+    install -Dm644 packaging/dbus/*.conf -t "$pkgdir/usr/share/dbus-1/system.d/"
+    install -Dm644 packaging/dbus/*.service -t "$pkgdir/usr/share/dbus-1/system-services/"
+    install -Dm644 packaging/polkit/* -t "$pkgdir/usr/share/polkit-1/actions/"
+    install -Dm644 crates/yonik-desktop/assets/yonik.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/cloud.highpriority.yonik.svg"
+    # install задаёт mode явно: результат не зависит от umask.
+    install -Dm644 /dev/stdin "$pkgdir/usr/share/applications/cloud.highpriority.yonik.desktop" <<'DESKTOP'
+[Desktop Entry]
+Type=Application
+Name=yonik
+Comment=Управление прокси-подключениями
+Exec=/usr/bin/yonik-desktop
+Icon=cloud.highpriority.yonik
+Terminal=false
+Categories=Network;
+DESKTOP
+}
