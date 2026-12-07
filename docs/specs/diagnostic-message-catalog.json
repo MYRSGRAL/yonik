@@ -91,14 +91,6 @@
       "retryable": false
     },
     {
-      "code": "UNSUPPORTED_PROXY",
-      "message_key": "unsupported_proxy",
-      "ru": "Загрузка подписки через прокси пока не поддерживается. Выберите прямой маршрут.",
-      "en": "Fetching subscriptions through a proxy is not supported yet. Choose Direct.",
-      "stage": "operation",
-      "retryable": false
-    },
-    {
       "code": "SOURCE_REQUIRES_VPN",
       "message_key": "source_requires_vpn",
       "ru": "Источник обновляется только через VPN — подключитесь.",
@@ -357,48 +349,8 @@
     {
       "code": "ENGINE_FAILED",
       "message_key": "engine_failed",
-      "ru": "Прокси-ядро не запущено или завершилось с ошибкой. Проверьте профиль и наличие ядра.",
-      "en": "The proxy engine is not running or exited with an error. Check the profile and engine installation.",
-      "stage": "operation",
-      "retryable": false
-    },
-    {
-      "code": "CHECK_HTTP_STATUS",
-      "message_key": "check_http_status",
-      "ru": "Сайт проверки вернул неожиданный HTTP-статус. Редирект не считается успехом.",
-      "en": "The check endpoint returned an unexpected HTTP status. Redirects are not successful.",
-      "stage": "operation",
-      "retryable": false
-    },
-    {
-      "code": "CHECK_TLS",
-      "message_key": "check_tls",
-      "ru": "Не удалось проверить TLS сайта проверки.",
-      "en": "TLS verification failed for the check endpoint.",
-      "stage": "operation",
-      "retryable": false
-    },
-    {
-      "code": "CHECK_TIMEOUT",
-      "message_key": "check_timeout",
-      "ru": "Истекло время проверки доступа через прокси.",
-      "en": "The connectivity check through the proxy timed out.",
-      "stage": "operation",
-      "retryable": false
-    },
-    {
-      "code": "CHECK_TRANSPORT",
-      "message_key": "check_transport",
-      "ru": "Не удалось выполнить запрос через прокси: ошибка транспорта.",
-      "en": "The request through the proxy failed with a transport error.",
-      "stage": "operation",
-      "retryable": false
-    },
-    {
-      "code": "CHECK_FAILED",
-      "message_key": "check_failed",
-      "ru": "Прокси работает, но доступность интернета не подтверждена.",
-      "en": "The proxy is running, but internet access is unconfirmed.",
+      "ru": "Не удалось подготовить профиль к подключению. Повторите подключение.",
+      "en": "Could not prepare the profile for connecting. Try connecting again.",
       "stage": "operation",
       "retryable": false
     },

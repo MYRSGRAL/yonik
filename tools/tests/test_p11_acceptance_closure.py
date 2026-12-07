@@ -67,6 +67,23 @@ class AcceptanceClosure(unittest.TestCase):
                             with self.assertRaises(ExportError):
                                 export_metadata(raw)
 
+    def test_every_contract_reason_has_producer(self) -> None:
+        # Причина без места создания делает валидаторы V1/V2 шире продукта:
+        # так остались коды снятой HTTPS-проверки локального прокси.
+        context_source = ROOT / "crates/yonik-desktop/src/error_context.rs"
+        source = "\n".join(
+            path.read_text()
+            for path in sorted((ROOT / "crates/yonik-desktop/src").rglob("*.rs"))
+            if path != context_source and not path.name.endswith("_tests.rs")
+        )
+        produced = set(re.findall(r"\bCause::([A-Za-z0-9]+)", source))
+        # Существует с первой версии контракта V2; удаление — отдельная задача.
+        known_without_producer = {"routing_repository_missing"}
+        for reason in CONTEXTS.keys() - known_without_producer:
+            with self.subTest(reason=reason):
+                variant = "".join(part.capitalize() for part in reason.split("_"))
+                self.assertIn(variant, produced)
+
     def test_source_producer_causes_exist_in_contract(self) -> None:
         # Берём реальные producer ссылки, а не отдельный список enum.
         source = (ROOT / "crates/yonik-desktop/src/source_failure.rs").read_text()
