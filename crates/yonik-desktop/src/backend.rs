@@ -5,6 +5,8 @@ use crate::diagnostics::context::{Cause, Contexts, Slot};
 mod backend_startup;
 #[path = "batch_diagnostics.rs"]
 mod batch_diagnostics;
+#[path = "connect_blocker.rs"]
+mod connect_blocker;
 #[path = "desktop_schedule.rs"]
 mod desktop_schedule;
 #[path = "logs.rs"]
@@ -21,6 +23,7 @@ mod maintenance_job;
 use crate::preferences::{Preferences, SaveError, SaveOutcome, Store};
 use crate::system_session::{FakeDnsOptions, ProfileRevision, SystemSession};
 use batch_diagnostics::{BatchEvent, BatchPoll, BatchRunning, BatchState};
+use connect_blocker::{BlockerDto, ConnectBlocker};
 use desktop_schedule::DesktopSchedule;
 #[path = "source_failure.rs"]
 mod source_failure;
@@ -691,12 +694,29 @@ mod engine_availability_tests {
             .rsplit("let outcome: SourceResult<()> = match envelope.command {")
             .next()
             .expect("dispatch");
-        let guard = dispatch.find("Command::Connect | Command::RoutingApply { .. } if actor.state.ensure_connection_engine(actor.state.engine).is_err()").expect("общий запрет");
+        let guard = dispatch
+            .find("Command::Connect if connect_blocker.is_some() => Err(DesktopError(connect_blocker.map_or(\"busy\", ConnectBlocker::key)).into()),")
+            .expect("общий запрет");
+        let native = dispatch
+            .find("Command::Connect if actor.selected_native.is_some() && !actor.full_profile_as_server() => {")
+            .expect("Connect полного профиля");
         let system = dispatch.find("command @ (Command::Connect | Command::RoutingApply { .. }) if actor.state.connection_mode == ConnectionMode::System").expect("System Connect");
         let local = dispatch
             .find("Command::Connect => {")
             .expect("Local Connect");
-        assert!(guard < system && guard < local);
+        assert!(guard < native && guard < system && guard < local);
+        // Причина вычисляется заново на каждой команде, а не берётся из снимка.
+        assert!(source.contains("let connect_blocker = matches!(&envelope.command, Command::Connect).then(|| actor.connect_blocker()).flatten();"));
+        // «Применить к сети» проходит тот же запрет после сверки ревизий запроса.
+        let apply = &dispatch[system..];
+        let revisions = apply
+            .find("actor.check_routing_apply(&command).await")
+            .expect("сверка ревизий");
+        let blocker = apply
+            .find("else if let Some(blocker) = actor.connect_blocker() { Err(DesktopError(blocker.key()).into()) }")
+            .expect("запрет Apply");
+        let effects = apply.find("Flight::start(").expect("эффект helper");
+        assert!(revisions < blocker && blocker < effects);
         let startup = include_str!("startup_application.rs");
         assert!(startup.contains("command: Command::Connect"));
         assert!(!startup.contains("Operation::PolicyConnect"));
@@ -1550,6 +1570,8 @@ struct Snapshot {
     port: u16,
     search: String,
     favorites_only: bool,
+    /// Причина недоступности Connect; `can_connect == connect_blocker.is_none()`.
+    connect_blocker: Option<BlockerDto>,
     can_connect: bool,
     closed: bool,
     ephemeral: bool,
@@ -1713,6 +1735,9 @@ impl Snapshot {
             port: 0,
             search: String::new(),
             favorites_only: false,
+            // Снимки до Actor (старт, отказ open()) тоже соблюдают
+            // `can_connect == connect_blocker.is_none()`.
+            connect_blocker: Some(ConnectBlocker::Initializing.dto()),
             can_connect: false,
             closed: false,
             ephemeral,
@@ -2283,16 +2308,6 @@ impl Actor {
         self.state.routing.local_vpn_direct
     }
 
-    fn routing_presets_enabled(&self) -> bool {
-        self.local_only_routing()
-            || self
-                .state
-                .routing
-                .ru_direct
-                .as_ref()
-                .is_some_and(|preset| preset.enabled)
-    }
-
     /// Разрешает политику с пресетом один раз на черновик, а не на каждый
     /// emit. Замена `routing` сбрасывает кеш. Неудача повторяется не чаще
     /// `PRESET_RETRY`: временно недоступный пресет не блокирует System до
@@ -2333,7 +2348,7 @@ impl Actor {
             .routing_revision
             .ok_or(DesktopError("routing_storage"))?;
         if self.local_only_routing() {
-            return Err(DesktopError("routing_local_only"));
+            return Err(DesktopError("routing_local_vpn_system"));
         }
         let policy = self.preset_policy(&self.state.routing)?;
         let inline = inline_policy_conversion::inline_policy(&policy)
@@ -2715,29 +2730,72 @@ impl Actor {
             self.state.presets.host_validated = false;
             self.state.presets.validation_scope = None;
         }
-        self.state.can_connect = self.state.ready
-            && ((self.selected.is_some()
-                && self
-                    .state
-                    .ensure_connection_engine(self.state.engine)
-                    .is_ok())
-                || self.selected_native.as_ref().is_some_and(|profile| {
-                    self.selected_native_token.is_some()
-                        && Some(profile.source_id) == self.state.source_id
-                        && native_subset_plannable(&profile.entry, self.state.connection_mode)
-                }))
-            && !self.state.can_stop
-            && !self.state.system_busy
-            && !self.state.busy
-            && self.state.pending.is_none()
-            && (!self.routing_presets_enabled()
-                || self.selected.is_some()
-                    && (self.state.connection_mode == ConnectionMode::Local
-                        || !self.local_only_routing() && self.state.system_preset_ready()))
-            && self.state.routing.base_policy().is_ok_and(|policy| {
-                unsupported_connect_policy(&policy, self.state.connection_mode).is_none()
-            });
+        let blocker = self.connect_blocker();
+        self.state.connect_blocker = blocker.map(ConnectBlocker::dto);
+        self.state.can_connect = blocker.is_none();
         self.state.emit(&self.callback);
+    }
+    /// Первая причина, по которой Connect сейчас недоступен. Порядок: сначала
+    /// то, что пройдёт само, затем выбор профиля, маршрутизация, ядро и Fake DNS,
+    /// чтобы пользователь не чинил правила, пока идёт импорт.
+    fn connect_blocker(&self) -> Option<ConnectBlocker> {
+        let state = &self.state;
+        if !state.ready {
+            return Some(ConnectBlocker::Initializing);
+        }
+        // Активная сессия: кнопка работает как Stop, повторный Connect — «занято».
+        if state.can_stop || state.busy {
+            return Some(ConnectBlocker::Busy);
+        }
+        if state.system_busy {
+            return Some(ConnectBlocker::HelperBusy);
+        }
+        if state.pending.is_some() {
+            return Some(ConnectBlocker::ReviewRequired);
+        }
+        if self.selected.is_none() {
+            let Some(profile) = self.selected_native.as_ref() else {
+                return Some(ConnectBlocker::ProfileRequired);
+            };
+            if self.selected_native_token.is_none() || Some(profile.source_id) != state.source_id {
+                return Some(ConnectBlocker::ProfileUnavailable);
+            }
+            if !native_subset_plannable(&profile.entry, state.connection_mode) {
+                return Some(ConnectBlocker::FullProfileUnsupported);
+            }
+            // Маршрутизацию полного профиля Xray задаёт сам профиль: пресеты и
+            // пользовательские правила к нему не применяются и не блокируют.
+            return None;
+        }
+        // Черновик не прочитан при старте: Local и System Connect требуют его
+        // ревизию и отказали бы `routing_storage`, а остальные проверки
+        // маршрутизации шли бы по черновику по умолчанию.
+        if self.routing_revision.is_none() {
+            return Some(ConnectBlocker::RoutingStorage);
+        }
+        if state.connection_mode == ConnectionMode::System && self.local_only_routing() {
+            return Some(ConnectBlocker::RoutingLocalVpnSystem);
+        }
+        // Базовая политика проверяется до пресета: разрешение пресета строится
+        // поверх неё, и при сломанных правилах кеш пресета пуст, хотя чинить
+        // нужно правила. `invalid_input` у base_policy — только битая ссылка на
+        // снимок RU Direct, то есть проблема пресета.
+        let policy = match state.routing.base_policy() {
+            Ok(policy) => policy,
+            Err("invalid_input") => return Some(ConnectBlocker::RoutingPresetUnavailable),
+            Err(_) => return Some(ConnectBlocker::RoutingInvalid),
+        };
+        if state.connection_mode == ConnectionMode::System && !state.system_preset_ready() {
+            return Some(ConnectBlocker::RoutingPresetUnavailable);
+        }
+        if let Some(rule_id) = unsupported_connect_policy(&policy, state.connection_mode) {
+            return Some(ConnectBlocker::RoutingRuleUnsupported { rule_id });
+        }
+        match state.ensure_connection_engine(state.engine) {
+            Ok(()) => None,
+            Err(_) if state.system_fake_dns_configured() => Some(ConnectBlocker::FakeDnsPolicy),
+            Err(_) => Some(ConnectBlocker::EngineUnavailable),
+        }
     }
     async fn native_connect_preflight(
         &self,
@@ -2749,21 +2807,16 @@ impl Actor {
         if !matches!(command, Command::Connect) {
             return Err(DesktopError("invalid_input").into());
         }
-        if busy
-            || self.state.can_stop
-            || self.state.system_busy
-            || self.state.system_recovery_pending
-            || self.state.can_unlock
-        {
+        // Блокировка сети после прошлой сессии не запрещает Connect: допустимость
+        // решает helper, а снять блокировку можно отдельной командой.
+        if busy || self.state.can_stop || self.state.system_busy {
             return Err(DesktopError("busy").into());
         }
         if self.pending.is_some() || self.state.pending.is_some() {
             return Err(DesktopError("review_required").into());
         }
-        // Полный профиль не применяет пресеты маршрутизации ни в одном режиме.
-        if self.routing_presets_enabled() {
-            return Err(DesktopError("routing_local_only").into());
-        }
+        // Полный профиль не применяет пресеты и правила маршрутизации: его
+        // маршрутизацию задаёт сам профиль, поэтому они не блокируют Connect.
         let intent = self.native_connect_intent(control, generation).await?;
         let mode = match self.state.connection_mode {
             ConnectionMode::Local => yonik_linux::FullProfileMode::Local,
@@ -5537,6 +5590,8 @@ async fn run(
         Err(error) => {
             actor.state.schedule_error(error, None);
             actor.state.ready = false;
+            actor.state.connect_blocker = actor.connect_blocker().map(ConnectBlocker::dto);
+            actor.state.can_connect = false;
             actor.state.closed = actor
                 .service
                 .take()
@@ -6343,7 +6398,12 @@ async fn run(
                     }
                 }
                 let local_is_file = matches!(&envelope.command, Command::ImportFile { .. });
+                // Общий guard Connect и автоподключения: та же причина, что в
+                // `connect_blocker` снимка, до любых эффектов. «Применить к сети»
+                // проверяет её в ветке System после сверки ревизий запроса.
+                let connect_blocker = matches!(&envelope.command, Command::Connect).then(|| actor.connect_blocker()).flatten();
                 let outcome: SourceResult<()> = match envelope.command {
+                    Command::Connect if connect_blocker.is_some() => Err(DesktopError(connect_blocker.map_or("busy", ConnectBlocker::key)).into()),
                     Command::Connect if actor.selected_native.is_some() && !actor.full_profile_as_server() => {
                         if actor.state.can_stop || running.is_some() || refreshing.is_some() || system_flight.is_some() || actor.state.system_busy {
                             Err(DesktopError("busy").into())
@@ -6591,17 +6651,11 @@ async fn run(
                             actor.state.status = "Unknown"; Ok(())
                         }
                     }
-                    Command::Connect | Command::RoutingApply { .. } if actor.state.ensure_connection_engine(actor.state.engine).is_err() => {
-                        if actor.state.can_stop || running.is_some() || refreshing.is_some() || system_flight.is_some() || system_stop {
-                            Err(DesktopError("busy").into())
-                        } else {
-                            actor.state.ensure_connection_engine(actor.state.engine).map_err(Into::into)
-                        }
-                    }
                     Command::Connect if actor.routing_revision.is_none() => Err(DesktopError("routing_storage").into()),
                     command @ (Command::Connect | Command::RoutingApply { .. }) if actor.state.connection_mode == ConnectionMode::System => {
                         let request_id = if let Command::RoutingApply { request_id, .. } = &command { Some(*request_id) } else { None };
                         if let Err(error) = actor.check_routing_apply(&command).await { Err(error.into()) }
+                        else if let Some(blocker) = actor.connect_blocker() { Err(DesktopError(blocker.key()).into()) }
                         else if actor.state.can_stop || (request_id.is_some() && actor.state.system_recovery_pending) || system_flight.is_some() || refreshing.is_some() || system_stop { Err(DesktopError("busy").into()) }
                         else if actor.pending.is_some() || scheduled.review.is_some() { Err(DesktopError("review_required").into()) }
                         else if let Err(error) = actor.refresh_full_profile_server(&control, envelope.generation).await { Err(error) }
@@ -6842,6 +6896,8 @@ async fn run(
     drop(_lock);
     actor.state.ready = false;
     actor.state.busy = false;
+    // После закрытия ready=false, поэтому причина — инициализация, как при старте.
+    actor.state.connect_blocker = actor.connect_blocker().map(ConnectBlocker::dto);
     actor.state.can_connect = false;
     actor.state.closed = closed;
     actor
@@ -7130,17 +7186,20 @@ mod routing_regressions {
             "profile_unavailable"
         );
         actor.state.source_id = source;
+        // Блокировка сети не превращается в «занято»: допустимость решает helper.
         actor.state.system_recovery_pending = true;
+        actor.state.can_unlock = true;
         assert_eq!(
             actor
                 .native_connect_preflight(&Command::Connect, &control, 0, false)
                 .await
                 .map(|_| ())
-                .expect_err("recovery barrier")
+                .expect_err("закрытый gate профиля")
                 .key(),
-            "busy"
+            "profile_unavailable"
         );
         actor.state.system_recovery_pending = false;
+        actor.state.can_unlock = false;
         let intent = actor
             .native_connect_intent(&control, 0)
             .await
@@ -7198,6 +7257,36 @@ mod routing_regressions {
         );
         actor.emit();
         assert!(!actor.state.can_connect);
+        // Полный профиль вне узкого плана без кандидата нельзя подключить, а
+        // пресеты и правила маршрутизации к полному профилю не применяются.
+        actor.state.ready = true;
+        actor.emit();
+        assert_eq!(
+            actor.connect_blocker(),
+            Some(ConnectBlocker::FullProfileUnsupported)
+        );
+        actor.state.routing.local_vpn_direct = true;
+        actor.state.connection_mode = ConnectionMode::System;
+        assert_eq!(
+            actor.connect_blocker(),
+            Some(ConnectBlocker::FullProfileUnsupported)
+        );
+        // Непрочитанный черновик маршрутизации полный профиль тоже не касается.
+        let revision = actor.routing_revision.take();
+        assert_eq!(
+            actor.connect_blocker(),
+            Some(ConnectBlocker::FullProfileUnsupported)
+        );
+        actor.routing_revision = revision;
+        let token = actor.selected_native_token.take();
+        assert_eq!(
+            actor.connect_blocker(),
+            Some(ConnectBlocker::ProfileUnavailable)
+        );
+        actor.selected_native_token = token;
+        actor.state.routing.local_vpn_direct = false;
+        actor.state.connection_mode = ConnectionMode::Local;
+        actor.state.ready = false;
         for value in [
             serde_json::json!({"command":"connect"}),
             serde_json::json!({"command":"check_tcp"}),
@@ -7501,7 +7590,7 @@ mod routing_regressions {
                 .err()
                 .expect("System недоступен")
                 .0,
-            "routing_local_only"
+            "routing_local_vpn_system"
         );
         assert!(
             send(
@@ -7622,13 +7711,205 @@ mod routing_regressions {
         actor.emit();
         assert!(!actor.state.can_connect);
         assert_eq!(
+            actor.connect_blocker(),
+            Some(ConnectBlocker::RoutingLocalVpnSystem)
+        );
+        assert_eq!(
             actor
                 .current_inline_policy()
                 .err()
                 .expect("System недоступен")
                 .0,
-            "routing_local_only"
+            "routing_local_vpn_system"
         );
+        drop(actor);
+        drop(lock);
+        std::fs::remove_dir_all(path).expect("fixture");
+    }
+    /// Каждая причина недоступности Connect воспроизводится минимальным
+    /// изменением готового состояния; `can_connect` совпадает с её отсутствием.
+    #[tokio::test]
+    async fn connect_blocker_называет_каждую_причину_и_совпадает_с_can_connect() {
+        let (mut actor, lock, path) = fixture().await;
+        actor.presets = None;
+        actor
+            .source_command(
+                serde_json::from_value(serde_json::json!({
+                    "command": "add_source", "name": "blocker", "url": "https://example.org/uri",
+                    "local_exception": false, "route": "direct", "hwid_enabled": false
+                }))
+                .expect("источник"),
+            )
+            .await
+            .expect("добавить без fetch");
+        let source = actor.state.source_id.expect("источник");
+        actor.routing_repository().commit_snapshot(source, 1, 0, yonik_linux::SnapshotInput {
+            body: b"vless://00000000-0000-0000-0000-000000000001@example.org:443?security=tls&sni=edge.example#blocker".to_vec(),
+            metadata: b"{}".to_vec(), validators: None,
+        }).await.expect("snapshot");
+        actor.page().await.expect("проекция");
+        let profile = actor
+            .service()
+            .select_profile(actor.state.profiles[0].id, actor.state.revision)
+            .await
+            .expect("цель");
+        actor.startup_select_profile(profile).await.expect("выбор");
+        actor.state.ready = true;
+        let check = |actor: &mut Actor, expected: Option<ConnectBlocker>| {
+            actor.emit();
+            assert_eq!(actor.connect_blocker(), expected);
+            assert_eq!(actor.state.can_connect, expected.is_none());
+            assert_eq!(
+                actor.state.connect_blocker,
+                expected.map(ConnectBlocker::dto)
+            );
+        };
+        for mode in [ConnectionMode::Local, ConnectionMode::System] {
+            actor.state.connection_mode = mode;
+            check(&mut actor, None);
+        }
+        actor.state.connection_mode = ConnectionMode::Local;
+
+        // Временные причины идут раньше устранимых.
+        let rule = |version: u8, extra: serde_json::Value| {
+            let mut rule = serde_json::json!({"id": 3, "enabled": true, "executables": [],
+                "domains": [], "destinations": [], "action": "proxy"});
+            rule.as_object_mut()
+                .expect("правило")
+                .extend(extra.as_object().expect("поля").clone());
+            serde_json::from_value::<crate::editor::Draft>(serde_json::json!({
+                "version": version, "default_action": "proxy", "rules": [rule]
+            }))
+            .expect("черновик")
+        };
+        actor.state.routing = rule(1, serde_json::json!({"executables": ["/fixture/app"]}));
+        actor.state.ready = false;
+        check(&mut actor, Some(ConnectBlocker::Initializing));
+        actor.state.ready = true;
+        actor.state.can_stop = true;
+        check(&mut actor, Some(ConnectBlocker::Busy));
+        actor.state.can_stop = false;
+        actor.state.busy = true;
+        check(&mut actor, Some(ConnectBlocker::Busy));
+        actor.state.busy = false;
+        actor.state.system_busy = true;
+        check(&mut actor, Some(ConnectBlocker::HelperBusy));
+        actor.state.system_busy = false;
+        actor.state.pending = Some(PendingDto {
+            accepted: 0,
+            rejected: 0,
+            flagged: 0,
+            native_json: false,
+            rows: Vec::new(),
+            rows_total: 0,
+            rows_offset: 0,
+        });
+        check(&mut actor, Some(ConnectBlocker::ReviewRequired));
+        actor.state.pending = None;
+
+        // Черновик не прочитан при старте: причина раньше остальных причин
+        // маршрутизации и в обоих режимах, без перехода в GUI.
+        let revision = actor.routing_revision.take();
+        for mode in [ConnectionMode::Local, ConnectionMode::System] {
+            actor.state.connection_mode = mode;
+            check(&mut actor, Some(ConnectBlocker::RoutingStorage));
+        }
+        assert_eq!(
+            serde_json::to_value(actor.state.connect_blocker).expect("dto"),
+            serde_json::json!({"code": "routing_storage"})
+        );
+        actor.routing_revision = revision;
+        actor.state.connection_mode = ConnectionMode::Local;
+
+        // Правило с программой в Local, транспортное правило в System.
+        check(
+            &mut actor,
+            Some(ConnectBlocker::RoutingRuleUnsupported { rule_id: 3 }),
+        );
+        actor.state.connection_mode = ConnectionMode::System;
+        check(&mut actor, None);
+        actor.state.routing = rule(
+            3,
+            serde_json::json!({"platform_sources": [], "transport": {"transport_protocols": ["tcp"]}}),
+        );
+        check(
+            &mut actor,
+            Some(ConnectBlocker::RoutingRuleUnsupported { rule_id: 3 }),
+        );
+        actor.state.routing = crate::editor::Draft::default();
+        actor.state.routing.version = 0;
+        check(&mut actor, Some(ConnectBlocker::RoutingInvalid));
+        actor.state.routing = crate::editor::Draft::default();
+        actor.state.routing.local_vpn_direct = true;
+        check(&mut actor, Some(ConnectBlocker::RoutingLocalVpnSystem));
+        actor.state.connection_mode = ConnectionMode::Local;
+        check(&mut actor, None);
+        actor.state.connection_mode = ConnectionMode::System;
+        actor.state.routing = crate::editor::Draft {
+            ru_direct: Some(crate::editor::PresetReference {
+                snapshot: "a".repeat(64),
+                enabled: true,
+            }),
+            ..crate::editor::Draft::default()
+        };
+        // Без store пресет не разрешается: причина видна только в System.
+        check(&mut actor, Some(ConnectBlocker::RoutingPresetUnavailable));
+        actor.state.connection_mode = ConnectionMode::Local;
+        check(&mut actor, None);
+        // Сломанные правила при включённом встроенном RU Direct — причина в
+        // правилах, а не в пресете, хотя кеш пресета из-за них пуст.
+        // Кеш сбрасывается, как при замене черновика командой.
+        actor.state.connection_mode = ConnectionMode::System;
+        let builtin = crate::editor::Draft {
+            ru_direct: Some(crate::editor::PresetReference {
+                snapshot: presets::BUILTIN_SNAPSHOT.into(),
+                enabled: true,
+            }),
+            ..crate::editor::Draft::default()
+        };
+        actor.state.routing = crate::editor::Draft {
+            version: 0,
+            ..builtin.clone()
+        };
+        actor.state.routing_preset = None;
+        check(&mut actor, Some(ConnectBlocker::RoutingInvalid));
+        assert!(
+            !actor.state.system_preset_ready(),
+            "пресет поверх сломанных правил не разрешается"
+        );
+        actor.state.routing = builtin;
+        actor.state.routing_preset = None;
+        check(&mut actor, None);
+        // Битая ссылка на снимок RU Direct — причина в пресете в обоих режимах.
+        actor.state.routing = crate::editor::Draft {
+            ru_direct: Some(crate::editor::PresetReference {
+                snapshot: "not-a-snapshot".into(),
+                enabled: true,
+            }),
+            ..crate::editor::Draft::default()
+        };
+        for mode in [ConnectionMode::Local, ConnectionMode::System] {
+            actor.state.connection_mode = mode;
+            check(&mut actor, Some(ConnectBlocker::RoutingPresetUnavailable));
+        }
+        actor.state.connection_mode = ConnectionMode::Local;
+
+        // Ядро и Fake DNS проверяются последними.
+        actor.state.routing = crate::editor::Draft::default();
+        actor.state.engine = EngineChoice::SingBox;
+        check(&mut actor, Some(ConnectBlocker::EngineUnavailable));
+        actor.state.engine = EngineChoice::Xray;
+        actor.state.connection_mode = ConnectionMode::System;
+        actor.state.system_fake_dns = vec!["example.test".into()];
+        actor.state.routing.default_action = "direct".into();
+        check(&mut actor, Some(ConnectBlocker::FakeDnsPolicy));
+        actor.state.routing.default_action = "proxy".into();
+        check(&mut actor, None);
+        actor.state.system_fake_dns = Vec::new();
+
+        // Без выбранного профиля причина — выбор сервера.
+        actor.selected = None;
+        check(&mut actor, Some(ConnectBlocker::ProfileRequired));
         drop(actor);
         drop(lock);
         std::fs::remove_dir_all(path).expect("fixture");
