@@ -89,6 +89,9 @@ pub use subscription_policy::{system_subscription_policy, system_subscription_po
 #[cfg(all(target_os = "linux", feature = "test-support"))]
 pub mod policy_test_support;
 
+#[cfg(all(target_os = "linux", feature = "test-support"))]
+pub mod helper_test_support;
+
 #[cfg(target_os = "linux")]
 pub mod presets;
 #[cfg(target_os = "linux")]
