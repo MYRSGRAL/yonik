@@ -266,22 +266,20 @@ async fn capture_stub_peer(
 ) -> Result<Option<Listener>, ServiceError> {
     let (fds, pending, bytes) = &*STUB_CAPTURE_BUDGET;
     let credits = CaptureCredits::reserve_shared(fds, pending, bytes).map_err(unavailable)?;
-    tokio::task::spawn_blocking(move || {
-        diagnostic_result(
-            "bootstrap_stub_peer",
-            tcp_server_socket(
-                RESOLVED_STUB,
-                client,
-                namespace,
-                Instant::now() + DEADLINE,
-                &AtomicBool::new(false),
-                &credits,
-            ),
+    let result = tokio::task::spawn_blocking(move || {
+        tcp_server_socket(
+            RESOLVED_STUB,
+            client,
+            namespace,
+            Instant::now() + DEADLINE,
+            &AtomicBool::new(false),
+            &credits,
         )
-        .map_err(unavailable)
     })
     .await
-    .map_err(unavailable)?
+    .map_err(unavailable)?;
+    // Стадия отмечается вне spawn_blocking: task_local операции там недоступен.
+    diagnostic_result("bootstrap_stub_peer", result).map_err(unavailable)
 }
 
 struct BoundRoute {

@@ -63,16 +63,26 @@ fn diagnostic_result<T, E: std::fmt::Debug>(
     stage: &'static str,
     result: Result<T, E>,
 ) -> Result<T, E> {
+    let result = diagnostic_probe(stage, result);
+    if result.is_err() {
+        session_journal::note_failed_stage(stage);
+    }
+    result
+}
+/// Как `diagnostic_result`, но без отметки стадии отказа: для вызовов, чья
+/// ошибка проглатывается (`.ok()`, `bool`) и не обрывает Prepare/Apply.
+/// Иначе такая стадия перекрыла бы настоящую стадию последующего отказа.
+fn diagnostic_probe<T, E: std::fmt::Debug>(
+    _stage: &'static str,
+    result: Result<T, E>,
+) -> Result<T, E> {
     #[cfg(any(test, feature = "test-support"))]
     if std::env::var_os("YONIK_SESSION_DIAGNOSTICS").as_deref() == Some(std::ffi::OsStr::new("1")) {
         eprintln!(
             "session diagnostic {}: {:?}",
-            stage,
+            _stage,
             result.as_ref().map(|_| ())
         );
-    }
-    if result.is_err() {
-        session_journal::note_failed_stage(stage);
     }
     result
 }

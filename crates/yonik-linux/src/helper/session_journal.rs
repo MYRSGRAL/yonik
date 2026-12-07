@@ -65,6 +65,19 @@ pub(super) async fn journaled<T>(
         .await
 }
 
+/// Стадия, которую отметила `future` в области одной операции, без записи.
+#[cfg(test)]
+pub(super) async fn failed_stage<T>(
+    future: impl std::future::Future<Output = T>,
+) -> (T, Option<&'static str>) {
+    FAILED_STAGE
+        .scope(Cell::new(None), async move {
+            let output = future.await;
+            (output, FAILED_STAGE.with(Cell::get))
+        })
+        .await
+}
+
 fn record(operation: Operation, stage: Option<&'static str>, error: ServiceError, now: Instant) {
     let admitted = LIMITER
         .lock()

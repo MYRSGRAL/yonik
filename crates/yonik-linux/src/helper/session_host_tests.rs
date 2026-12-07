@@ -1791,3 +1791,28 @@ fn system_transport_rejects_h3_xhttp_and_unroutable_literal_proxy() {
         );
     }
 }
+
+#[tokio::test]
+async fn swallowed_probe_does_not_mask_the_failing_stage() {
+    let (result, stage) = super::session_journal::failed_stage(async {
+        // Проглатываемый сбой (лизинг DHCP, nft preflight) не отмечает стадию.
+        let _ = super::diagnostic_probe(
+            "dhcp_capture_lease",
+            Err::<(), _>(ServiceError::Unavailable),
+        );
+        super::diagnostic_result("profile_routes", Err::<(), _>(ServiceError::Unavailable))?;
+        Ok::<(), ServiceError>(())
+    })
+    .await;
+    assert_eq!(result, Err(ServiceError::Unavailable));
+    assert_eq!(stage, Some("profile_routes"));
+    // Стадия, полученная из spawn_blocking, отмечается после возврата в задачу.
+    let (_, stage) = super::session_journal::failed_stage(async {
+        let result = tokio::task::spawn_blocking(|| Err::<(), _>(ServiceError::Unavailable))
+            .await
+            .unwrap();
+        super::diagnostic_result("bootstrap_stub_peer", result)
+    })
+    .await;
+    assert_eq!(stage, Some("bootstrap_stub_peer"));
+}
