@@ -92,27 +92,6 @@ impl VerifiedPendingRun {
             guard,
         })
     }
-    /// Совместимый async вход: blocking task владеет pending guard и сокетом.
-    pub(crate) async fn receive(
-        self,
-        supervisor: &SystemWorkerSupervisor,
-        owner: &RunAuthority,
-        stream: &UnixStream,
-        cancel: &mut Cancellation,
-    ) -> Result<VerifiedCoverage> {
-        self.authorization
-            .validate_owner(owner)
-            .map_err(|_| Error::Untrusted)?;
-        let stream = stream.try_clone().map_err(|_| Error::Unavailable)?;
-        let (pending, custody, frame) =
-            tokio::task::spawn_blocking(move || self.receive_blocking(stream))
-                .await
-                .map_err(|_| Error::Unavailable)??;
-        pending
-            .finish_receive(supervisor, owner, custody, frame, cancel)
-            .await
-    }
-
     /// Только authenticated challenge exchange; supervisor и owner сюда не заимствуются.
     /// Pending возвращается вместе с guard: отменённый join не оставляет authority.
     pub(crate) fn receive_blocking(
@@ -254,9 +233,6 @@ impl RuntimeScopeStamp {
             return Err(Error::Stale);
         }
         Ok(())
-    }
-    pub(crate) fn namespace_identity(&self) -> &crate::worker::anchor_exchange::NamespaceIdentity {
-        self.inner.custody.identity()
     }
     pub(crate) fn validate(&self) -> Result<()> {
         self.inner

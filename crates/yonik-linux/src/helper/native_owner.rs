@@ -1,6 +1,8 @@
 //! Закрытый lifecycle producer. Подключение compile/issuer требует отдельного leaf.
 use super::{ServiceError, SessionArtifact};
-use crate::helper::{run_authorization::RunAuthority, systemd_worker::AuthorizedRun};
+use crate::helper::run_authorization::RunAuthority;
+#[cfg(test)]
+use crate::helper::systemd_worker::AuthorizedRun;
 use std::{collections::BTreeSet, sync::Arc};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -33,23 +35,34 @@ impl OwnerBinding {
         self.owner
     }
 }
-// Поля удерживают exact immutable artifact/queue и целый authorized run.
-// Пока runtime caller запрещён, эти типы создаются только закрытым producer.
-#[allow(dead_code)]
+// Активация lease в authorized run не имеет production issuer (D30): run и
+// данные её повторной проверки существуют только в unit-контракте lifecycle.
+#[cfg(test)]
+type ActivatedRun = AuthorizedRun;
+// В production lease не активируется: run невозможен на уровне типов.
+#[cfg(not(test))]
+type ActivatedRun = std::convert::Infallible;
+
+// Поля удерживают exact immutable artifact/queue до подтверждённого release.
 struct NativeOwnerLease<A, Q, R> {
     artifact: A,
     queue: Q,
+    #[cfg(test)]
     network_stamp: crate::NetworkStamp,
     network_epoch: u64,
+    #[cfg(test)]
     owner: crate::managed_network::Ownership,
     authority: RunAuthority,
+    #[cfg(test)]
     run: Option<R>,
+    #[cfg(not(test))]
+    run: std::marker::PhantomData<R>,
 }
 
 pub(in super::super) struct NativeOwnerState<
     A = Arc<SessionArtifact>,
     Q = Arc<crate::managed_network::tun::BoundTun>,
-    R = AuthorizedRun,
+    R = ActivatedRun,
 > {
     session: Option<[u8; 16]>,
     last_generation: u64,
@@ -102,6 +115,7 @@ impl<A, Q, R> NativeOwnerState<A, Q, R> {
         }
         Ok(())
     }
+    #[cfg(test)]
     fn activate_checked(
         &mut self,
         run: R,
@@ -266,6 +280,7 @@ impl super::Backend {
         }
         Ok(())
     }
+    #[cfg(test)]
     fn activate_native_owner(&mut self, run: AuthorizedRun) -> Result<(), ServiceError> {
         let validation = (|| {
             if self.worker_uncertain || self.active.is_some() {
@@ -385,11 +400,13 @@ impl super::Backend {
         self.native_owner.lease = Some(NativeOwnerLease {
             artifact: record.artifact,
             queue: record.queue,
+            #[cfg(test)]
             network_stamp: record.stamp,
             network_epoch: record.epoch,
             authority,
+            #[cfg(test)]
             owner: record.owner,
-            run: None,
+            run: Default::default(),
         });
         Ok(())
     }

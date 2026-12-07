@@ -59,13 +59,6 @@ impl AndroidPackageId {
 pub enum PlatformSource {
     AndroidPackage { package: AndroidPackageId },
 }
-impl PlatformSource {
-    pub fn selector_bytes(&self) -> usize {
-        match self {
-            Self::AndroidPackage { package } => package.as_str().len(),
-        }
-    }
-}
 #[derive(Debug, Default)]
 pub struct Conditions {
     pub transport: crate::TransportConditions,
