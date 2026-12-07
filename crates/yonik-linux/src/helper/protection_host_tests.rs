@@ -57,13 +57,23 @@ fn lan_is_derived_only_from_live_connected_non_vpn_links() {
             link(2, None, false),
             link(3, Some(b"tun"), false),
             link(4, Some(b"wireguard"), false),
+            LinuxLink {
+                master: Some(2),
+                ..link(5, Some(b"veth"), false)
+            },
         ],
         addresses: vec![],
         routes: vec![
             route("192.168.7.0", 24, 2),
-            route("2001:db8:7::", 64, 2),
+            route("fd00:7::", 64, 2),
             route("10.0.0.0", 8, 3),
             route("172.16.0.0", 12, 4),
+            // Публичная или слишком широкая on-link сеть не LAN (LocalNet).
+            route("2001:db8:7::", 64, 2),
+            route("0.0.0.0", 1, 2),
+            route("95.0.0.0", 22, 2),
+            // Порт моста не несёт L3-сети LAN.
+            route("10.5.0.0", 16, 5),
         ],
         rules: vec![],
         nexthops: vec![],
@@ -78,24 +88,20 @@ fn lan_is_derived_only_from_live_connected_non_vpn_links() {
                 2,
             )
             .unwrap(),
-            LanException::new(
-                IpPrefix::new("2001:db8:7::".parse().unwrap(), 64).unwrap(),
-                2,
-            )
-            .unwrap(),
+            LanException::new(IpPrefix::new("fd00:7::".parse().unwrap(), 64).unwrap(), 2).unwrap(),
         ],
         vec![],
         vec![],
     )
     .unwrap()
-    .with_link_control(vec![2])
+    .with_link_control(vec![2, 5])
     .unwrap();
     assert_eq!(compile_protection(&topology, true).unwrap(), expected);
     assert_eq!(
         compile_protection(&topology, false).unwrap(),
         PublicBlockPolicy::new(1, None, vec![], vec![], vec![], vec![])
             .unwrap()
-            .with_link_control(vec![2])
+            .with_link_control(vec![2, 5])
             .unwrap()
     );
     let mut missing = topology;

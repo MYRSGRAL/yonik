@@ -811,6 +811,7 @@ fn tun_rule_is_typed_parent_child_and_blocks_route_cleanup_until_removed() {
         table: 1001,
         mark: 47,
         ipv6: false,
+        dns: None,
     };
     assert_eq!(
         journal.intent(owner(), Scope::Session, 3, rule.clone()),

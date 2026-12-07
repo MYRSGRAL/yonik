@@ -203,12 +203,13 @@ fn project(
                 table,
                 mark,
                 ipv6,
+                dns,
             } if *parent == tun_id && *ifindex == index => {
                 tables.insert(*table);
                 if rules
                     .insert(
                         (if *ipv6 { 10 } else { 2 }, *priority),
-                        TunRule::new(*priority, *table, *mark, *ipv6)?,
+                        TunRule::recorded(*priority, *table, *mark, *ipv6, *dns)?,
                     )
                     .is_some()
                 {
