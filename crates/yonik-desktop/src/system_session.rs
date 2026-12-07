@@ -75,6 +75,8 @@ impl SystemSession {
         self.capability = None;
         self.state = State::Unknown;
     }
+    /// Helper отвечал на `Capabilities` в последние секунды. Флаг
+    /// `system_tun` сюда не входит: допустимость сессии решает helper.
     pub fn system_tun_available(&self) -> bool {
         !self.owner_lost()
             && self
@@ -116,15 +118,7 @@ impl SystemSession {
         ensure_engine_available(engine)?;
         self.fence(revision)?;
         self.prepared = None;
-        // Публичная блокировка не означает активную сессию: admission проверяет helper.
-        if !self
-            .client
-            .capabilities(deadline, cancel.clone())
-            .await?
-            .system_tun
-        {
-            return Err(ClientError::Unsupported(None));
-        }
+        // Допустимость профиля и публичной блокировки проверяет helper.
         let prepared = self
             .client
             .prepare_profile(server, engine, kill_switch, deadline, cancel)
@@ -149,20 +143,24 @@ impl SystemSession {
         ensure_engine_available(engine)?;
         self.fence(revision)?;
         self.prepared = None;
-        let legacy_available = self
-            .client
-            .capabilities(deadline, cancel.clone())
-            .await?
-            .system_tun;
-        if !legacy_available
-            && (!policy.policy().requires_attribution()
-                || !self
-                    .client
-                    .native_prepare_eligibility(deadline, cancel.clone())
-                    .await?
-                    .can_prepare_attribution)
+        // Политику без атрибуции helper принимает на любом init: он
+        // единственный арбитр. `system_tun` — legacy-флаг standalone helper,
+        // где атрибуция проверяется уже при Prepare.
+        if policy.policy().requires_attribution()
+            && !self
+                .client
+                .capabilities(deadline, cancel.clone())
+                .await?
+                .system_tun
+            && !self
+                .client
+                .native_prepare_eligibility(deadline, cancel.clone())
+                .await?
+                .can_prepare_attribution
         {
-            return Err(ClientError::Unsupported(None));
+            return Err(ClientError::Unsupported(Some(
+                UnsupportedReason::AttributionUnavailable,
+            )));
         }
         let prepared = self
             .client
@@ -265,17 +263,8 @@ impl SystemSession {
     ) -> Result<State, ClientError> {
         self.state = State::Unknown;
         self.capability = None;
-        let caps = self.client.capabilities(deadline, cancel.clone()).await?;
-        if caps.system_tun
-            || self
-                .client
-                .native_prepare_eligibility(deadline, cancel.clone())
-                .await
-                .map(|reply| reply.can_prepare_attribution)
-                .unwrap_or(false)
-        {
-            self.capability = Some(Instant::now());
-        }
+        self.client.capabilities(deadline, cancel.clone()).await?;
+        self.capability = Some(Instant::now());
         let result = self.client.state(deadline, cancel).await;
         if matches!(result, Ok(State::NoManagedPolicy | State::RecoveryRequired))
             && !matches!(

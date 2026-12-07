@@ -539,9 +539,26 @@ async fn typed_profile_private_bus_pipeline() {
 #[allow(dead_code)]
 mod system_session;
 
+// `system_tun=false` сообщает helper под systemd: клиент больше не отказывает
+// сам, а отправляет Prepare; без атрибуции арбитр — только helper.
 #[tokio::test]
 async fn adapter_gate_revision_and_unknown_cleanup() {
     use system_session::{ProfileRevision, SystemSession};
+    use yonik_engine::policy_wire::SystemPolicy;
+    use yonik_linux::system_client::UnsupportedReason;
+    use yonik_linux::system_policy::InlinePolicy;
+    let policy = |executables: &str| {
+        InlinePolicy::new(
+            SystemPolicy::parse(&format!(
+                r#"{{"version":1,"default_action":"proxy","user_rules":[{{"id":77,"enabled":true,"action":"block","domain":[],"domain_suffix":[],"ip_cidr":["192.0.2.0/24"],"executable_paths":[{executables}]}}],"preset_rules":[],"lan":[],"private_networks":[],"private_domains":[]}}"#
+            ))
+            .unwrap(),
+        )
+    };
+    let plain = policy("");
+    let attributed = policy(r#""/usr/bin/curl""#);
+    assert!(!plain.policy().requires_attribution());
+    assert!(attributed.policy().requires_attribution());
     for system_tun in [false, true] {
         let bus = Bus::new();
         let server = bus.connect().await;
@@ -577,51 +594,78 @@ async fn adapter_gate_revision_and_unknown_cleanup() {
         )
         .unwrap();
         let intent = yonik_import::ServerIntent::from_server(&report.servers[0]).unwrap();
+        // Политика без атрибуции доходит до Prepare при любом system_tun.
         assert_eq!(
             adapter
-                .prepare(
+                .prepare_policy(
                     revision,
                     &intent,
                     yonik_engine::Engine::Xray,
-                    true,
+                    &plain,
+                    deadline(),
+                    cancel.clone()
+                )
+                .await,
+            Ok(())
+        );
+        // Гейт атрибуции остаётся: без NativePrepareEligibility (fixture его
+        // не реализует) systemd helper не получает такой запрос.
+        assert_eq!(
+            adapter
+                .prepare_policy(
+                    revision,
+                    &intent,
+                    yonik_engine::Engine::Xray,
+                    &attributed,
                     deadline(),
                     cancel.clone()
                 )
                 .await,
             if system_tun {
-                let (stop, cancelled) = Cancellation::new();
-                stop.send(true).unwrap();
-                assert_eq!(
-                    adapter.apply(revision, deadline(), cancelled).await,
-                    Err(ClientError::Cancelled)
-                );
-                assert_eq!(adapter.snapshot(), State::Unknown);
-                adapter
-                    .prepare(
-                        revision,
-                        &intent,
-                        yonik_engine::Engine::Xray,
-                        true,
-                        deadline(),
-                        cancel.clone(),
-                    )
-                    .await
-                    .unwrap();
                 Ok(())
             } else {
-                Err(ClientError::Unsupported(None))
+                Err(ClientError::Unsupported(Some(
+                    UnsupportedReason::AttributionUnavailable,
+                )))
             }
         );
-        if system_tun {
-            assert_eq!(
-                adapter.apply(revision, deadline(), cancel.clone()).await,
-                Ok(State::VerifiedRules)
-            );
-            assert_eq!(
-                adapter.apply(revision, deadline(), cancel.clone()).await,
-                Err(ClientError::InvalidHandle)
-            );
-        }
+        adapter
+            .prepare(
+                revision,
+                &intent,
+                yonik_engine::Engine::Xray,
+                true,
+                deadline(),
+                cancel.clone(),
+            )
+            .await
+            .unwrap();
+        let (stop, cancelled) = Cancellation::new();
+        stop.send(true).unwrap();
+        assert_eq!(
+            adapter.apply(revision, deadline(), cancelled).await,
+            Err(ClientError::Cancelled)
+        );
+        assert_eq!(adapter.snapshot(), State::Unknown);
+        adapter
+            .prepare(
+                revision,
+                &intent,
+                yonik_engine::Engine::Xray,
+                true,
+                deadline(),
+                cancel.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            adapter.apply(revision, deadline(), cancel.clone()).await,
+            Ok(State::VerifiedRules)
+        );
+        assert_eq!(
+            adapter.apply(revision, deadline(), cancel.clone()).await,
+            Err(ClientError::InvalidHandle)
+        );
         assert_eq!(
             adapter.state(deadline(), cancel.clone()).await,
             Ok(State::TunnelStarting)
