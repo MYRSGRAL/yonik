@@ -27,6 +27,25 @@ pub const MAX_RECORDS: usize = 20_000;
 pub const MAX_ENTRY_BYTES: usize = 64 * 1024;
 pub const MAX_JSON_DEPTH: usize = 64;
 
+/// Имена uTLS-отпечатков (`fp` в URI, `fingerprint` в Xray JSON), которые
+/// принимают закреплённые ядра: Xray (`tls.PresetFingerprints`) и sing-box
+/// (`tls.utls.fingerprint`). Единственный источник истины для импорта URI,
+/// компилятора ядра и валидатора полного Xray-профиля. Пустое значение здесь
+/// не перечислено: в URI оно означает отсутствие отпечатка и разрешается
+/// отдельно там, где это допустимо.
+pub const UTLS_FINGERPRINTS: &[&str] = &[
+    "chrome",
+    "firefox",
+    "safari",
+    "ios",
+    "android",
+    "edge",
+    "360",
+    "qq",
+    "random",
+    "randomized",
+];
+
 pub fn import_reader(reader: impl Read) -> Result<ImportReport, ImportFailure> {
     let mut bytes = Vec::new();
     // Ошибка IO может содержать секретный URL/путь; наружу идёт только категория.

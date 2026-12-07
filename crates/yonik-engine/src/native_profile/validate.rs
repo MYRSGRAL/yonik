@@ -2,7 +2,7 @@ use super::graph::*;
 use crate::finalmask::{self, MaskError, MaskPolicy};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
-use yonik_import::NativeProfile;
+use yonik_import::{NativeProfile, UTLS_FINGERPRINTS};
 type Error = ProfileCompileError;
 type Result<T> = std::result::Result<T, Error>;
 
@@ -231,20 +231,7 @@ fn stream(v: &Value) -> Result<TransportProtocol> {
             return Err(Error::Schema);
         }
         strings(t, "alpn")?;
-        choice(
-            t,
-            "fingerprint",
-            &[
-                "chrome",
-                "firefox",
-                "safari",
-                "edge",
-                "ios",
-                "android",
-                "random",
-                "randomized",
-            ],
-        )?;
+        choice(t, "fingerprint", UTLS_FINGERPRINTS)?;
     }
     if security == "reality" {
         let r = &v["realitySettings"];
@@ -258,20 +245,7 @@ fn stream(v: &Value) -> Result<TransportProtocol> {
             ],
         )?;
         use base64::Engine;
-        choice(
-            r,
-            "fingerprint",
-            &[
-                "chrome",
-                "firefox",
-                "safari",
-                "edge",
-                "ios",
-                "android",
-                "random",
-                "randomized",
-            ],
-        )?;
+        choice(r, "fingerprint", UTLS_FINGERPRINTS)?;
         if base64::engine::general_purpose::URL_SAFE_NO_PAD
             .decode(text(r, "publicKey")?)
             .map_err(|_| Error::Schema)?

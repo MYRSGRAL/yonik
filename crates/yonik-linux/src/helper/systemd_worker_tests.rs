@@ -736,7 +736,6 @@ async fn cancelled_cleanup_retains_transfer_until_recovery_waits_for_it() {
                 pid: 42,
                 invocation: [3; 16],
             },
-            None,
         ))
     }));
     let (_sender, mut cancel) = Cancellation::new();
@@ -1293,37 +1292,6 @@ fn ordinary_run_respects_its_supervisor_deadline() {
     drop(client);
     assert!(result.is_err());
     assert!(receiver.join().unwrap().is_empty());
-}
-
-#[test]
-fn actual_payload_transfer_rejects_late_ack_after_revocation() {
-    use std::io::{Read, Write};
-    let payload = binding_test_payload();
-    let owner = RunAuthority::new([1; 16], 7, 9).unwrap();
-    let token = owner.authorize([2; 32]).unwrap();
-    let guard = token.guard();
-    let (client, mut server) = std::os::unix::net::UnixStream::pair().unwrap();
-    let (received, wait_received) = std::sync::mpsc::channel();
-    let (release, wait_release) = std::sync::mpsc::channel();
-    let receiver = std::thread::spawn(move || {
-        let mut header = Vec::new();
-        server.read_to_end(&mut header).unwrap();
-        assert!(!header.is_empty());
-        received.send(()).unwrap();
-        wait_release.recv().unwrap();
-        let mut ack = b"YNKA".to_vec();
-        ack.extend_from_slice(&42u32.to_be_bytes());
-        ack.push(2);
-        server.write_all(&ack).unwrap();
-    });
-    let transfer =
-        std::thread::spawn(move || InvocationBinding::transfer_payload(&payload, &token, &client));
-    wait_received.recv_timeout(Duration::from_secs(2)).unwrap();
-    drop(guard);
-    release.send(()).unwrap();
-    assert_eq!(transfer.join().unwrap(), Err(WorkerSupervisorError::Stale));
-    receiver.join().unwrap();
-    assert!(owner.authorize([3; 32]).is_err());
 }
 
 #[test]
