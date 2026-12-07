@@ -2760,21 +2760,24 @@ impl Actor {
         }
         // Полный профиль не применяет пресеты и правила маршрутизации: его
         // маршрутизацию задаёт сам профиль, поэтому они не блокируют Connect.
+        // `profile_unavailable` остаётся только за расхождением выбора и
+        // ревизии в `native_connect_intent`: повторный выбор не чинит ни план
+        // профиля, ни отсутствующий компонент Xray.
         let intent = self.native_connect_intent(control, generation).await?;
         let mode = yonik_linux::FullProfileMode::System;
         yonik_linux::full_profile_plan_preflight(mode, &intent)
-            .map_err(|_| DesktopError("profile_unavailable"))?;
+            .map_err(|_| DesktopError("full_profile_unsupported"))?;
         let binary = tokio::task::spawn_blocking(|| {
             yonik_linux::helper::TrustedRegistry::system()
                 .and_then(|registry| registry.full_profile_snapshot())
         })
         .await
-        .map_err(|_| DesktopError("profile_unavailable"))?
-        .map_err(|_| DesktopError("profile_unavailable"))?;
+        .map_err(|_| DesktopError("engine_failed"))?
+        .map_err(|_| DesktopError("full_profile_runtime_missing"))?;
         // Новая await boundary: source/revision/selection и generation заново.
         let intent = self.native_connect_intent(control, generation).await?;
         yonik_linux::full_profile_image_preflight(mode, &intent, &binary)
-            .map_err(|_| DesktopError("profile_unavailable"))?;
+            .map_err(|_| DesktopError("full_profile_runtime_missing"))?;
         if generation != control.generation.load(Ordering::SeqCst) {
             return Err(DesktopError("cancelled").into());
         }
@@ -6208,7 +6211,7 @@ async fn run(
                                 Err(error) => Err(error),
                                 Ok((intent, binary)) => {
                                     let mode = match actor.state.connection_mode { ConnectionMode::System => yonik_linux::FullProfileMode::System, ConnectionMode::Local => yonik_linux::FullProfileMode::Local };
-                                    if yonik_linux::full_profile_preflight(mode).is_err() { Err(DesktopError("profile_unavailable").into()) }
+                                    if yonik_linux::full_profile_preflight(mode).is_err() { Err(DesktopError("full_profile_unsupported").into()) }
                                     else if envelope.generation != control.generation.load(Ordering::SeqCst) { Err(DesktopError("cancelled").into()) }
                                     else if actor.state.connection_mode == ConnectionMode::System {
                                         let mut selection = [0; 32];
@@ -6913,7 +6916,8 @@ mod routing_regressions {
                     .map(|_| ())
                     .expect_err("закрытый gate до effects")
                     .key(),
-                "profile_unavailable"
+                // План профиля не проходит System: повторный выбор не поможет.
+                "full_profile_unsupported"
             );
             assert_eq!(
                 actor
@@ -6972,10 +6976,46 @@ mod routing_regressions {
                 .map(|_| ())
                 .expect_err("закрытый gate профиля")
                 .key(),
-            "profile_unavailable"
+            "full_profile_unsupported"
         );
         actor.state.system_recovery_pending = false;
         actor.state.can_unlock = false;
+        // План FranceSS проходит System; без доверенного системного реестра
+        // Xray причина — отсутствующий компонент, а не «выберите заново».
+        if yonik_linux::helper::TrustedRegistry::system().is_err() {
+            let france = actor
+                .state
+                .profiles
+                .iter()
+                .find(|row| row.name == "FranceSS")
+                .expect("FranceSS")
+                .id;
+            actor
+                .source_command(Command::SelectCatalog {
+                    kind: CatalogKind::Xray,
+                    id: france,
+                    page,
+                })
+                .await
+                .expect("выбор FranceSS");
+            assert_eq!(
+                actor
+                    .native_connect_preflight(&Command::Connect, &control, 0, false)
+                    .await
+                    .map(|_| ())
+                    .expect_err("нет системного реестра")
+                    .key(),
+                "full_profile_runtime_missing"
+            );
+            actor
+                .source_command(Command::SelectCatalog {
+                    kind: CatalogKind::Xray,
+                    id,
+                    page,
+                })
+                .await
+                .expect("прежний выбор");
+        }
         let intent = actor
             .native_connect_intent(&control, 0)
             .await
