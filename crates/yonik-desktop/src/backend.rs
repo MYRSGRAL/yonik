@@ -3948,9 +3948,11 @@ impl ScheduleTrace {
 }
 
 /// Загрузка подписок и списков пресета обычными сокетами GUI. При поднятом
-/// системном TUN они уже идут в туннель, поэтому маршрут Proxy выполняется тем
-/// же прямым путём, но только пока туннель работает: без него — отказ, а смена
-/// состояния туннеля прерывает загрузку, чтобы она не продолжилась мимо VPN.
+/// системном TUN они попадают в туннель и дальше подчиняются текущим правилам
+/// маршрутизации (RU Direct, исключения LAN/VPN и правила приложений могут
+/// отправить запрос напрямую). Маршрут Proxy выполняется тем же прямым путём,
+/// но только пока туннель работает: без него — отказ, а смена состояния туннеля
+/// прерывает загрузку с той же причиной `source_requires_vpn`.
 struct DesktopFetch {
     tunnel: watch::Receiver<bool>,
     #[cfg(feature = "test-support")]
@@ -4013,9 +4015,12 @@ impl yonik_linux::SubscriptionFetch for DesktopFetch {
             if route == FetchRoute::Direct {
                 return request.await;
             }
+            // Отзыв туннеля (Stop, ошибка State, RecoveryRequired и др.) — та же
+            // причина, что и отказ до запроса: пользователь видит, что нужен VPN.
+            // Отмена самой загрузки идёт через `cancel` и остаётся `Cancelled`.
             tokio::select! {
                 biased;
-                _ = tunnel.changed() => Err(FetchError::Cancelled),
+                _ = tunnel.changed() => Err(FetchError::UnsupportedPeerVerification),
                 result = request => result,
             }
         })
@@ -7100,7 +7105,34 @@ mod source_requires_vpn_tests {
         };
         let (result, _stream) =
             tokio::join!(host.fetch(&source, FetchRoute::Proxy, None, cancel), revoke);
-        assert_eq!(result.expect_err("отзыв"), FetchError::Cancelled);
+        let error = result.expect_err("отзыв");
+        // Отзыв туннеля не сводится к общему `fetch`: причина та же, что без VPN.
+        assert_eq!(error, FetchError::UnsupportedPeerVerification);
+        assert_eq!(
+            map_subscription(SubscriptionError::Fetch(error)).key(),
+            "source_requires_vpn"
+        );
+    }
+
+    #[tokio::test]
+    async fn отмена_загрузки_proxy_при_туннеле_остаётся_отменой() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let address = listener.local_addr().expect("address");
+        let (tunnel, _) = watch::channel(true);
+        let host = DesktopFetch::new(&tunnel);
+        let (sender, cancel) = watch::channel(false);
+        let source = Source::local(&format!("http://{address}/sub")).expect("source");
+        let abort = async {
+            let (_stream, _) = listener.accept().await.expect("accept");
+            sender.send_replace(true);
+            _stream
+        };
+        let (result, _stream) =
+            tokio::join!(host.fetch(&source, FetchRoute::Proxy, None, cancel), abort);
+        assert_eq!(result.expect_err("отмена"), FetchError::Cancelled);
+        assert!(*tunnel.borrow(), "туннель не менялся");
     }
 }
 

@@ -207,9 +207,11 @@ fn stop_revokes_same_host_tunnel_while_disk_is_blocked() {
         let result = tokio::time::timeout(Duration::from_secs(2), &mut operation)
             .await
             .expect("pending fetch revoked");
+        // Отзыв туннеля даёт причину `source_requires_vpn`; при Stop результат
+        // ручного refresh всё равно отбрасывается его флагом отмены.
         assert_eq!(
             result.expect_err("revoked operation"),
-            FetchError::Cancelled
+            FetchError::UnsupportedPeerVerification
         );
         assert!(start.elapsed() < Duration::from_secs(2));
         assert_eq!(case.fixture.stats().written, 0);
