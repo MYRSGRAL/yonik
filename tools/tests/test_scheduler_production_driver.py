@@ -23,7 +23,7 @@ class ProductionDriver(unittest.TestCase):
         driver = production_driver("interval", "ru", supported=True)
         self.assertIn("state.error_contexts.length!==0", driver)
         self.assertIn("state.sources_total===1", driver)
-        self.assertIn("state.subscription_interval_seconds===86400", driver)
+        self.assertIn("state.subscription_interval_seconds===undefined", driver)
 
     def test_unknown_case_and_locale_refused(self) -> None:
         with self.assertRaises(KeyError):

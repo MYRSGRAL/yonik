@@ -132,9 +132,11 @@ otherwise the error says "This source updates only through the VPN. Connect
 first." While connected, such a request follows your routing rules: Russian
 sites and the local network directly, other-VPN exclusions and application
 rules can still send it directly, bypassing the proxy. The DNS setting for updates through the proxy is gone.
-Scheduled refresh requires confirmed power/network/visibility conditions;
-unknown conditions block background work (fail closed). Do not rely on refresh
-while hidden; refresh manually in the open GUI when needed.
+Subscriptions refresh automatically every 24 hours, including in the
+background while the window is hidden; there is no interval or background
+switch. Scheduled refresh requires confirmed power and network conditions: on a
+metered or unknown network and in power saving mode it is deferred (fail
+closed). You can refresh a subscription manually at any time.
 
 ## Status, settings and exit
 
@@ -144,8 +146,32 @@ and verified its rules; internet access is not checked separately. TCP in
 
 Language, login startup and the autoconnect target persist in preferences.
 Preserve the original preferences file on read/write errors and resolve
-permissions/access instead of deleting it. Routing rules apply when connecting;
-**Apply to network** reconnects the active session with the current draft.
+permissions/access instead of deleting it. This version switches preferences to
+format 4 on the first file write: a settings change or the first successful
+connection (it remembers the autoconnect target even when autoconnect is off).
+The previous version cannot read such a file and starts with default settings
+without changing it.
+
+**Routing.** The “Routing: …” line on the main screen shows the mode and opens the
+section. **Rule-based** sends Russian sites and services direct (built-in list),
+everything else through the VPN, and applies your custom rules. **Everything
+through VPN** sends all internet traffic through the server; your rules and the
+Russian list are kept but do not apply until you switch back to Rule-based.
+**Local network direct** (router, printers, NAS) and **Other VPN networks
+direct** (WireGuard or OpenVPN started before connecting) apply in both modes;
+DNS queries to local devices still go through the VPN. A new installation starts
+with Rule-based and all three exceptions on. Custom rules, “Other traffic”, a
+custom Russian list and the route check live in the collapsed **Custom rules**
+block. Per-application rules can’t be combined with the local network and other
+VPN exceptions yet: turn one of them off. Changes apply when connecting; while a
+session runs and the changes affect routing, the section offers **Reconnect to
+apply**. If the new settings would prevent connecting (for example, an
+application rule together with the exceptions), the section names the reason and
+the current connection keeps running. A full Xray profile sets its own routing.
+
+Do not roll back to the previous version after installing this one: if you
+changed the mode or exceptions, the previous version cannot read the routing
+draft.
 
 The routing draft supports destination `tcp`/`udp` and ports 1–65535
 (for example `443,8000-8080`, up to 16 ranges per rule). These are destination
@@ -155,24 +181,36 @@ traffic. The first transport-draft save requires a verified current encrypted ba
 the database to format5; older readers refuse it. Keep a matching backup before
 using an older binary.
 
-In **Settings → Startup and updates**, login startup and autoconnect are separate
-options, both off by default. Confirm the current saved profile and routing
-revision with **Confirm current target**. Saving does not connect. A target
-confirmed by an earlier version for the local proxy does not connect through
-TUN automatically: confirm the target again. A changed
-target or unavailable key blocks the startup attempt; no other profile is selected
-and the keyring is not unlocked automatically. Stop cancels a pending attempt.
+In **Settings → Startup**, start at login and autoconnect are separate
+switches, both off by default. Saving does not connect. Autoconnect connects to
+the server you last connected to successfully: the app remembers it on its own,
+nothing needs confirming. A subscription refresh that keeps this server does not
+reset it. If the server disappears from the subscription, autoconnect does not
+pick another one: the main screen shows the reason, and your next manual
+connection becomes the new target. A target saved by an earlier version for the
+local proxy is not carried over: connect manually once. An unavailable key
+blocks the startup attempt; the keyring is not unlocked automatically. Stop cancels a pending attempt.
 Login startup manages only the user XDG `autostart/yonik.desktop` entry and uses
 `/usr/bin/yonik-desktop --start-hidden`; the menu-entry installer does not place a
 binary there. Normal launches stay visible; hidden launch requires a registered
 tray, otherwise the window appears.
 
 Closing the window with a working tray can hide it and leave the session running.
-Choose **Quit** in the tray for full exit and wait for shutdown. Relaunching with
+Choose **Quit and Disconnect** in the tray for full exit and wait for shutdown. Relaunching with
 the same data-dir restores the existing instance. If the outcome of Stop is
 unknown, repeat Stop if offered and retain a sanitized error description.
-"Network recovery required" means the network lock remains: remove it in
-**Settings → Connection**. Do not flush network state manually.
+
+**Disconnect** (in the window and the tray) and **Quit and Disconnect** stop the
+tunnel and remove the network block: afterwards the internet works as without the
+VPN. If the connection drops on its own (the engine crashed, the network changed,
+the helper restarted, the computer slept), the network stays blocked so that
+traffic does not bypass the VPN. The main screen then shows "Network blocked"
+with the reason: press **Connect** or **Unblock network** (the same action is in
+**Settings → Connection** and in the tray **Disconnect** item). If the block
+cannot be removed on quit, the application stays open and shows its window;
+quitting again leaves the network blocked: remove the block after the next
+launch. Do not flush
+network state manually.
 
 Diagnostics offers a sanitized export and bounded rotating disk logs. Check
 the exported contents before sharing; software checks do not establish physical

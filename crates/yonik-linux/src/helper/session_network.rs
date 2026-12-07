@@ -32,6 +32,20 @@ pub(super) const LAST_THROW_ROUTE: u64 = FIRST_THROW_ROUTE + MAX_THROW_ROUTES as
 pub(super) const FIRST_RESOLVER_RULE: u64 = LAST_THROW_ROUTE + 1;
 pub(super) const MAX_RESOLVER_RULES: usize = 16;
 pub(super) const LAST_RESOLVER_RULE: u64 = FIRST_RESOLVER_RULE + MAX_RESOLVER_RULES as u64 - 1;
+/// Маршруты по умолчанию таблицы LAN DNS (IPv4 и IPv6).
+pub(super) const FIRST_LAN_DNS_ROUTE: u64 = LAST_RESOLVER_RULE + 1;
+pub(super) const LAST_LAN_DNS_ROUTE: u64 = FIRST_LAN_DNS_ROUTE + 1;
+pub(super) const FIRST_LAN_DNS_RULE: u64 = LAST_LAN_DNS_ROUTE + 1;
+/// Префиксов LAN с правилами DNS; по правилу на TCP и UDP. Вместе с 64
+/// throw-маршрутами и базовыми ресурсами укладывается в 128 записей журнала.
+pub(super) const MAX_LAN_DNS_PREFIXES: usize = 16;
+const MAX_LAN_DNS_RULES: usize = MAX_LAN_DNS_PREFIXES * 2;
+pub(super) const LAST_LAN_DNS_RULE: u64 = FIRST_LAN_DNS_RULE + MAX_LAN_DNS_RULES as u64 - 1;
+// TUN, адреса, маршруты и правила захвата, все исключения и таблица LAN DNS
+// вместе с двумя записями public policy помещаются в журнал.
+const _: () = assert!(
+    7 + MAX_THROW_ROUTES + 2 + MAX_LAN_DNS_RULES + 2 <= crate::managed_network::MAX_RECORDS
+);
 const ALLOCATION_ATTEMPTS: usize = 8;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -47,11 +61,15 @@ pub struct SessionNetworkPlan {
     vnet_hdr: bool,
     name: u32,
     table: u32,
+    /// Таблица только с маршрутами по умолчанию в TUN, без throw-исключений.
+    /// Используется лишь правилами LAN DNS.
+    lan_dns_table: u32,
     priority: u32,
     mark: u32,
     addresses: [TunAddress; 2],
     throw_routes: Vec<TunRoute>,
     resolver_rules: Vec<ResolverRouteRule>,
+    lan_dns_rules: Vec<TunRule>,
 }
 impl fmt::Debug for SessionNetworkPlan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -147,11 +165,13 @@ impl SessionNetworkPlan {
                 random[offset + 3],
             ])
         };
+        let table = 10000 + number(4) % 20000;
         Ok(Self {
             owner,
             vnet_hdr: false,
             name: number(0).max(1),
-            table: 10000 + number(4) % 20000,
+            table,
+            lan_dns_table: 10000 + (table - 10000 + 1) % 20000,
             priority: 10000 + number(8) % 10000,
             mark: 0x5900_0000 | (number(12) & 0x00ff_ffff),
             addresses: [
@@ -175,6 +195,7 @@ impl SessionNetworkPlan {
             ],
             throw_routes: Vec::new(),
             resolver_rules: Vec::new(),
+            lan_dns_rules: Vec::new(),
         })
     }
     fn available(&self, topology: &LinuxTopology) -> bool {
@@ -186,9 +207,10 @@ impl SessionNetworkPlan {
             && !topology
                 .routes
                 .iter()
-                .any(|route| route.table == self.table)
+                .any(|route| route.table == self.table || route.table == self.lan_dns_table)
             && !topology.rules.iter().any(|rule| {
                 rule.table == self.table
+                    || rule.table == self.lan_dns_table
                     || rule.priority == Some(self.priority)
                     || rule.fwmark.is_some_and(|mark| {
                         mark & rule.fwmask.unwrap_or(u32::MAX)
@@ -237,6 +259,12 @@ impl SessionNetworkPlan {
     pub fn routing_table(&self) -> u32 {
         self.table
     }
+    /// Собственные адреса TUN плана: исключения не должны их пересекать.
+    pub(super) fn tun_prefixes(&self) -> impl Iterator<Item = (IpAddr, u8)> + '_ {
+        self.addresses
+            .iter()
+            .map(|address| (address.address(), address.prefix_len()))
+    }
     /// Вызывающий заранее проверяет внешние префиксы и защиту следующего
     /// маршрута RPDB. Дескрипторы относятся только к таблице этого плана.
     pub fn with_throw_routes(mut self, prefixes: &[(IpAddr, u8)]) -> Result<Self, TunError> {
@@ -258,6 +286,64 @@ impl SessionNetworkPlan {
                     return Err(TunError::Invalid);
                 }
                 Ok(route)
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(self)
+    }
+
+    /// DNS (порт 53, TCP и UDP) к префиксам LAN возвращается в TUN: правила
+    /// стоят перед захватом и ищут маршрут в отдельной таблице без throw.
+    /// Сокеты worker (любой бит его метки) правила не затрагивают. Вызывающий
+    /// исключает префиксы LAN throw-маршрутами и закрывает 53/853 мимо TUN в nft.
+    pub(crate) fn with_lan_dns(
+        mut self,
+        baseline: &LinuxTopology,
+        prefixes: &[(IpAddr, u8)],
+    ) -> Result<Self, TunError> {
+        if self.owner.namespace() != (baseline.namespace.device, baseline.namespace.inode) {
+            return Err(TunError::Namespace);
+        }
+        let mut prefixes = prefixes.to_vec();
+        prefixes.sort_unstable();
+        prefixes.dedup();
+        if prefixes.len() > MAX_LAN_DNS_PREFIXES {
+            return Err(TunError::Invalid);
+        }
+        // Окно приоритетов ниже захвата резервирует место правилам резолвера.
+        let previous = baseline
+            .rules
+            .iter()
+            .filter_map(|rule| rule.priority)
+            .filter(|&priority| priority < self.priority)
+            .max()
+            .unwrap_or(0);
+        let reserved = (MAX_RESOLVER_RULES + prefixes.len() * 2) as u32;
+        if !prefixes.is_empty() && reserved >= self.priority - previous {
+            return Err(TunError::Foreign);
+        }
+        let first = self.priority - 1 - MAX_RESOLVER_RULES as u32;
+        self.lan_dns_rules = prefixes
+            .into_iter()
+            .flat_map(|prefix| {
+                [TransportProtocol::Udp, TransportProtocol::Tcp].map(|protocol| (prefix, protocol))
+            })
+            .enumerate()
+            .map(|(offset, ((address, length), protocol))| {
+                if self
+                    .addresses
+                    .iter()
+                    .any(|own| overlaps(own.address(), own.prefix_len(), address, length))
+                {
+                    return Err(TunError::Invalid);
+                }
+                TunRule::lan_dns(
+                    first - offset as u32,
+                    self.lan_dns_table,
+                    self.mark,
+                    address,
+                    length,
+                    protocol,
+                )
             })
             .collect::<Result<_, _>>()?;
         Ok(self)
@@ -317,11 +403,29 @@ impl SessionNetworkPlan {
             .map(|(offset, rule)| (FIRST_RESOLVER_RULE + offset as u64, rule))
     }
 
+    fn planned_lan_dns_rules(&self) -> impl Iterator<Item = (u64, TunRule)> + '_ {
+        self.lan_dns_rules
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(offset, rule)| (FIRST_LAN_DNS_RULE + offset as u64, rule))
+    }
+    /// Таблица LAN DNS создаётся только вместе с её правилами.
+    fn lan_dns_routes(&self) -> Result<Vec<TunRoute>, TunError> {
+        if self.lan_dns_rules.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(vec![
+            TunRoute::new(Ipv4Addr::UNSPECIFIED.into(), 0, self.lan_dns_table, 100)?,
+            TunRoute::new(Ipv6Addr::UNSPECIFIED.into(), 0, self.lan_dns_table, 100)?,
+        ])
+    }
     fn configured_count(&self) -> usize {
-        5 + self.throw_routes.len()
+        let lan_dns_routes = if self.lan_dns_rules.is_empty() { 0 } else { 2 };
+        5 + self.throw_routes.len() + lan_dns_routes
     }
     fn captured_count(&self) -> usize {
-        self.configured_count() + 2 + self.resolver_rules.len()
+        self.configured_count() + 2 + self.resolver_rules.len() + self.lan_dns_rules.len()
     }
     fn routes(&self) -> Result<[TunRoute; 2], TunError> {
         Ok([
@@ -375,6 +479,7 @@ impl SessionNetworkPlan {
                     table: self.table,
                     mark: self.mark,
                     ipv6: offset == 1,
+                    dns: None,
                 },
             ));
         }
@@ -394,6 +499,31 @@ impl SessionNetworkPlan {
         resources.extend(
             self.planned_resolver_rules()
                 .map(|(id, rule)| (id, rule.expected_resource(self.owner, id, TUN, index))),
+        );
+        if !self.lan_dns_rules.is_empty() {
+            for (offset, destination) in [
+                IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                resources.push((
+                    FIRST_LAN_DNS_ROUTE + offset as u64,
+                    Resource::Route {
+                        table: self.lan_dns_table,
+                        destination,
+                        prefix_len: 0,
+                        protocol: 253,
+                        priority: 100,
+                        ifindex: index,
+                    },
+                ));
+            }
+        }
+        resources.extend(
+            self.planned_lan_dns_rules()
+                .map(|(id, rule)| (id, rule.resource(TUN, index))),
         );
         resources
     }
@@ -464,6 +594,11 @@ impl SessionNetworkPlan {
                 .ensure_route(journal, TUN, FIRST_THROW_ROUTE + offset as u64, route)
                 .await?;
         }
+        for (offset, route) in self.lan_dns_routes()?.into_iter().enumerate() {
+            executor
+                .ensure_route(journal, TUN, FIRST_LAN_DNS_ROUTE + offset as u64, route)
+                .await?;
+        }
         self.check_records(journal, index, Some(self.configured_count()))?;
         Ok(index)
     }
@@ -480,6 +615,10 @@ impl SessionNetworkPlan {
             executor
                 .ensure_resolver_rule(journal, TUN, id, rule)
                 .await?;
+        }
+        // DNS к LAN уходит в TUN раньше, чем захват делает действующими throw LAN.
+        for (id, rule) in self.planned_lan_dns_rules() {
+            executor.ensure_rule(journal, TUN, id, rule).await?;
         }
         for (offset, rule) in self.rules()?.into_iter().enumerate() {
             executor
@@ -621,10 +760,14 @@ impl SessionNetworkPlan {
         self.check_records(journal, index, None)?;
         let throw_end = FIRST_THROW_ROUTE + self.throw_routes.len() as u64;
         let resolver_end = FIRST_RESOLVER_RULE + self.resolver_rules.len() as u64;
+        let lan_dns_end = FIRST_LAN_DNS_RULE + self.lan_dns_rules.len() as u64;
+        // Правила снимаются раньше маршрутов их таблиц.
         let order = (FIRST_RESOLVER_RULE..resolver_end)
             .rev()
+            .chain((FIRST_LAN_DNS_RULE..lan_dns_end).rev())
             .chain((RULES..FIRST_THROW_ROUTE).rev())
             .chain((FIRST_THROW_ROUTE..throw_end).rev())
+            .chain((FIRST_LAN_DNS_ROUTE..=LAST_LAN_DNS_ROUTE).rev())
             .chain((TUN..RULES).rev());
         for id in order {
             if !journal
@@ -634,7 +777,11 @@ impl SessionNetworkPlan {
             {
                 continue;
             }
-            if id >= FIRST_RESOLVER_RULE {
+            if id >= FIRST_LAN_DNS_RULE {
+                executor.remove_rule(journal, TUN, id).await?;
+            } else if id >= FIRST_LAN_DNS_ROUTE {
+                executor.remove_route(journal, TUN, id).await?;
+            } else if id >= FIRST_RESOLVER_RULE {
                 executor.remove_resolver_rule(journal, TUN, id).await?;
             } else if (RULES..FIRST_THROW_ROUTE).contains(&id) {
                 executor.remove_rule(journal, TUN, id).await?;

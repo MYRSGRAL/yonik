@@ -39,6 +39,7 @@ def main() -> None:
             [
                 ui("click", "settingsButton", when={"ready": True}),
                 ui("click", "settingsRoutingButton"),
+                ui("click", "routingAdvancedToggle"),
                 ui("click", "routingEditorTab"),
                 ui("click", "routingModeButton"),
                 ui("text", "routingDomain", value="example.org"),

@@ -11,9 +11,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tools"))
 from desktop_ui_smoke import execute, ui  # noqa: E402
 
-# Поля снятых настроек (ядро, HTTPS-проверка, DNS обновлений через прокси,
-# Fake DNS): файл с ними загружается без предупреждения, а при записи другой
-# настройки они сохраняются как были (legacy, ADR-017).
+# Поля снятых настроек версии 3 (ядро, HTTPS-проверка, DNS обновлений через
+# прокси, Fake DNS, расписание подписок): файл с ними загружается без
+# предупреждения, а первая запись другой настройки сохраняет версию 4 без них
+# (ADR-016).
 LEGACY = {
     "engine": "sing-box",
     "probe_url": "https://example.com/check",
@@ -21,6 +22,8 @@ LEGACY = {
     "proxy_fetch_dns": "127.0.0.1:5353",
     "system_fake_dns": ["example.test"],
     "system_fake_dns_policy_resolver": "[2001:db8::53]:5353",
+    "subscription_interval_seconds": 172800,
+    "subscription_background": False,
 }
 
 
@@ -64,8 +67,9 @@ def main() -> None:
         )
         settings = json.loads(settings_path.read_text())
         assert settings["language"] == "en"
-        for key, value in LEGACY.items():
-            assert settings[key] == value, key
+        assert settings["version"] == 4
+        for key in LEGACY:
+            assert key not in settings, key
         # Smoke создаёт новый ephemeral key на процесс: второй запуск получает
         # только preferences, без БД с ключом первого процесса.
         reopened = root / "reopened"

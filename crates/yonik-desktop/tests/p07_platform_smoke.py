@@ -47,6 +47,7 @@ def main() -> None:
                 [
                     ui("click", "settingsButton", when={"ready": True}),
                     ui("click", "settingsRoutingButton"),
+                    ui("click", "routingAdvancedToggle"),
                     {
                         "when": {"ready": True},
                         "command": {
@@ -121,6 +122,7 @@ def main() -> None:
                         when={"ready": True, "routing": draft, "routing_revision": 3},
                     ),
                     ui("click", "settingsRoutingButton"),
+                    ui("click", "routingAdvancedToggle"),
                     {
                         "when": {},
                         "command": {
@@ -175,6 +177,7 @@ def main() -> None:
                         when={"ready": True, "routing": active, "routing_revision": 4},
                     ),
                     ui("click", "settingsRoutingButton"),
+                    ui("click", "routingAdvancedToggle"),
                     ui("click", "routingDuplicate41"),
                     ui(
                         "click",

@@ -18,6 +18,7 @@ CASES = {
     "session-attach": "helper::protection_host::session_host::tests::real_namespace_persistent_tun_queue_contract",
     "tun-projection": "managed_network::tun::topology::tests::real_namespace_projection_matches_external_baseline",
     "session-network": "managed_network::tun::topology::tests::real_namespace_session_plan_configure_capture_verify_cleanup",
+    "local-exclusions": "helper::protection_host::session_host::session_exclusions::tests::real_namespace_local_exclusions_capture_and_guard",
     "owned-tun": "managed_network::tun::tests::real_namespace_tun_ownership_reopen_and_cleanup",
     "tun-config": "managed_network::tun::config::tests::real_namespace_owned_addresses_routes_and_cleanup",
     "tun-rule": "managed_network::tun::rule::tests::real_namespace_owned_rpdb_and_cleanup",

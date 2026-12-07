@@ -481,6 +481,7 @@ pub(super) async fn check_actual_boundaries_with_synthetic_inputs(
         resolver_tls: None,
         bootstrap: None,
         tunnel_link_dns: false,
+        exclusions: Default::default(),
     });
     // Реальный producer: отсутствие peer/canonical prerequisites не выдаёт record.
     assert!(
@@ -617,6 +618,7 @@ pub(super) async fn check_actual_boundaries_with_synthetic_inputs(
         resolver_tls: None,
         bootstrap: None,
         tunnel_link_dns: false,
+        exclusions: Default::default(),
         native_owner_stamp: Some(NativeArtifactStamp {
             session: artifact.native_owner_stamp.as_ref().unwrap().session,
             generation: artifact.native_owner_stamp.as_ref().unwrap().generation,

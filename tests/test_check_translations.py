@@ -31,8 +31,8 @@ class TranslationTests(unittest.TestCase):
         self.assertGreater(checker.check_scoped_ui(source), 15)
         for old, new in [
             (
-                'window.tr("Обновления подписок", "Subscription updates")',
-                '"Обновления подписок"',
+                'window.tr("Подключаться автоматически", "Connect automatically")',
+                '"Подключаться автоматически"',
             ),
             (
                 'window.tr("Проверить правило", "Explain saved draft")',
@@ -102,7 +102,8 @@ class TranslationTests(unittest.TestCase):
 
     def test_tray_pairs(self) -> None:
         source = (ROOT / "crates/yonik-desktop/src/application.cpp").read_text()
-        self.assertEqual(checker.check_cpp_source(source), 13)
+        # 14-я пара — «Сеть заблокирована» (ADR-018).
+        self.assertEqual(checker.check_cpp_source(source), 14)
         with self.assertRaises(checker.CatalogError):
             checker.check_cpp_source(
                 source.replace('QStringLiteral("Connect")', 'QStringLiteral("")')

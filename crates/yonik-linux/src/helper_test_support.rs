@@ -1,7 +1,11 @@
 //! Только feature test-support: управляемый fake helper `Network1` на частной
 //! шине для приёмки desktop-цикла без production TUN и root.
+//!
+//! Модель kill switch повторяет helper при `kill_switch=true`, который GUI
+//! запрашивает всегда: Stop останавливает сессию и оставляет публичную
+//! блокировку (`RecoveryRequired`), снимает её только Unlock.
 use crate::system_client::State;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use zbus::Connection;
 
 const SERVICE_NAME: &str = "cloud.highpriority.yonik.Network1";
@@ -26,30 +30,45 @@ fn wire(state: State) -> &'static str {
     }
 }
 
+fn failure(error: &str) -> WireError {
+    WireError::Error(format!(r#"{{"version":1,"error":"{error}"}}"#))
+}
+
 fn reply(state: Reply) -> Result<String, WireError> {
     match state {
         Some(state) => Ok(format!(r#"{{"version":1,"state":"{}"}}"#, wire(state))),
-        None => Err(WireError::Error(
-            r#"{"version":1,"error":"unavailable"}"#.into(),
-        )),
+        None => Err(failure("unavailable")),
     }
 }
 
+/// Общее состояние fake helper и наблюдаемый порядок вызовов.
+#[derive(Default)]
+struct Shared {
+    state: Reply,
+    calls: Vec<&'static str>,
+    /// Коды ошибок следующих вызовов Unlock, по одному на вызов.
+    unlock_failures: Vec<&'static str>,
+}
+
 struct Helper {
-    state: Arc<Mutex<Reply>>,
+    shared: Arc<Mutex<Shared>>,
 }
 impl Helper {
-    fn replace(&self, state: State) -> Result<String, WireError> {
-        *self.state.lock().unwrap_or_else(PoisonError::into_inner) = Some(state);
-        reply(Some(state))
+    /// Записывает вызов и меняет состояние под одной блокировкой.
+    fn with<T>(&self, method: &'static str, change: impl FnOnce(&mut Shared) -> T) -> T {
+        let mut shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        shared.calls.push(method);
+        change(&mut shared)
     }
 }
 #[zbus::interface(name = "cloud.highpriority.yonik.Network1")]
 impl Helper {
     async fn capabilities(&self, _request: &str) -> String {
+        self.with("Capabilities", |_| ());
         r#"{"version":1,"public_protection":true,"system_tun":true,"allow_lan":false}"#.into()
     }
     async fn prepare(&self, _request: &str) -> String {
+        self.with("Prepare", |_| ());
         serde_json::json!({"version": 1, "handle": vec![42; 32]}).to_string()
     }
     #[zbus(name = "ApplyOutputV1")]
@@ -60,16 +79,38 @@ impl Helper {
     ) -> Result<String, WireError> {
         // Каналы вывода worker не нужны: закрываем их сразу.
         drop(output);
-        self.replace(State::TunnelStarting)
+        self.with("Apply", |shared| shared.state = Some(State::TunnelStarting));
+        reply(Some(State::TunnelStarting))
     }
     async fn state(&self, _request: &str) -> Result<String, WireError> {
-        reply(*self.state.lock().unwrap_or_else(PoisonError::into_inner))
+        reply(self.with("State", |shared| shared.state))
     }
     async fn stop(&self, _request: &str) -> Result<String, WireError> {
-        self.replace(State::NoManagedPolicy)
+        // Без сессии и блокировки Stop ничего не оставляет; иначе kill switch
+        // сохраняет публичную блокировку до Unlock.
+        let state = self.with("Stop", |shared| {
+            let state = match shared.state {
+                Some(State::NoManagedPolicy) => State::NoManagedPolicy,
+                _ => State::RecoveryRequired,
+            };
+            shared.state = Some(state);
+            state
+        });
+        reply(Some(state))
     }
     async fn unlock(&self, _request: &str) -> Result<String, WireError> {
-        self.replace(State::NoManagedPolicy)
+        let failed = self.with("Unlock", |shared| {
+            if shared.unlock_failures.is_empty() {
+                shared.state = Some(State::NoManagedPolicy);
+                None
+            } else {
+                Some(shared.unlock_failures.remove(0))
+            }
+        });
+        match failed {
+            Some(error) => Err(failure(error)),
+            None => reply(Some(State::NoManagedPolicy)),
+        }
     }
 }
 
@@ -77,28 +118,44 @@ impl Helper {
 #[derive(Clone)]
 pub struct FakeHelper {
     _connection: Connection,
-    state: Arc<Mutex<Reply>>,
+    shared: Arc<Mutex<Shared>>,
 }
 impl FakeHelper {
     pub async fn new(address: &str) -> zbus::Result<Self> {
-        let state = Arc::new(Mutex::new(Some(State::NoManagedPolicy)));
+        let shared = Arc::new(Mutex::new(Shared {
+            state: Some(State::NoManagedPolicy),
+            ..Shared::default()
+        }));
         let connection = zbus::connection::Builder::address(address)?
             .name(SERVICE_NAME)?
             .serve_at(
                 SERVICE_PATH,
                 Helper {
-                    state: state.clone(),
+                    shared: shared.clone(),
                 },
             )?
             .build()
             .await?;
         Ok(Self {
             _connection: connection,
-            state,
+            shared,
         })
+    }
+    fn shared(&self) -> MutexGuard<'_, Shared> {
+        self.shared.lock().unwrap_or_else(PoisonError::into_inner)
     }
     /// Следующие ответы `State`; `None` — ошибка RPC `unavailable`.
     pub fn set_state(&self, state: Option<State>) {
-        *self.state.lock().unwrap_or_else(PoisonError::into_inner) = state;
+        self.shared().state = state;
+    }
+    /// Следующий Unlock отвечает ошибкой helper с этим кодом (`unavailable`,
+    /// `authorization`, `busy`…); блокировка при этом остаётся.
+    pub fn fail_next_unlock(&self, error: &'static str) {
+        self.shared().unlock_failures.push(error);
+    }
+    /// Имена методов в порядке вызова: `Capabilities`, `Prepare`, `Apply`,
+    /// `State`, `Stop`, `Unlock`.
+    pub fn calls(&self) -> Vec<&'static str> {
+        self.shared().calls.clone()
     }
 }

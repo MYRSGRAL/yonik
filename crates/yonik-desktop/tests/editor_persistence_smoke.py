@@ -68,6 +68,7 @@ def main() -> None:
             first_steps = [
                 ui("click", "settingsButton", when={"ready": True}),
                 ui("click", "settingsRoutingButton"),
+                ui("click", "routingAdvancedToggle"),
                 ui("click", "routingEditorTab"),
                 ui(
                     "click",
@@ -161,6 +162,7 @@ def main() -> None:
                     when={"ready": True, "routing": final, "routing_revision": 5},
                 ),
                 ui("click", "settingsRoutingButton"),
+                ui("click", "routingAdvancedToggle"),
                 checkpoint(final, 5, False),
                 ui("click", "routingRulesTab"),
                 ui("click", "routingEdit1"),
@@ -224,6 +226,7 @@ def main() -> None:
                     },
                 ),
                 ui("click", "settingsRoutingButton"),
+                ui("click", "routingAdvancedToggle"),
                 ui("click", "routingEditorTab"),
             ]
             for request_id, mutation in enumerate(mutations, 1):

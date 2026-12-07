@@ -31,6 +31,9 @@ def fixture(address: str, scenario: str, log: Path) -> None:
     state = "no_managed_policy"
     revoke_first_session = scenario in ("reconnect-retained", "reconnect-state-unknown")
     revoke_unconfirmed = scenario == "reconnect-state-unknown"
+    # ADR-018: «Отключить» сам отправляет Unlock; в retained-* он не удаётся,
+    # и блокировка остаётся для проверки State и ручного разблокирования.
+    unlock_failures = 1 if scenario.startswith("retained-") else 0
 
     def record(method: str) -> None:
         with log.open("a") as stream:
@@ -55,7 +58,10 @@ def fixture(address: str, scenario: str, log: Path) -> None:
         def Prepare(self, request: str, ok: object, error: object) -> None:
             record("Prepare")
             value = json.loads(request)
-            assert set(value) == {"version", "mode", "engine", "kill_switch", "server", "policy"}
+            assert set(value) == {"version", "mode", "engine", "kill_switch", "server", "policy", "exclusions"}
+            # Новая установка: исключения LAN и других VPN включены, GUI
+            # передаёт только намерение, префиксы вычисляет helper.
+            assert value["exclusions"] == {"lan": True, "local_vpn": True}
             assert value["mode"] == "system_profile_policy"
             assert value["policy"]["version"] == 1
             assert value["policy"]["default_action"] == ("block" if scenario == "policy" else "proxy")
@@ -194,8 +200,15 @@ def fixture(address: str, scenario: str, log: Path) -> None:
 
         @dbus.service.method(NAME, in_signature="s", out_signature="s")
         def Unlock(self, request: str) -> str:
-            nonlocal state
+            nonlocal state, unlock_failures
             record("Unlock")
+            if unlock_failures:
+                unlock_failures -= 1
+                # Ошибка отличается от ошибок State в retained-*: шаги ждут именно её.
+                raise dbus.exceptions.DBusException(
+                    json.dumps(dict(version=1, error="authorization")),
+                    name=NAME + ".Error",
+                )
             state = "no_managed_policy"
             return json.dumps(dict(version=1, state=state))
 
@@ -275,7 +288,10 @@ def run(binary: Path, output: Path, scenario: str) -> None:
                     ui("click", "homeButton", when={"system_tun_available": True, "system_busy": False}),
                     ui("click", "settingsRoutingButton"),
                     {"command": {"command": "routing_default", "expected_revision": 0, "request_id": 91, "action": "block"}},
-                    ui("click", "routingApplyButton", when={"routing_revision": 1}, expect={"routingApplyButton": {"enabled": True}}),
+                    # «Применить к сети» снята: правила действуют при подключении.
+                    ui("click", "homeButton", when={"routing_revision": 1}),
+                    ui("click", "homeButton"),
+                    ui("click", "mainConnectButton", when={"can_connect": True}),
                 ]
             if scenario in ("cancel", "applycancel", "stale", "policy-edit", "shutdown"):
                 steps += [
@@ -305,9 +321,9 @@ def run(binary: Path, output: Path, scenario: str) -> None:
                 ]
             elif scenario == "policy":
                 steps += [
+                    # «Отключить» = Stop + Unlock без отдельной команды (ADR-018).
                     {"when": {"status": "TunnelStarting"}, "command": {"command": "stop"}},
-                    {"when": {"status": "VerifiedRules", "can_stop": False}, "command": {"command": "system_unlock"}},
-                    {"when": {"system_state": "NoManagedPolicy", "system_busy": False}, "command": {"command": "shutdown"}},
+                    {"when": {"system_state": "NoManagedPolicy", "system_busy": False, "can_stop": False, "can_unlock": False}, "command": {"command": "shutdown"}},
                 ]
             elif scenario in ("reconnect-retained", "reconnect-state-unknown"):
                 if scenario == "reconnect-state-unknown":
@@ -334,6 +350,8 @@ def run(binary: Path, output: Path, scenario: str) -> None:
                             "can_connect": True,
                             "can_stop": False,
                             "can_unlock": True,
+                            # Обрыв оставляет блокировку с причиной, без Unlock.
+                            "network_lock": "network_lock_connection_lost",
                         },
                     ),
                     ui(
@@ -343,10 +361,10 @@ def run(binary: Path, output: Path, scenario: str) -> None:
                     ),
                     {
                         "when": {
-                            "system_state": "RecoveryRequired",
+                            "system_state": "NoManagedPolicy",
                             "system_busy": False,
                             "can_stop": False,
-                            "can_unlock": True,
+                            "can_unlock": False,
                         },
                         "command": {"command": "shutdown"},
                     },
@@ -361,10 +379,17 @@ def run(binary: Path, output: Path, scenario: str) -> None:
             elif scenario.startswith("retained-"):
                 steps += [
                     ui("click", "mainConnectButton", when={"status": "TunnelStarting"}),
+                    # Unlock после «Отключить» не удался: «Сеть заблокирована».
                     ui(
                         "click",
                         "settingsButton",
-                        when={"status": "VerifiedRules", "can_stop": False},
+                        when={
+                            "network_lock": "network_unlock_failed",
+                            "connection_error": "system_denied",
+                            "can_stop": False,
+                            "system_busy": False,
+                        },
+                        expect={"mainUnlockButton": {"visible": True}},
                     ),
                     ui("click", "settingsConnectionButton"),
                     ui("click", "systemStateButton", when={"system_busy": False}),
@@ -454,13 +479,18 @@ def run(binary: Path, output: Path, scenario: str) -> None:
                     ]
                 else:
                     steps += [ui("click", "mainConnectButton", when=when)]
+                # ADR-018: явное «Отключить» (и отмена подключения кнопкой) —
+                # Stop, затем Unlock; внутренняя отмена (stale, policy-edit)
+                # оставляет блокировку до ручного разблокирования.
+                disconnected = {
+                    "status": "NoManagedPolicy",
+                    "can_stop": False,
+                    "can_unlock": False,
+                    "system_busy": False,
+                }
                 if scenario == "normal":
                     steps += [
-                        ui(
-                            "click",
-                            "mainConnectButton",
-                            when={"status": "VerifiedRules", "can_stop": False},
-                        ),
+                        ui("click", "mainConnectButton", when=disconnected),
                         ui(
                             "click",
                             "mainConnectButton",
@@ -473,7 +503,11 @@ def run(binary: Path, output: Path, scenario: str) -> None:
                             "key",
                             "settingsButton",
                             key="Tab",
-                            when={"status": "VerifiedRules"},
+                            when=(
+                                {"status": "VerifiedRules"}
+                                if scenario == "stale"
+                                else disconnected
+                            ),
                         )
                         for _ in range(90)
                     ]
@@ -498,17 +532,23 @@ def run(binary: Path, output: Path, scenario: str) -> None:
                             "command": {"command": "shutdown"},
                         },
                     ]
-                retained = (
-                    "RecoveryRequired" if scenario == "recovery" else "VerifiedRules"
-                )
+                if scenario in ("normal", "recovery", "cancel", "applycancel"):
+                    steps += [
+                        {"when": disconnected, "command": {"command": "shutdown"}}
+                    ]
                 steps += (
                     []
-                    if scenario == "stopunknown"
+                    if scenario
+                    in ("stopunknown", "normal", "recovery", "cancel", "applycancel")
                     else [
                         ui(
                             "click",
                             "settingsButton",
-                            when={"status": retained, "can_stop": False},
+                            when={
+                                "status": "VerifiedRules",
+                                "can_stop": False,
+                                "network_lock": "network_lock_connection_lost",
+                            },
                         ),
                         ui("click", "settingsConnectionButton"),
                         ui("click", "systemStateButton", when={"system_busy": False}),
@@ -545,10 +585,11 @@ def run(binary: Path, output: Path, scenario: str) -> None:
                 stopped = next(row["at"] for row in records if row["method"] == "Stop")
                 assert stopped - started < 1.5, "Stop не ждёт долгий RPC"
             if scenario == "retained-owner-unlock":
+                # Первый Unlock — неудавшийся автоматический после «Отключить».
                 assert (
                     calls.index("OwnerLost")
                     < calls.index("OwnerReturned")
-                    < calls.index("Unlock")
+                    < len(calls) - 1 - calls[::-1].index("Unlock")
                 )
             if scenario == "policy-edit":
                 assert "Prepare" in calls and "Apply" not in calls
@@ -559,7 +600,7 @@ def run(binary: Path, output: Path, scenario: str) -> None:
                     method
                     for method in calls
                     if method in ("Prepare", "Apply", "Stop", "Unlock")
-                ] == ["Prepare", "Apply", "Prepare", "Apply", "Stop"]
+                ] == ["Prepare", "Apply", "Prepare", "Apply", "Stop", "Unlock"]
             if scenario == "unsupported":
                 assert (
                     "Prepare" in calls
@@ -580,6 +621,17 @@ def run(binary: Path, output: Path, scenario: str) -> None:
                 assert all(
                     method in calls for method in ("Prepare", "Apply", "Stop", "Unlock")
                 )
+            if scenario in ("normal", "recovery", "cancel", "applycancel", "policy"):
+                # Каждое явное «Отключить» — Stop и сразу Unlock, без ручных шагов.
+                effects = [m for m in calls if m in ("Stop", "Unlock")]
+                assert effects == ["Stop", "Unlock"] * (
+                    2 if scenario == "normal" else 1
+                ), effects
+            if scenario.startswith("retained-"):
+                assert [m for m in calls if m in ("Stop", "Unlock")][:2] == [
+                    "Stop",
+                    "Unlock",
+                ]
         finally:
             if old is None:
                 os.environ.pop("DBUS_SYSTEM_BUS_ADDRESS", None)

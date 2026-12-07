@@ -369,10 +369,12 @@ def main() -> None:
         call(["xdotool", "key", "End", "Return"])
         time.sleep(0.5)
         new_prefs = json.loads(prefs.read_text())
+        # Новая сборка пишет настройки v4 без полей снятых настроек.
         assert (
             new_prefs["language"] == "en"
-            and "proxy_fetch_dns" in new_prefs
-            and "subscription_interval_seconds" in new_prefs
+            and new_prefs["version"] == 4
+            and "proxy_fetch_dns" not in new_prefs
+            and "subscription_interval_seconds" not in new_prefs
         )
         capture("new-produced-future-prefs")
         close_existing()

@@ -251,18 +251,34 @@
       "retryable": false
     },
     {
-      "code": "ROUTING_LOCAL_VPN_SYSTEM",
-      "message_key": "routing_local_vpn_system",
-      "ru": "«IP-подсети локальных VPN напрямую» пока не работает с системным подключением. Выключите пункт в «Маршрутизация → Пресеты».",
-      "en": "“Route local VPN IP subnets directly” does not work with the system connection yet. Turn it off in Routing → Presets.",
+      "code": "SYSTEM_LOCAL_EXCLUSION_TOO_BROAD",
+      "message_key": "system_local_exclusion_too_broad",
+      "ru": "Подсеть другого VPN слишком широкая, чтобы пустить её мимо туннеля. Выключите «Сети других VPN напрямую» или сузьте маршруты этого VPN.",
+      "en": "Another VPN's subnet is too broad to bypass the tunnel. Turn off “Other VPN networks direct” or narrow that VPN's routes.",
+      "stage": "operation",
+      "retryable": false
+    },
+    {
+      "code": "SYSTEM_LOCAL_EXCLUSION_OVERLAP",
+      "message_key": "system_local_exclusion_overlap",
+      "ru": "Подсеть другого VPN пересекает адрес прокси, его DNS или туннеля. Выключите «Сети других VPN напрямую» или отключите этот VPN.",
+      "en": "Another VPN's subnet overlaps the proxy, its DNS or the tunnel address. Turn off “Other VPN networks direct” or disconnect that VPN.",
+      "stage": "operation",
+      "retryable": false
+    },
+    {
+      "code": "SYSTEM_LOCAL_EXCLUSION_LIMIT",
+      "message_key": "system_local_exclusion_limit",
+      "ru": "Слишком много локальных сетей или сетей других VPN, чтобы пустить их мимо туннеля. Выключите «Локальная сеть напрямую» или «Сети других VPN напрямую».",
+      "en": "Too many local or other VPN networks to bypass the tunnel. Turn off “Local network direct” or “Other VPN networks direct”.",
       "stage": "operation",
       "retryable": false
     },
     {
       "code": "ROUTING_PRESET_UNAVAILABLE",
       "message_key": "routing_preset_unavailable",
-      "ru": "Список «Российские сервисы напрямую» недоступен. Проверьте его в «Маршрутизация → Пресеты» или выключите.",
-      "en": "The “Russian services direct” list is unavailable. Check it in Routing → Presets or turn it off.",
+      "ru": "Список «Российские сайты и сервисы напрямую» недоступен. Выключите этот пункт в разделе «Маршрутизация» или проверьте свой список в «Свои правила».",
+      "en": "The “Russian sites and services direct” list is unavailable. Turn it off in Routing or check your custom list under Custom rules.",
       "stage": "operation",
       "retryable": false
     },
@@ -301,8 +317,16 @@
     {
       "code": "ROUTING_RULE_UNSUPPORTED",
       "message_key": "routing_rule_unsupported",
-      "ru": "Правило маршрутизации нельзя применить: условие не поддерживается. Выключите или измените правило в «Маршрутизация → Правила».",
-      "en": "A routing rule cannot be applied: its condition is unsupported. Disable or edit the rule in Routing → Rules.",
+      "ru": "Правило маршрутизации нельзя применить: условие не поддерживается. Выключите или измените правило в «Маршрутизация → Свои правила».",
+      "en": "A routing rule cannot be applied: its condition is unsupported. Disable or edit the rule in Routing → Custom rules.",
+      "stage": "operation",
+      "retryable": false
+    },
+    {
+      "code": "ROUTING_EXCLUSIONS_APP_RULES",
+      "message_key": "routing_exclusions_app_rules",
+      "ru": "Правила по приложениям пока нельзя совмещать с исключениями «Локальная сеть напрямую» и «Сети других VPN напрямую». Выключите эти исключения или правила по приложениям в разделе «Маршрутизация».",
+      "en": "Per-application rules can’t be combined with the “Local network direct” and “Other VPN networks direct” exceptions yet. Turn off these exceptions or the per-application rules in Routing.",
       "stage": "operation",
       "retryable": false
     },
@@ -427,6 +451,30 @@
       "retryable": false
     },
     {
+      "code": "NETWORK_LOCKED",
+      "message_key": "network_locked",
+      "ru": "Сеть заблокирована после прошлого подключения, чтобы трафик не ушёл мимо VPN. Подключитесь или разблокируйте сеть.",
+      "en": "The network is blocked after the previous connection so that traffic does not bypass the VPN. Connect or unblock the network.",
+      "stage": "operation",
+      "retryable": false
+    },
+    {
+      "code": "NETWORK_LOCK_CONNECTION_LOST",
+      "message_key": "network_lock_connection_lost",
+      "ru": "Подключение прервалось. Сеть заблокирована, чтобы трафик не ушёл мимо VPN. Подключитесь снова или разблокируйте сеть.",
+      "en": "The connection was interrupted. The network is blocked so that traffic does not bypass the VPN. Connect again or unblock the network.",
+      "stage": "operation",
+      "retryable": false
+    },
+    {
+      "code": "NETWORK_UNLOCK_FAILED",
+      "message_key": "network_unlock_failed",
+      "ru": "Не удалось снять блокировку сети: интернет недоступен. Повторите «Разблокировать сеть» или подключитесь.",
+      "en": "Could not remove the network block: the internet is unavailable. Retry “Unblock network” or connect.",
+      "stage": "operation",
+      "retryable": false
+    },
+    {
       "code": "ROUTING_STALE",
       "message_key": "routing_stale",
       "ru": "Черновик изменился. Ввод сохранён в форме; откройте актуальное правило заново или явно создайте новое.",
@@ -471,14 +519,6 @@
       "message_key": "executable",
       "ru": "Введите абсолютный путь без . и .. или точное имя с префиксом name:",
       "en": "Enter an absolute path without . and .. or an exact name with the name: prefix",
-      "stage": "operation",
-      "retryable": false
-    },
-    {
-      "code": "ROUTING_VPN_TOPOLOGY",
-      "message_key": "routing_vpn_topology",
-      "ru": "Не удалось прочитать маршруты локальных VPN",
-      "en": "Could not read local VPN routes",
       "stage": "operation",
       "retryable": false
     },
@@ -733,8 +773,24 @@
     {
       "code": "STARTUP_BINDING",
       "message_key": "startup_binding",
-      "ru": "Цель или владелец недоступны. При замене БД или владельца перезапустите приложение; выберите сохранённый профиль и подтвердите цель заново.",
-      "en": "Target or owner unavailable. If the database or owner changed, restart the application; select a saved profile and confirm the target again.",
+      "ru": "Сервер автоподключения или хранилище недоступны. Если вы заменяли базу или хранилище ключей, перезапустите приложение и подключитесь к серверу вручную.",
+      "en": "The autoconnect server or storage is unavailable. If you replaced the database or the key storage, restart the application and connect to a server manually.",
+      "stage": "operation",
+      "retryable": false
+    },
+    {
+      "code": "STARTUP_TARGET_MISSING",
+      "message_key": "startup_target_missing",
+      "ru": "Автоподключению пока не к чему подключаться. Подключитесь к серверу один раз — приложение запомнит его.",
+      "en": "Autoconnect has no server yet. Connect to a server once and the app will remember it.",
+      "stage": "operation",
+      "retryable": false
+    },
+    {
+      "code": "STARTUP_PROFILE_MISSING",
+      "message_key": "startup_profile_missing",
+      "ru": "Сервера, к которому вы подключались последним, больше нет в подписке. Выберите сервер и подключитесь — он станет новым для автоподключения.",
+      "en": "The server you last connected to is no longer in the subscription. Choose a server and connect; it becomes the new autoconnect server.",
       "stage": "operation",
       "retryable": false
     },
