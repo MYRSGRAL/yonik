@@ -506,11 +506,92 @@ pub async fn prepare_link_dns(
     .await
 }
 
+/// Итог read-only проверки resolved перед публикацией DNS туннеля.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TunnelLinkDnsPreflight {
+    /// На TUN-линке нужно опубликовать встроенные резолверы, `~.` и
+    /// DefaultRoute=yes.
+    Publish,
+    /// Глобальный `~.` с глобальными серверами: resolved шлёт им запросы без
+    /// привязки к линку (ifindex 0), и они идут по таблице маршрутов в TUN.
+    /// Публикация не нужна.
+    GlobalRoute,
+}
+
+/// Read-only проверка перед Prepare: доступен ли resolved и можно ли
+/// опубликовать DNS туннеля. TUN этой сессии ещё не создан, поэтому любой
+/// `~.` на линке чужой — `Untrusted`, как и глобальный `~.` без глобальных
+/// серверов. `DNSSEC=yes` при открытом DNS — `Unsupported`: перехват порта 53
+/// отвечает без подписей, и resolved отверг бы все ответы.
+pub(crate) async fn preflight_tunnel_link_dns(
+    timeout: Duration,
+) -> Result<TunnelLinkDnsPreflight, ResolverError> {
+    if timeout.is_zero() || timeout > MAX_TIMEOUT {
+        return Err(ResolverError::Limit);
+    }
+    tokio::time::timeout(timeout, async {
+        let connection = Connection::system().await.map_err(bus_error)?;
+        preflight_on_connection(&connection).await
+    })
+    .await
+    .map_err(|_| ResolverError::Timeout)?
+}
+
+async fn preflight_on_connection(
+    connection: &Connection,
+) -> Result<TunnelLinkDnsPreflight, ResolverError> {
+    let owner = owner(connection).await?;
+    let domains = manager_domains(connection, &owner).await?;
+    let proxy = Proxy::new(connection, owner.as_str(), PATH, PROPERTIES)
+        .await
+        .map_err(bus_error)?;
+    let dns = property::<Vec<(i32, i32, Vec<u8>)>>(&proxy, "DNS").await?;
+    if dns.len() > MAX_ENTRIES {
+        return Err(ResolverError::Limit);
+    }
+    let dnssec = property::<String>(&proxy, "DNSSEC").await?;
+    let transport = Resolve1Transport::parse(&property::<String>(&proxy, "DNSOverTLS").await?)?;
+    verify_owner(connection, &owner).await?;
+    tunnel_link_dns_decision(&domains, &dns, &dnssec, transport)
+}
+
+fn tunnel_link_dns_decision(
+    domains: &[(i32, String, bool)],
+    dns: &[(i32, i32, Vec<u8>)],
+    dnssec: &str,
+    transport: Resolve1Transport,
+) -> Result<TunnelLinkDnsPreflight, ResolverError> {
+    // DoT уходит на 853 через прокси и проверку DNSSEC не ломает.
+    if dnssec == "yes" && transport == Resolve1Transport::Plain {
+        return Err(ResolverError::Unsupported);
+    }
+    if domains
+        .iter()
+        .any(|(index, name, _)| *index != 0 && name == ".")
+    {
+        return Err(ResolverError::Untrusted);
+    }
+    if domains
+        .iter()
+        .any(|(index, name, _)| *index == 0 && name == ".")
+    {
+        // Без глобальных серверов имена ушли бы в непредсказуемую область.
+        return if dns.iter().any(|(index, _, _)| *index == 0) {
+            Ok(TunnelLinkDnsPreflight::GlobalRoute)
+        } else {
+            Err(ResolverError::Untrusted)
+        };
+    }
+    Ok(TunnelLinkDnsPreflight::Publish)
+}
+
 /// DNS собственного TUN для всех имён: `~.` и DefaultRoute=yes, как у
 /// VPN-клиентов (Mullvad). resolved шлёт запросы к DNS линка с привязкой к
 /// нему (IP_UNICAST_IF), поэтому без такой публикации они уходят в uplink
 /// мимо TUN. Серверы должны маршрутизироваться в TUN, где ядро перехватывает
 /// порт 53. Чужой `~.` (глобальный или на другом линке) — отказ `Untrusted`.
+/// DNS-over-TLS линка не меняется: DoT к публичным резолверам идёт на 853
+/// через прокси, а не открытым DNS на выходе прокси.
 pub(crate) async fn prepare_tunnel_link_dns(
     ifindex: u32,
     servers: &[SocketAddr],
@@ -544,6 +625,9 @@ type LinkDomain = (String, bool);
 struct Resolve1DomainPublication {
     link: Vec<LinkDomain>,
     mirrored_global: Option<Vec<LinkDomain>>,
+    /// Публикация DNS туннеля: транспорт линка (DoT) остаётся исходным.
+    /// Иначе линк переводится на открытый DNS для локального маркера.
+    keep_transport: bool,
 }
 
 impl Resolve1DomainPublication {
@@ -555,12 +639,16 @@ impl Resolve1DomainPublication {
                 .map(|name| (name, true))
                 .collect(),
             mirrored_global: None,
+            keep_transport: false,
         }
     }
 
     /// Все имена без более точной зоны другого линка идут в TUN.
     fn tunnel() -> Self {
-        Self::scoped(&[".".to_owned()])
+        Self {
+            keep_transport: true,
+            ..Self::scoped(&[".".to_owned()])
+        }
     }
 
     fn fallback(route_domains: &[String], original: &[Resolve1Domain]) -> Self {
@@ -578,6 +666,7 @@ impl Resolve1DomainPublication {
                 .chain(route_domains.iter().cloned().map(|name| (name, true)))
                 .collect(),
             mirrored_global: Some(global),
+            keep_transport: false,
         }
     }
 }
@@ -663,7 +752,7 @@ impl Resolve1Prepared {
             dns: self.legacy_dns(),
             dns_ex: self.dns_ex.clone(),
             default_route: self.default_route,
-            transport: Resolve1Transport::Plain,
+            transport: self.expected_transport(),
             domains: self.domains.link.clone(),
         };
         if read_link_config(connection, &self.owner, &path).await? != expected {
@@ -676,6 +765,41 @@ impl Resolve1Prepared {
             true,
         )?;
         verify_owner(connection, &self.owner).await
+    }
+
+    /// Проверка публикации DNS туннеля, переживающая перезапуск resolved.
+    /// Новый владелец имени восстанавливает настройки линка из
+    /// `/run/systemd/resolve/netif`; их содержимое сверяется как обычно.
+    /// Если resolved их потерял (линк пуст), публикация повторяется для
+    /// нового владельца. Любое другое расхождение — ошибка.
+    pub(crate) async fn verify_tunnel_active(&mut self) -> Result<(), ResolverError> {
+        if !self.domains.keep_transport {
+            return Err(ResolverError::Unsupported);
+        }
+        let current = owner(&self.connection).await?;
+        if current != self.owner {
+            let path = get_link_path(&self.connection, &current, self.ifindex as u32).await?;
+            if path != self.link_path {
+                return Err(ResolverError::NetworkChanged);
+            }
+            let state = read_link_config(&self.connection, &current, &path).await?;
+            let lost = state.dns.is_empty() && state.dns_ex.is_empty() && state.domains.is_empty();
+            self.owner = current;
+            if lost {
+                self.initial_transport = state.transport;
+                let mut mutation_started = false;
+                return apply_prepared(self, &mut mutation_started).await;
+            }
+        }
+        self.verify_active().await
+    }
+
+    fn expected_transport(&self) -> Resolve1Transport {
+        if self.domains.keep_transport {
+            self.initial_transport
+        } else {
+            Resolve1Transport::Plain
+        }
     }
 
     fn legacy_dns(&self) -> Vec<(i32, Vec<u8>)> {
@@ -777,7 +901,7 @@ async fn apply_prepared(
     let expected_domains = &prepared.domains.link;
     // Routing is installed first, before this interface receives DNS queries.
     *mutation_started = true;
-    if current.transport != Resolve1Transport::Plain {
+    if !prepared.domains.keep_transport && current.transport != Resolve1Transport::Plain {
         // Маркер DNS обслуживается локально по обычному DNS. Настройка
         // касается только собственного TUN, остальные области сохраняют TLS.
         let _: () = manager
@@ -802,7 +926,7 @@ async fn apply_prepared(
     if !after_domains.dns.is_empty()
         || !after_domains.dns_ex.is_empty()
         || after_domains.default_route != prepared.default_route
-        || after_domains.transport != Resolve1Transport::Plain
+        || after_domains.transport != prepared.expected_transport()
         || &after_domains.domains != expected_domains
     {
         return Err(ResolverError::NetworkChanged);
@@ -1192,6 +1316,10 @@ mod tests {
         inject_conflict_after_domains: bool,
         flip_global_flag_after_domains: bool,
         hide_dns_ex_after_domains: bool,
+        /// Свойство Manager.DNS: глобальные (index 0) и линковые серверы.
+        manager_dns: Vec<(i32, i32, Vec<u8>)>,
+        /// Свойство Manager.DNSSEC; пусто — `allow-downgrade`.
+        dnssec: &'static str,
         events: Vec<&'static str>,
     }
 
@@ -1237,6 +1365,25 @@ mod tests {
                         .map(|(name, route_only)| (TEST_IFINDEX, name, route_only)),
                 )
                 .collect()
+        }
+        #[zbus(property, name = "DNS")]
+        fn manager_dns(&self) -> Vec<(i32, i32, Vec<u8>)> {
+            self.0.lock().unwrap().manager_dns.clone()
+        }
+        #[zbus(property, name = "DNSSEC")]
+        fn dnssec(&self) -> String {
+            match self.0.lock().unwrap().dnssec {
+                "" => "allow-downgrade".into(),
+                mode => mode.into(),
+            }
+        }
+        #[zbus(property, name = "DNSOverTLS")]
+        fn manager_dns_over_tls(&self) -> &str {
+            if self.0.lock().unwrap().uses_tls {
+                "yes"
+            } else {
+                "no"
+            }
         }
         #[zbus(name = "SetLinkDNS")]
         fn set_link_dns(&self, ifindex: i32, dns: Vec<(i32, Vec<u8>)>) -> zbus::fdo::Result<()> {
@@ -1461,6 +1608,215 @@ mod tests {
             assert!(state.lock().unwrap().events.is_empty());
             server.close().await.unwrap();
         }
+    }
+
+    #[test]
+    fn решение_о_публикации_dns_туннеля_до_prepare() {
+        use TunnelLinkDnsPreflight::{GlobalRoute, Publish};
+        let global_server = (0, 2, vec![1, 1, 1, 1]);
+        let link_server = (2, 2, vec![192, 168, 1, 1]);
+        let plain = Resolve1Transport::Plain;
+        let decide = |domains: &[(i32, &str)],
+                      dns: &[(i32, i32, Vec<u8>)],
+                      dnssec: &str,
+                      transport: Resolve1Transport| {
+            let domains = domains
+                .iter()
+                .map(|(index, name)| (*index, (*name).to_owned(), true))
+                .collect::<Vec<_>>();
+            tunnel_link_dns_decision(&domains, dns, dnssec, transport)
+        };
+        // Домен uplink не мешает: его зона точнее `~.` туннеля.
+        assert_eq!(
+            decide(
+                &[(2, "lan")],
+                std::slice::from_ref(&link_server),
+                "allow-downgrade",
+                plain
+            ),
+            Ok(Publish)
+        );
+        // `~.` другого VPN-линка: TUN этой сессии ещё не создан.
+        assert_eq!(
+            decide(&[(7, ".")], &[], "no", plain),
+            Err(ResolverError::Untrusted)
+        );
+        // Глобальный `~.` с глобальными серверами (DoT из resolved.conf):
+        // запросы без привязки к линку и так идут в TUN.
+        assert_eq!(
+            decide(
+                &[(0, ".")],
+                &[global_server.clone(), link_server.clone()],
+                "no",
+                Resolve1Transport::StrictTls
+            ),
+            Ok(GlobalRoute)
+        );
+        assert_eq!(
+            decide(&[(0, ".")], std::slice::from_ref(&link_server), "no", plain),
+            Err(ResolverError::Untrusted)
+        );
+        assert_eq!(
+            decide(
+                &[(0, "."), (7, ".")],
+                std::slice::from_ref(&global_server),
+                "no",
+                plain
+            ),
+            Err(ResolverError::Untrusted)
+        );
+        // DNSSEC=yes при открытом DNS: ответы перехвата без подписей.
+        assert_eq!(
+            decide(&[], &[], "yes", plain),
+            Err(ResolverError::Unsupported)
+        );
+        for transport in [
+            Resolve1Transport::StrictTls,
+            Resolve1Transport::OpportunisticTls,
+        ] {
+            assert_eq!(decide(&[], &[], "yes", transport), Ok(Publish));
+        }
+    }
+
+    #[tokio::test]
+    async fn проверка_перед_prepare_только_читает_resolve1() {
+        let cases = [
+            (
+                vec![(7, ".".to_owned(), true)],
+                vec![],
+                "",
+                Err(ResolverError::Untrusted),
+            ),
+            (
+                vec![(0, ".".to_owned(), true)],
+                vec![],
+                "",
+                Err(ResolverError::Untrusted),
+            ),
+            (
+                vec![(0, ".".to_owned(), true)],
+                vec![(0, 2, vec![1, 1, 1, 1])],
+                "",
+                Ok(TunnelLinkDnsPreflight::GlobalRoute),
+            ),
+            (vec![], vec![], "yes", Err(ResolverError::Unsupported)),
+            (vec![], vec![], "", Ok(TunnelLinkDnsPreflight::Publish)),
+        ];
+        for (foreign_domains, manager_dns, dnssec, expected) in cases {
+            let state = std::sync::Arc::new(std::sync::Mutex::new(MutationState {
+                foreign_domains,
+                manager_dns,
+                dnssec,
+                ..MutationState::default()
+            }));
+            let (_bus, server, client) = mutation_fixture(state.clone()).await;
+            assert_eq!(preflight_on_connection(&client).await, expected);
+            assert!(state.lock().unwrap().events.is_empty());
+            server.close().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn dns_туннеля_сохраняет_dot_линка() {
+        let state = std::sync::Arc::new(std::sync::Mutex::new(MutationState {
+            uses_tls: true,
+            ..MutationState::default()
+        }));
+        let (_bus, server, client) = mutation_fixture(state.clone()).await;
+        let prepared = prepare_on_connection(
+            client,
+            TEST_IFINDEX as u32,
+            &["1.1.1.1:53".parse().unwrap()],
+            Resolve1DomainPublication::tunnel(),
+            true,
+        )
+        .await
+        .unwrap();
+        apply_link_dns(&prepared, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(
+            state.lock().unwrap().events,
+            ["default_route", "domains", "dns"],
+            "строгий DoT пользователя не заменяется открытым DNS"
+        );
+        prepared.verify_active().await.unwrap();
+        state.lock().unwrap().uses_tls = false;
+        assert_eq!(
+            prepared.verify_active().await,
+            Err(ResolverError::NetworkChanged)
+        );
+        server.close().await.unwrap();
+    }
+
+    async fn restart_mutation_server(
+        bus: &PrivateBus,
+        server: Connection,
+        state: std::sync::Arc<std::sync::Mutex<MutationState>>,
+    ) -> Connection {
+        assert!(server.release_name(SERVICE).await.unwrap());
+        server.close().await.unwrap();
+        zbus::connection::Builder::address(bus.1.as_str())
+            .unwrap()
+            .name(SERVICE)
+            .unwrap()
+            .serve_at(PATH, MutationManager(state.clone()))
+            .unwrap()
+            .serve_at(TEST_LINK_PATH, MutationLink(state))
+            .unwrap()
+            .build()
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn dns_туннеля_переживает_перезапуск_resolved() {
+        let state = std::sync::Arc::new(std::sync::Mutex::new(MutationState::default()));
+        let (bus, server, client) = mutation_fixture(state.clone()).await;
+        let mut prepared = prepare_on_connection(
+            client,
+            TEST_IFINDEX as u32,
+            &["1.1.1.1:53".parse().unwrap()],
+            Resolve1DomainPublication::tunnel(),
+            true,
+        )
+        .await
+        .unwrap();
+        apply_link_dns(&prepared, Duration::from_secs(1))
+            .await
+            .unwrap();
+        // resolved восстановил настройки линка из netif: сверка у нового
+        // владельца без повторной записи.
+        let server = restart_mutation_server(&bus, server, state.clone()).await;
+        assert_eq!(
+            prepared.verify_active().await,
+            Err(ResolverError::NetworkChanged)
+        );
+        prepared.verify_tunnel_active().await.unwrap();
+        assert_eq!(state.lock().unwrap().events.len(), 3);
+        // resolved потерял настройки: публикация повторяется.
+        let server = restart_mutation_server(&bus, server, state.clone()).await;
+        {
+            let mut state = state.lock().unwrap();
+            state.dns.clear();
+            state.dns_ex.clear();
+            state.domains.clear();
+            state.default_route = false;
+        }
+        prepared.verify_tunnel_active().await.unwrap();
+        {
+            let state = state.lock().unwrap();
+            assert_eq!(state.events.len(), 6);
+            assert!(state.default_route);
+            assert_eq!(state.domains, [(".".to_owned(), true)]);
+        }
+        // Расхождение без перезапуска — ошибка, как и раньше.
+        state.lock().unwrap().default_route = false;
+        assert_eq!(
+            prepared.verify_tunnel_active().await,
+            Err(ResolverError::NetworkChanged)
+        );
+        server.close().await.unwrap();
     }
 
     #[tokio::test]
