@@ -20,6 +20,14 @@
 пуст, `native_protocol=null`: он не поддерживает broker/owned-TUN handshake.
 Версия executable сама по себе не подтверждает поддержку native feature.
 
+CI job `native_adapter` собирает этот контрольный бинарник и запускает
+`tools/check_tunnel_dns_configs.py`: конфиги системного TUN с DNS через туннель
+(`yonik-compile --tunnel-dns`) проходят `xray run -test`, а ключи секции `dns`
+и outbound `dns-out` должны быть json-тегами `infra/conf` этого исходника.
+Xray не отклоняет неизвестные поля, поэтому при подъёме версии переименованное
+поле (`rewrite*`, `rules`/`qType`, `sockopt.dialerProxy`) остановит CI, а не
+отключится молча.
+
 ## Проверенные точки подключения
 
 Исследован exact commit из source-lock:
