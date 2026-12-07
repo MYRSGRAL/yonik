@@ -25,6 +25,15 @@ UID, пути, ifindex, argv, policy JSON и сетевые команды кл�
 - `Capabilities`: `{version:1}` сообщает `public_protection:true`,
   `system_tun:false`, `allow_lan:false`.
 
+«Свежая авторизация» означает новый запрос polkit на каждый мутирующий вызов,
+а не диалог пароля. По умолчанию оба действия разрешены активной локальной
+сессии без пароля (`allow_active=yes`); неактивные и удалённые (SSH) сессии
+получают отказ (`allow_inactive=no`, `allow_any=no`). Процесс того же
+пользователя без собственной logind-сессии (cron, `systemd --user`, контейнеры)
+polkit относит к его графической сессии, поэтому отказа не получает.
+Администратор ужесточает это
+правилом `rules.d`, см. [неявные разрешения](helper-authorization.md#неявные-разрешения).
+
 ### Ошибки и причина отказа
 
 Ошибка возвращается как D-Bus error `cloud.highpriority.yonik.Network1.Error`
