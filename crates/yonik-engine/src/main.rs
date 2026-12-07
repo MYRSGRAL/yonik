@@ -7,8 +7,8 @@ use std::{
 
 use serde_json::json;
 use yonik_engine::{
-    Engine, PolicyMode, SystemTun, SystemTunAddress, compile, compile_policy, compile_system,
-    compile_system_policy, policy_input::read_policy,
+    Engine, PolicyMode, SystemTun, SystemTunAddress, TunnelDns, compile, compile_policy,
+    compile_system, compile_system_policy, policy_input::read_policy,
 };
 use yonik_import::import_reader;
 
@@ -19,6 +19,7 @@ struct Arguments {
     emit: bool,
     policy: Option<(PathBuf, PolicyMode, NonZeroU16)>,
     tun: Option<SystemTun>,
+    tunnel_dns: bool,
 }
 
 const DEFAULT_PORT: NonZeroU16 = match NonZeroU16::new(10808) {
@@ -41,6 +42,7 @@ fn arguments() -> Result<Arguments, &'static str> {
     let mut server = None;
     let mut port = None;
     let mut emit = false;
+    let mut tunnel_dns = false;
     let mut policy = None;
     let mut policy_mode = None;
     let mut probe_port = None;
@@ -89,6 +91,7 @@ fn arguments() -> Result<Arguments, &'static str> {
                 );
             }
             Some("--emit-secret-config") if !emit => emit = true,
+            Some("--tunnel-dns") if !tunnel_dns => tunnel_dns = true,
             Some("--policy") if policy.is_none() => {
                 policy = Some(PathBuf::from(args.next().ok_or("Нужен файл политики")?))
             }
@@ -124,6 +127,9 @@ fn arguments() -> Result<Arguments, &'static str> {
         ),
         _ => return Err("Для TUN нужны --tun-id, --tun-mtu, --routing-mark и --tun-address"),
     };
+    if tunnel_dns && tun.is_none() {
+        return Err("--tunnel-dns применим только к системному TUN");
+    }
     Ok(Arguments {
         engine,
         server: server.unwrap_or(0),
@@ -131,6 +137,7 @@ fn arguments() -> Result<Arguments, &'static str> {
         emit,
         policy,
         tun,
+        tunnel_dns,
     })
 }
 
@@ -164,6 +171,13 @@ fn run() -> Result<(), String> {
     } else {
         compile(server, args.engine, args.port).map_err(|e| e.to_string())?
     };
+    let config = if args.tunnel_dns {
+        config
+            .with_tunnel_dns(&TunnelDns::builtin())
+            .map_err(|e| e.to_string())?
+    } else {
+        config
+    };
     let stdout = io::stdout();
     let writer = stdout.lock();
     if args.emit {
@@ -177,6 +191,7 @@ fn run() -> Result<(), String> {
             "protocol":server.protocol().as_str(),"listen":"127.0.0.1","port":args.port.get(),
             "probe_port":config.probe_port().get(),
             "system_tun":args.tun.is_some(),
+            "tunnel_dns":args.tunnel_dns,
             "status":"compiled_not_checked",
         })).map_err(|_| "Не удалось записать сводку")?;
     }

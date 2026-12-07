@@ -645,14 +645,17 @@ fn emit_policy(
             None,
         ));
     }
-    if !policy.lan.is_empty() {
+    let lan_rules = if policy.lan.is_empty() {
+        0
+    } else {
         rules.push(route_rule(
             engine,
             Action::Direct,
             None,
             Some(policy.lan.iter().map(ToString::to_string).collect()),
         ));
-    }
+        1
+    };
     let mut policy_rules = 0;
     for (rule, key) in policy
         .user_rules
@@ -711,6 +714,7 @@ fn emit_policy(
     }
     rules.push(route_rule(engine, policy.default_action, None, None));
     config.policy_rules = policy_rules + 1;
+    config.lan_rules = lan_rules;
     let direct = match engine {
         Engine::Xray => json!({"tag":"direct","protocol":"freedom"}),
         Engine::SingBox => json!({"tag":"direct","type":"direct"}),

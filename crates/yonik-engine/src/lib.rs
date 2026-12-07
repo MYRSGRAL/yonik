@@ -15,8 +15,8 @@ pub use routing::{
     PolicyCapability, PolicyCompileError, PolicyMode, ProbeAccess, ProbeCredentials, compile_policy,
 };
 pub use system_tun::{
-    SystemFakeDnsBridge, SystemTun, SystemTunAddress, compile_system, compile_system_bound_policy,
-    compile_system_fake_dns_bridge, compile_system_fake_dns_bridge_at,
+    SystemFakeDnsBridge, SystemTun, SystemTunAddress, TunnelDns, compile_system,
+    compile_system_bound_policy, compile_system_fake_dns_bridge, compile_system_fake_dns_bridge_at,
     compile_system_fake_dns_policy, compile_system_fake_dns_policy_at, compile_system_policy,
     validate_scoped_fake_dns_policy,
 };
@@ -79,8 +79,12 @@ pub struct CompiledConfig {
     local_http_port: Option<NonZeroU16>,
     probe_access: ProbeAccess,
     /// Сколько последних правил маршрутизации — правила пользователя,
-    /// пресета и действие по умолчанию (0 без политики).
+    /// пресета (с их копиями DNS → proxy) и действие по умолчанию
+    /// (0 без политики).
     policy_rules: usize,
+    /// Сколько правил LAN Direct (0 или 1) стоят сразу перед `policy_rules`;
+    /// выше них — служебные правила и Block приватных сетей и зон.
+    lan_rules: usize,
 }
 impl CompiledConfig {
     /// Только LocalSocks host вызывает это перед config-check; SystemTUN/worker не меняются.
@@ -173,6 +177,7 @@ fn compile_server(
         local_http_port: None,
         probe_access: ProbeAccess::default(),
         policy_rules: 0,
+        lan_rules: 0,
     })
 }
 
