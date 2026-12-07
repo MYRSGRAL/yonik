@@ -149,8 +149,12 @@ fn трей_отключает_и_разблокирует_по_правилу_b
 
 /// Без трея (GNOME без AppIndicator) выход доступен из окна: закрытие окна —
 /// «Выйти и отключиться», как пункт трея, а не игнорируемое действие; в
-/// настройках есть та же кнопка. Несостоявшийся выход (`quit_failed`, шаги 17
-/// и 18 сценария) объясняется на главном экране (T20).
+/// настройках есть та же кнопка. Временная потеря трея (перезапуск
+/// tray-host) выходом не считается. Несостоявшийся выход (`quit_failed`,
+/// шаги 17 и 18 сценария) объясняется на главном экране, куда окно
+/// переключается само (T20). Поведение сквозь Qt проверяют сценарии
+/// `close-quit` и `stop-failed-*` в `system_smoke.py`; этот тест — только
+/// сверка порядка веток обработчика.
 #[test]
 fn выход_доступен_без_трея() {
     let source = include_str!("../src/application.cpp");
@@ -159,9 +163,28 @@ fn выход_доступен_без_трея() {
         .nth(1)
         .and_then(|rest| rest.split("return true;").next())
         .expect("обработчик закрытия окна");
-    let without_tray = close.split("} else {").nth(1).expect("ветка без трея");
-    assert!(without_tray.contains("bridge_.shutdown();"), "{close}");
-    assert!(!without_tray.contains("window_.show()"), "{close}");
+    let position = |needle: &str| {
+        let found: Vec<_> = close.match_indices(needle).map(|(at, _)| at).collect();
+        assert_eq!(found.len(), 1, "{needle} ровно один раз: {close}");
+        found[0]
+    };
+    // Трей есть — сворачивание; трей был в сеансе — окно остаётся; трея не
+    // было с запуска — выход. Окно без трея не прячется ни в одной ветке.
+    let tray = position("QSystemTrayIcon::isSystemTrayAvailable()");
+    let hide = position("window_.hide();");
+    let seen = position("else if (traySeen_)");
+    let keep = position("window_.show();");
+    let shutdown = position("bridge_.shutdown();");
+    assert!(
+        tray < hide && hide < seen && seen < keep && keep < shutdown,
+        "{close}"
+    );
+    for watched in [
+        "traySeen = true;",
+        "traySeen = traySeen || QSystemTrayIcon::isSystemTrayAvailable();",
+    ] {
+        assert!(source.contains(watched), "{watched}");
+    }
     let quit = source
         .split("QObject::connect(quitAction, &QAction::triggered")
         .nth(1)
@@ -186,6 +209,13 @@ fn выход_доступен_без_трея() {
         .and_then(|rest| rest.split("SmallLabel {").next())
         .expect("подсказка несостоявшегося выхода");
     assert!(hint.contains("window.state.quit_failed"), "{hint}");
+    let switch = qml
+        .split("if (next.quit_failed && !state.quit_failed && !next.closed) {")
+        .nth(1)
+        .and_then(|rest| rest.split('}').next())
+        .expect("переход на главный экран при несостоявшемся выходе");
+    assert!(switch.contains("page = 0"), "{switch}");
+    assert!(switch.contains(r#"settingsSection = """#), "{switch}");
 }
 
 /// «Переподключиться» останавливает сессию `stop` с `reconnect` (Stop без
@@ -1049,10 +1079,48 @@ fn явное_отключение_снимает_блокировку_в_доч
     );
     drop(probe);
 
+    // 19. Повторный выход, пока Stop выхода или «Отключить» ещё в полёте
+    // (helper медлит, крестик без трея нажат дважды): идущий Stop не
+    // отменяется и не перезапускается с новым дедлайном — один Stop, затем
+    // Unlock, приложение закрыто (T20).
+    helper.set_state(Some(State::NoManagedPolicy));
+    for first in ["shutdown", "stop"] {
+        let probe = Probe::start(&directory);
+        probe.wait(
+            "State запуска перед повторным выходом",
+            &|v| v["status"] == "NoManagedPolicy",
+        );
+        probe.select_saved_profile();
+        probe.connect();
+        helper.delay_next_stop(Duration::from_millis(1500));
+        let calls = helper.calls().len();
+        if first == "shutdown" {
+            probe.host.shutdown();
+        } else {
+            probe.send(json!({"command":"stop"}));
+        }
+        probe.wait("Stop в полёте", &|v| {
+            v["status"] == "Stopping" && v["system_busy"] == true
+        });
+        wait_call(&helper, calls, "Stop");
+        probe.host.shutdown();
+        let closed = probe.wait("закрыто после одного Stop", &|v| {
+            v["closed"] == true
+        });
+        assert_eq!(closed["quit_failed"], false, "{closed}");
+        assert!(probe.host.wait_closed(Duration::from_secs(2)));
+        assert_eq!(
+            effects(&helper, calls),
+            ["Stop", "Unlock"],
+            "{first}, затем выход: Stop не перезапускается"
+        );
+        drop(probe);
+    }
+
     drop(stop_helper);
     helper_thread.join().expect("поток fake helper");
 
-    // 19. Helper не установлен (сервис на шине неизвестен): State запуска —
+    // 20. Helper не установлен (сервис на шине неизвестен): State запуска —
     // «Отключено» без ошибки и без «Разблокировать сеть» (T18-1, T18-5).
     let probe = Probe::start(&directory);
     let absent = probe.wait("State запуска без helper", &|v| {

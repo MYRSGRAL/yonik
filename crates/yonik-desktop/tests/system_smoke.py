@@ -39,7 +39,10 @@ def fixture(address: str, scenario: str, log: Path) -> None:
     )
     # Helper не подтверждает Stop при выходе: повторный выход закрывает GUI
     # без нового Stop и без Unlock (ADR-018, T20).
-    stop_failures = 1 if scenario == "stop-failed-quit" else 0
+    stop_failures = 1 if scenario.startswith("stop-failed-") else 0
+    # Helper медлит со Stop: повторное закрытие окна во время остановки
+    # присоединяется к выходу, а не перезапускает Stop (T20).
+    stop_delay = 2.0 if scenario == "close-quit" else 0.0
 
     def record(method: str) -> None:
         with log.open("a") as stream:
@@ -193,6 +196,8 @@ def fixture(address: str, scenario: str, log: Path) -> None:
         def Stop(self, request: str) -> str:
             nonlocal state, stop_failures
             record("Stop")
+            if stop_delay:
+                time.sleep(stop_delay)
             if stop_failures:
                 stop_failures -= 1
                 # Неудачный Stop сессию не меняет: туннель продолжает работать.
@@ -458,35 +463,73 @@ def run(binary: Path, output: Path, scenario: str) -> None:
                         "command": {"command": "shutdown"},
                     },
                 ]
-            elif scenario == "stop-failed-quit":
+            elif scenario.startswith("stop-failed-"):
+                active = {
+                    "status": "TunnelStarting",
+                    "system_busy": False,
+                    "tray_available": False,
+                }
+                if scenario == "stop-failed-quit":
+                    # Выход из окна без трея: кнопка в настройках.
+                    steps += [
+                        ui("click", "settingsButton", when=active),
+                        ui(
+                            "click",
+                            "settingsQuitButton",
+                            expect={"window": {"page": 2}},
+                        ),
+                    ]
+                else:
+                    # Закрытие окна без трея, пока открыт раздел «Серверы».
+                    steps += [
+                        ui("click", "serverPickerButton", when=active),
+                        {
+                            "when": active,
+                            "ui_when": {"window": {"page": 1}},
+                            "ui": {"action": "close"},
+                        },
+                    ]
                 steps += [
-                    # Выход из окна, как без трея: кнопка в настройках.
-                    ui(
-                        "click",
-                        "settingsButton",
-                        when={"status": "TunnelStarting", "system_busy": False},
-                    ),
-                    ui(
-                        "click",
-                        "settingsQuitButton",
-                        expect={"window": {"page": 2}},
-                    ),
-                    # Stop не подтверждён: окно открыто, главный экран объясняет,
-                    # что повторный выход закроет приложение без отключения.
-                    ui(
-                        "click",
-                        "homeButton",
-                        when={
+                    # Stop не подтверждён: окно открыто и само перешло на главный
+                    # экран, где сказано, что повторный выход закроет приложение
+                    # без отключения. Повторное закрытие окна закрывает его.
+                    {
+                        "when": {
                             "error": "cleanup_failed",
                             "quit_failed": True,
                             "can_stop": True,
                             "system_busy": False,
+                            "closed": False,
+                            "tray_available": False,
                         },
-                    ),
+                        "ui_when": {
+                            "window": {"page": 0},
+                            "mainQuitFailedLabel": {"visible": True},
+                        },
+                        "ui": {"action": "close"},
+                    },
+                ]
+            elif scenario == "close-quit":
+                steps += [
+                    # Без трея закрытие окна — «Выйти и отключиться».
                     {
-                        "when": {"quit_failed": True, "closed": False},
-                        "ui_when": {"mainQuitFailedLabel": {"visible": True}},
-                        "ui": {"action": "quit"},
+                        "when": {
+                            "status": "TunnelStarting",
+                            "system_busy": False,
+                            "tray_available": False,
+                        },
+                        "ui": {"action": "close"},
+                    },
+                    # Helper медлит со Stop: повторный крестик во время остановки
+                    # не перезапускает Stop.
+                    {
+                        "when": {
+                            "status": "Stopping",
+                            "system_busy": True,
+                            "can_stop": True,
+                            "tray_available": False,
+                        },
+                        "ui": {"action": "close"},
                     },
                 ]
             elif scenario == "owner":
@@ -650,11 +693,19 @@ def run(binary: Path, output: Path, scenario: str) -> None:
                 assert effects == ["Stop", "Unlock"] * (
                     2 if scenario == "normal" else 1
                 ), effects
-            if scenario == "stop-failed-quit":
+            if scenario.startswith("stop-failed-"):
                 # Повторный выход не повторяет Stop и не снимает блокировку.
                 effects = [m for m in calls if m in ("Stop", "Unlock")]
                 assert effects == ["Stop"], effects
                 assert any(e.get("quit_failed") is True for e in events)
+                assert events[-1]["closed"] is True, events[-1]
+            if scenario == "close-quit":
+                # Закрытие окна без трея — Stop, затем Unlock; второе закрытие
+                # во время Stop не добавляет вызовов.
+                effects = [m for m in calls if m in ("Stop", "Unlock")]
+                assert effects == ["Stop", "Unlock"], effects
+                assert events[-1]["closed"] is True, events[-1]
+                assert all(e.get("quit_failed") is not True for e in events)
             if scenario.startswith("retained-"):
                 assert [m for m in calls if m in ("Stop", "Unlock")][:2] == [
                     "Stop",
@@ -692,6 +743,8 @@ if __name__ == "__main__":
             "reconnect-state-unknown",
             "stopunknown",
             "stop-failed-quit",
+            "stop-failed-close",
+            "close-quit",
             "timeout",
             "retained-error-unlock",
             "retained-timeout-unlock",

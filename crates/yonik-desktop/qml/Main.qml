@@ -383,6 +383,13 @@ ApplicationWindow {
                 desiredProfileId = null
             }
             if (next.language) language = next.language
+            // Выход не состоялся: причина и последствия повторного выхода — на
+            // главном экране, а выход мог прийти из Настроек или закрытием окна
+            // на любой странице (ADR-018, T20).
+            if (next.quit_failed && !state.quit_failed && !next.closed) {
+                page = 0
+                settingsSection = ""
+            }
             state = next
             if (next.startup && next.startup.request_id === startupPending && next.startup.save !== "pending") startupPending = ""
             completeRouting(next.routing_ack)
@@ -1926,7 +1933,7 @@ ApplicationWindow {
                 }
                 RowLayout {
                     PlainLabel { Layout.fillWidth: true; text: window.tr("Закрытие и трей", "Window and tray") }
-                    HelpButton { explanation: window.tr("С доступным треем закрытие скрывает окно, подключение сохраняется. Без трея закрытие окна — выход с отключением. «Выйти и отключиться» есть в меню трея и в настройках.", "With a tray, closing hides the window and keeps the connection. Without a tray, closing the window quits and disconnects. Quit and Disconnect is in the tray menu and in Settings.") }
+                    HelpButton { explanation: window.tr("С доступным треем закрытие скрывает окно, подключение сохраняется. Если трея нет с запуска, закрытие окна — выход с отключением; если трей пропал на время, окно остаётся открытым. «Выйти и отключиться» есть в меню трея и в настройках.", "With a tray, closing hides the window and keeps the connection. If there is no tray since launch, closing the window quits and disconnects; if the tray is gone temporarily, the window stays open. Quit and Disconnect is in the tray menu and in Settings.") }
                 }
                 ActionButton { objectName: "openNoticesButton"; Layout.fillWidth: true; text: window.tr("Лицензии компонентов", "Component licenses"); onClicked: noticesDialog.open() }
                 ActionButton { text: window.tr("Перечитать состояние", "Reload state"); enabled: window.state.ready && !window.state.busy; onClicked: window.send({command: "reload"}) }

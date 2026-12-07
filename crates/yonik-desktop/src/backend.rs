@@ -5006,8 +5006,19 @@ async fn run(
                 // возвращает обычный выход.
                 let abandon = (action.shutdown || quitting) && actor.state.quit_failed;
                 if !abandon { actor.state.quit_failed = false; }
+                // Явное отключение уже идёт (Stop или Unlock после «Отключить» или
+                // выхода): повторный выход (крестик без трея, кнопка настроек,
+                // SIGTERM) или `stop` присоединяется к нему. Отмена и новый Stop
+                // заново начинали бы 30-секундный дедлайн при зависшем helper, и
+                // выход откладывался бы с каждым нажатием (T20).
+                let joins_disconnect = !abandon && !action.keep_lock && system_flight.as_ref().is_some_and(|flight| {
+                    (flight.stopping && disconnect_requested) || (flight.unlocking && flight.disconnecting)
+                });
                 if abandon {
                     if let Some(flight) = &mut system_flight { flight.cancel.send_replace(true); }
+                } else if joins_disconnect {
+                    // Результат текущего поколения: не stale, Stop не перезапускается.
+                    if let Some(flight) = &mut system_flight { flight.generation = control.generation.load(Ordering::SeqCst); }
                 } else if system_active || system_flight.is_some() {
                     system_stop |= system_active || system_flight.as_ref().is_some_and(|flight| flight.mutating);
                     // Приоритетный канал получают только Stop и Shutdown пользователя:
