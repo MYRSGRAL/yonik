@@ -574,7 +574,8 @@ impl SessionArtifact {
                     );
                     unavailable(error)
                 })?;
-            let index = checked_route(&route, self.owner, self.plan.routing_table())?;
+            let index = checked_route(&route, self.owner, self.plan.routing_table())
+                .map_err(|error| route_refusal(error, captured.dns))?;
             if own_index == Some(index)
                 || !same_captured_kernel_route(
                     &captured.route,
@@ -1222,6 +1223,15 @@ fn checked_route(route: &KernelRoute, owner: Ownership, table: u32) -> Result<u3
         .ok_or(ServiceError::Refused(UnsupportedReason::ProxyRoute))
 }
 
+/// Отказ проверки маршрута к DNS-серверу — `dns_route`, к прокси — `proxy_route`.
+fn route_refusal(error: ServiceError, dns: bool) -> ServiceError {
+    if dns {
+        error.with_reason(UnsupportedReason::DnsRoute)
+    } else {
+        error
+    }
+}
+
 /// Прямой выход worker в физическую сеть для Direct-правил политики.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum DirectEgress {
@@ -1729,7 +1739,8 @@ impl Backend {
             let (route, capture) = lookup_route_captured(query, cancel, DEADLINE)
                 .await
                 .map_err(unavailable)?;
-            checked_route(&route, owner, plan.routing_table())?;
+            checked_route(&route, owner, plan.routing_table())
+                .map_err(|error| route_refusal(error, true))?;
             routes.push(ProfileRoute {
                 dns: true,
                 endpoint: address,
@@ -1742,7 +1753,8 @@ impl Backend {
         prepared.revalidate(cancel).map_err(unavailable)?;
         let mut transports = Vec::with_capacity(routes.len());
         for captured in &routes {
-            let index = checked_route(&captured.route, owner, plan.routing_table())?;
+            let index = checked_route(&captured.route, owner, plan.routing_table())
+                .map_err(|error| route_refusal(error, captured.dns))?;
             transports.push(
                 crate::managed_network::firewall::BoundTransport::new(
                     captured.endpoint,
@@ -2311,7 +2323,7 @@ impl Backend {
                     .await
                     .map_err(unavailable)?;
                 let index = checked_route(&route, owner, plan.routing_table())
-                    .map_err(|error| error.with_reason(UnsupportedReason::DnsRoute))?;
+                    .map_err(|error| route_refusal(error, true))?;
                 if expected_link.is_some_and(|expected| expected != index)
                     || fake_dns.uses_resolve1()
                         && !session_fake_dns::usable_resolver_link(&baseline, index)

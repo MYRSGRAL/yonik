@@ -1,7 +1,7 @@
 use super::{
     DirectEgress, RecoveryFailure, RecoveryHost, ServiceError, UnsupportedReason, checked_route,
-    endpoint, keep_after_stop, parse_worker_uid, recover_ordered, same_link_contract,
-    worker_check_error,
+    endpoint, keep_after_stop, parse_worker_uid, recover_ordered, route_refusal,
+    same_link_contract, worker_check_error,
 };
 
 struct StartupJournal(std::path::PathBuf);
@@ -721,6 +721,17 @@ fn proxy_route_refusals_carry_proxy_route_reason() {
     let mut foreign = route;
     foreign.namespace.inode = 3;
     assert_eq!(checked_route(&foreign, owner, 987), refused);
+    // Та же проверка для маршрута к DNS-серверу сообщает dns_route.
+    let error = checked_route(&nexthop, owner, 987).unwrap_err();
+    assert_eq!(
+        route_refusal(error, true),
+        ServiceError::Refused(UnsupportedReason::DnsRoute)
+    );
+    assert_eq!(route_refusal(error, false), error);
+    assert_eq!(
+        route_refusal(ServiceError::Unavailable, true),
+        ServiceError::Unavailable
+    );
 }
 
 #[test]
