@@ -8284,10 +8284,11 @@ fn system_error(error: ClientError) -> &'static str {
             Reason::AttributionUnavailable => "system_attribution_unavailable",
             Reason::ServerEndpoint => "system_server_unsupported",
             Reason::ServerNameUnresolved => "system_server_unresolved",
-            Reason::ResolverLayout
-            | Reason::ResolverTls
-            | Reason::DnsRoute
-            | Reason::DnsPublication => "system_dns_unsupported",
+            Reason::ResolverLayout | Reason::ResolverTls | Reason::DnsRoute => {
+                "system_dns_unsupported"
+            }
+            // После T06 основная причина — `~.` другого VPN в resolved.
+            Reason::DnsPublication => "system_dns_conflict",
             Reason::VpnConflict => "system_vpn_conflict",
             Reason::ProxyRoute => "system_route_unsupported",
             Reason::EngineConfigRejected => "engine_config",
@@ -8329,6 +8330,12 @@ mod helper_refusal_tests {
                 UnsupportedReason::VpnConflict
             ))),
             "system_vpn_conflict"
+        );
+        assert_eq!(
+            system_error(ClientError::Unsupported(Some(
+                UnsupportedReason::DnsPublication
+            ))),
+            "system_dns_conflict"
         );
     }
 }
