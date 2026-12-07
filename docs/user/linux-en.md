@@ -54,31 +54,40 @@ toolchain and binary SHA-256. Once all processes using the build have finished,
 run `cargo clean` with the same lock and `CARGO_TARGET_DIR`. Leave other temporary
 directories alone.
 
-Engines are neither bundled nor downloaded by the build. Obtain official binaries
-for your platform and verify their provenance and upstream checksums through the
-official supplier channel, then their local SHA-256. The GUI expects these exact
-bytes; newer upstream versions or locally adapted builds do not replace its pins:
+Engines are neither bundled nor downloaded by the build. The GUI neither starts
+nor verifies engines: connections use only the engine from the helper's trusted
+system registry `/usr/lib/yonik/engines` ([registry format](../specs/helper-trusted-registry.md)).
+A separate trusted supplier creates the registry (see the package installation
+section): the directory and `registry.json` are owned by root and not writable by
+users, and each engine version matches the one yonik expects. Connections need
+Xray; sing-box is optional in the registry. The helper checks SHA-256 against
+`registry.json` and runs version-check and config-check before starting. If
+the registry is missing or fails verification, the helper refuses to connect;
+see `journalctl -b -u yonik-helper` for details.
 
-| Path inside engine-dir | SHA-256 |
-| --- | --- |
-| `xray-26.10.31/xray` | `cc4b84d3069569f297a61f04b914f2bb37e9d202fd7b84cb50def1fc30fd40e1` |
-| `sing-box-1.14.4/sing-box` | `1264361b5f8868c8768f7555d3e77e20118bf503c41ac08bb290a0d99056aa3a` |
+Official binaries verified by the project:
 
-The GUI verifies a snapshot and runs config-check before starting. Do not bypass
-mismatches. The cleanbuild78 archive from eec7 sources is historical evidence,
-not proof of the latest binary.
+| File in `/usr/lib/yonik/engines` | Version | SHA-256 |
+| --- | --- | --- |
+| `xray` | 26.10.31 | `cc4b84d3069569f297a61f04b914f2bb37e9d202fd7b84cb50def1fc30fd40e1` |
+| `sing-box` | 1.14.4 | `1264361b5f8868c8768f7555d3e77e20118bf503c41ac08bb290a0d99056aa3a` |
+
+Verify provenance and upstream checksums through the official supplier channel,
+then the local SHA-256. The cleanbuild78 archive from eec7 sources is historical
+evidence, not proof of the latest binary.
 
 ## Launch and menu entry
 
-Replace these absolute paths with your permanent paths:
+Replace this absolute path with your permanent path:
 
 ```sh
-/permanent/path/yonik-desktop --engine-dir /absolute/path/to/engines
-python tools/install_desktop.py --binary /permanent/path/yonik-desktop --engine-dir /absolute/path/to/engines
+/permanent/path/yonik-desktop
+python tools/install_desktop.py --binary /permanent/path/yonik-desktop
 ```
 
-The installer only creates a user menu entry and icon; it does not copy binaries,
-engines or install the system helper. Run the GUI as your regular user. Default
+The `--engine-dir` flag is obsolete: the GUI accepts it for menu entries created
+by earlier versions and ignores it. The installer only creates a user menu entry
+and icon; it does not copy binaries, engines or install the system helper. Run the GUI as your regular user. Default
 data location is `$XDG_DATA_HOME/tofu` or `~/.local/share/tofu`;
 `--data-dir /absolute/private/path` chooses another directory. The legacy `tofu`
 name and Secret Service identity preserve access to encrypted data. If the key
@@ -207,8 +216,8 @@ verified package, normal package-manager actions in the VM are
 These mutate the system and were not executed here. The package has no automatic startup hooks; login startup is an explicit GUI option,
 but an explicit client request can activate the D-Bus service. Do not run the
 helper manually or create an engine registry through workaround commands. The
-system registry requires a separate trusted supplier; user engine-dir does not
-authorize helper engines. Avoid `curl | sh`, broad sudo workarounds, flushing
+system registry requires a separate trusted supplier; a user engine directory
+does not authorize helper engines. Avoid `curl | sh`, broad sudo workarounds, flushing
 nftables/routes or changing the keyring to bypass errors.
 
 Before update/removal, stop the session and Quit. Retain the previous verified
