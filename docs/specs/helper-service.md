@@ -61,6 +61,9 @@ polkit относит к его графической сессии, поэто�
 | `dns_route` | маршрут к системному DNS идёт не через допустимый линк |
 | `engine_config_rejected` | ядро прокси отвергло конфигурацию при проверке |
 | `dns_publication` | DNS туннеля или Fake DNS нельзя опубликовать в systemd-resolved: `~.` или нужные домены заняты глобально или другим VPN (без Fake DNS проверяется в Prepare и повторно при Apply) |
+| `local_exclusion_too_broad` | подсеть другого VPN шире /8 (IPv4) или /16 (IPv6) для исключения из TUN |
+| `local_exclusion_overlap` | подсеть другого VPN пересекает адреса TUN, fake-пулы, адрес прокси или DNS bootstrap |
+| `local_exclusion_limit` | исключений LAN или других VPN больше, чем допускают журнал, RPDB или nftables |
 
 Правила совместимости:
 
@@ -179,6 +182,16 @@ Prepare принимает отдельный mode `system_profile_policy`: об
 `mode`, `engine`, `kill_switch`, `server`, `policy`. Legacy `system_profile`
 сохраняет пять полей. Новый метод SystemClient — `prepare_profile_policy`;
 GUI подключает System через inline-политику (`prepare_inline_policy`).
+
+Необязательное `exclusions` — закрытый объект `{lan: bool, local_vpn: bool}`
+(оба по умолчанию `false`, неизвестные поля отвергаются): намерение исключить
+LAN и подсети других VPN из захвата TUN. CIDR в запросе нет, префиксы helper
+вычисляет сам ([исключения](helper-session-network.md#исключения-lan-и-других-vpn)).
+Клиент отправляет поле только при включённом исключении
+(`prepare_profile_policy_with_exclusions`, `prepare_inline_policy_with_exclusions`),
+поэтому запрос без исключений не меняется. `system_profile_fake_dns` принимает
+поле, но с исключениями отказывает причиной `policy`; legacy `system_profile`
+его не знает (`invalid_request`).
 
 Без Fake DNS и вне пути bundle helper добавляет в конфиг обоих режимов перехват
 DNS приложений ядром: порт 53 с входа TUN уходит к встроенным резолверам

@@ -12,7 +12,22 @@ Executor — часть helper; он не включает системный р
 обходят собственный TUN и продолжают существующую RPDB. Правила private VPN/LAN,
 приоритеты других managers и смена сети требуют отдельного host reconcile.
 
-Новый `Resource::TunRule` хранит tun_id, ifindex, priority, table, mark и семью.
+## Правило LAN DNS
+
+`TunRule::lan_dns(priority, table, mark, prefix, protocol)` — второй закрытый вид
+правила для [исключений LAN](helper-session-network.md#исключения-lan-и-других-vpn):
+`to <prefix> fwmark 0/<mark> ipproto tcp|udp dport 53 lookup <table>`, protocol
+253, без invert. Инверсия FIB-правила отменила бы все селекторы сразу, поэтому
+сокеты worker исключает маска метки, а не `not fwmark`. Ядро не выводит нулевую
+метку: matcher принимает отсутствие FRA_FWMARK или 0, точную маску, точный
+префикс, протокол и диапазон порта 53…53 (новые ядра добавляют полную
+FRA_DPORT_MASK); любой другой selector или атрибут — отказ. Таблица такого
+правила — отдельная таблица плана с маршрутами по умолчанию в TUN; требования к
+confirmed default route и ссылкам на таблицу те же, что у правила захвата.
+
+Новый `Resource::TunRule` хранит tun_id, ifindex, priority, table, mark и семью;
+у правила LAN DNS дополнительно `dns {destination, prefix_len, protocol}`
+(поле отсутствует у правила захвата, прежние журналы читаются без изменений).
 Документ журнала требует родительский TUN. Правило не имеет собственной
 kernel-метки владения: доказательство — confirmed journal и полная TUN alias
 в модели доверенных CAP_NET_ADMIN actors, затем exact match всех kernel fields.
