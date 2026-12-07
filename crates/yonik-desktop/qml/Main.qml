@@ -217,7 +217,11 @@ ApplicationWindow {
         // Итог прошлого импорта не должен выглядеть результатом нового.
         if (["import_text", "import_file", "import_source", "refresh", "set_source_hwid"].indexOf(command.command) >= 0) importNotice = ""
         // Ручное подключение или отключение отменяет незавершённое «Переподключиться».
-        if (command.command === "stop" || command.command === "connect") routingReconnectPending = false
+        // Прошлый отказ переподключения тоже снимается: он больше не о текущей сессии.
+        if (command.command === "stop" || command.command === "connect") {
+            routingReconnectPending = false
+            if (routingCommand === "routing_apply" && !routingPending) routingFeedback = null
+        }
         if (!state.closed) backend.dispatch(JSON.stringify(command))
     }
     // Общий для всех жизней routing Loader; ID используется только для correlation.
@@ -250,13 +254,18 @@ ApplicationWindow {
             lan: state.routing_lan_direct === true, ru_direct: state.routing_ru_direct === true,
             local_vpn: state.routing_local_vpn_direct === true}, changes))
     }
-    // Сессия подключена с другой ревизией маршрутизации: изменения ждут переподключения.
-    readonly property bool routingReconnectNeeded: state.can_stop === true && typeof state.active_routing_revision === "number"
-        && typeof state.routing_revision === "number" && state.active_routing_revision !== state.routing_revision
+    // Сессия исполняет не ту политику, что задаёт черновик: изменения ждут
+    // переподключения. Правка, не меняющая действующую политику, его не требует.
+    readonly property bool routingReconnectNeeded: state.can_stop === true && state.routing_reconnect_needed === true
+    // Отказ «Переподключиться» виден и после отключения, до следующей команды.
+    readonly property bool routingReconnectFailed: routingCommand === "routing_apply" && !routingPending
+        && !!(routingFeedback && routingFeedback.error)
     // «Переподключиться»: Stop, затем routing_apply с проверкой текущей ревизии и выбора.
     property bool routingReconnectPending: false
     function reconnectRouting() {
-        if (routingReconnectPending || !routingReconnectNeeded || state.system_busy || routingPending || state.closed) return
+        // Причину отказа новой сессии backend называет до Stop: сессию, которую
+        // нельзя восстановить с текущим черновиком, кнопка не разрывает.
+        if (routingReconnectPending || !routingReconnectNeeded || state.reconnect_blocker || state.system_busy || routingPending || state.closed) return
         // Флаг ставится до dispatch: синхронный отказ передачи успевает его снять.
         routingReconnectPending = true
         commandContext = "connection"
@@ -267,7 +276,13 @@ ApplicationWindow {
         if (next.connection_error) { routingReconnectPending = false; return }
         if (next.can_stop || next.system_busy || next.busy) return
         routingReconnectPending = false
-        if (!next.can_connect || next.selected_profile === null || next.source_generation === null) return
+        // Причина, появившаяся уже после Stop, не теряется молча: routing_apply
+        // вернёт её в routing_ack, а без выбора сервера её берём из снимка.
+        if (typeof next.selected_profile !== "number" || typeof next.source_generation !== "number") {
+            routingCommand = "routing_apply"
+            routingFeedback = {error: next.connect_blocker ? next.connect_blocker.code : "profile_required"}
+            return
+        }
         sendRouting({command: "routing_apply", source_generation: next.source_generation, snapshot_revision: next.revision, selected_profile_id: next.selected_profile})
     }
     property string routingCommand: ""
@@ -1290,7 +1305,7 @@ ApplicationWindow {
                         Layout.fillWidth: true
                         Layout.minimumWidth: 0
                         spacing: 8
-                        enabled: !window.profileRouting && window.state.ready && !window.state.closed && !window.routingPending && typeof window.state.routing_revision === "number"
+                        enabled: !window.profileRouting && window.state.ready && !window.state.closed && !window.routingPending && !window.routingReconnectPending && typeof window.state.routing_revision === "number"
                         RowLayout {
                             Layout.fillWidth: true
                             spacing: 5
@@ -1366,20 +1381,28 @@ ApplicationWindow {
                     }
                     SettingsGroup {
                         objectName: "routingReconnectBanner"
-                        visible: window.routingReconnectNeeded || window.routingReconnectPending
-                        SmallLabel { Layout.fillWidth: true; text: window.tr("Подключение работает с прежними настройками маршрутизации.", "The connection still uses the previous routing settings.") }
+                        visible: window.routingReconnectNeeded || window.routingReconnectPending || window.routingReconnectFailed
+                        SmallLabel { Layout.fillWidth: true; visible: window.routingReconnectNeeded || window.routingReconnectPending; text: window.tr("Подключение работает с прежними настройками маршрутизации.", "The connection still uses the previous routing settings.") }
                         ActionButton {
                             objectName: "routingReconnectButton"
                             Layout.fillWidth: true
+                            visible: window.routingReconnectNeeded || window.routingReconnectPending
                             highlighted: true
                             text: window.routingReconnectPending ? window.tr("Переподключение…", "Reconnecting…") : window.tr("Переподключиться, чтобы применить", "Reconnect to apply")
-                            enabled: window.routingReconnectNeeded && !window.routingReconnectPending && !window.routingPending && !window.state.system_busy
+                            enabled: window.routingReconnectNeeded && !window.state.reconnect_blocker && !window.routingReconnectPending && !window.routingPending && !window.state.system_busy
                             onClicked: window.reconnectRouting()
+                        }
+                        PlainLabel {
+                            objectName: "routingReconnectBlocker"
+                            Layout.fillWidth: true
+                            visible: window.routingReconnectNeeded && !window.routingReconnectPending && !!window.state.reconnect_blocker
+                            color: window.warning
+                            text: window.state.reconnect_blocker ? window.blockerText(window.state.reconnect_blocker) : ""
                         }
                         PlainLabel {
                             objectName: "routingReconnectError"
                             Layout.fillWidth: true
-                            visible: window.routingCommand === "routing_apply" && !!(window.routingFeedback && window.routingFeedback.error)
+                            visible: window.routingReconnectFailed
                             color: window.warning
                             text: window.errorText(window.routingFeedback ? window.routingFeedback.error || "" : "")
                         }

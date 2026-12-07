@@ -1398,6 +1398,20 @@ struct Snapshot {
     /// Ревизия маршрутизации, с которой подключена текущая сессия; `None` без
     /// сессии и для полного профиля Xray, маршрутизацию которого задаёт профиль.
     active_routing_revision: Option<i64>,
+    /// `Draft::effective_fingerprint` черновика, с которым подключена сессия;
+    /// живёт вместе с `active_routing_revision`.
+    #[serde(skip)]
+    active_routing_fingerprint: Option<u64>,
+    /// Подключённая сессия исполняет не ту политику, что задаёт текущий
+    /// черновик: GUI предлагает «Переподключиться». Смена ревизии без смены
+    /// действующей политики (например, правка своих правил в «Всё через VPN»)
+    /// переподключения не требует.
+    routing_reconnect_needed: bool,
+    /// Причина, по которой переподключение с текущим черновиком будет
+    /// отклонено, без учёта самой активной сессии. Вычисляется только при
+    /// `routing_reconnect_needed`: GUI не разрывает сессию, которую не сможет
+    /// восстановить.
+    reconnect_blocker: Option<BlockerDto>,
     /// Полная политика черновика с включённым пресетом для System.
     /// `Draft::policy()` пресет не разрешает (нужен store), поэтому её заранее
     /// разрешает Actor; сбрасывается при каждой замене `routing`.
@@ -1510,6 +1524,9 @@ impl Snapshot {
             routing_local_vpn_direct: false,
             routing_ru_direct: false,
             active_routing_revision: None,
+            active_routing_fingerprint: None,
+            routing_reconnect_needed: false,
+            reconnect_blocker: None,
             routing_preset: None,
             routing_revision: Some(0),
             error_contexts: Contexts::default(),
@@ -2381,18 +2398,37 @@ impl Actor {
         let blocker = self.connect_blocker();
         self.state.connect_blocker = blocker.map(ConnectBlocker::dto);
         self.state.can_connect = blocker.is_none();
+        // Отпечаток считается, только пока ревизии расходятся: обычный emit
+        // подключённой сессии черновик не сериализует.
+        self.state.routing_reconnect_needed = self.state.can_stop
+            && self.state.active_routing_revision.is_some()
+            && self.state.active_routing_revision != self.routing_revision
+            && self
+                .state
+                .active_routing_fingerprint
+                .is_some_and(|active| active != self.state.routing.effective_fingerprint());
+        self.state.reconnect_blocker = if self.state.routing_reconnect_needed {
+            self.blocker(true).map(ConnectBlocker::dto)
+        } else {
+            None
+        };
         self.state.emit(&self.callback);
     }
     /// Первая причина, по которой Connect сейчас недоступен. Порядок: сначала
     /// то, что пройдёт само, затем выбор профиля и сервера, маршрутизация,
     /// чтобы пользователь не чинил правила, пока идёт импорт.
     fn connect_blocker(&self) -> Option<ConnectBlocker> {
+        self.blocker(false)
+    }
+    /// `after_stop` — оценка для «Переподключиться»: активная сессия будет
+    /// остановлена и сама Connect не блокирует, остальные причины те же.
+    fn blocker(&self, after_stop: bool) -> Option<ConnectBlocker> {
         let state = &self.state;
         if !state.ready {
             return Some(ConnectBlocker::Initializing);
         }
         // Активная сессия: кнопка работает как Stop, повторный Connect — «занято».
-        if state.can_stop || state.busy {
+        if (state.can_stop && !after_stop) || state.busy {
             return Some(ConnectBlocker::Busy);
         }
         if state.system_busy {
@@ -4783,7 +4819,7 @@ async fn run(
                     }
                     actor.state.system_busy = false;
                     actor.state.can_stop = system_active || system_stop;
-                    if !actor.state.can_stop { actor.state.active_name = None; actor.state.active_engine = None; actor.state.active_routing_revision = None; }
+                    if !actor.state.can_stop { actor.state.active_name = None; actor.state.active_engine = None; actor.state.active_routing_revision = None; actor.state.active_routing_fingerprint = None; }
                     actor.emit();
                 }
             }
@@ -5490,6 +5526,7 @@ async fn run(
                                     actor.state.active_name = Some(profile.profile.name.clone());
                                     actor.state.active_engine = Some(actor.state.connection_engine());
                                     actor.state.active_routing_revision = Some(routing_revision);
+                                    actor.state.active_routing_fingerprint = Some(actor.state.routing.effective_fingerprint());
                                     actor.state.system_state = "Unknown"; actor.state.status = "Preparing"; Ok(())
                                 }
                                 Err(error) => Err(error.into()),
@@ -6744,6 +6781,108 @@ mod routing_regressions {
         // Без выбранного профиля причина — выбор сервера.
         actor.selected = None;
         check(&mut actor, Some(ConnectBlocker::ProfileRequired));
+        drop(actor);
+        drop(lock);
+        std::fs::remove_dir_all(path).expect("fixture");
+    }
+    /// «Переподключиться» предлагается только при смене действующей политики
+    /// и заранее называет причину, по которой новая сессия будет отклонена:
+    /// GUI не разрывает сессию, которую не сможет восстановить.
+    #[tokio::test]
+    async fn переподключение_следует_действующей_политике_и_называет_блокер() {
+        let (mut actor, lock, path) = fixture().await;
+        actor.presets = None;
+        actor
+            .source_command(
+                serde_json::from_value(serde_json::json!({
+                    "command": "add_source", "name": "reconnect", "url": "https://example.org/uri",
+                    "local_exception": false, "route": "direct", "hwid_enabled": false
+                }))
+                .expect("источник"),
+            )
+            .await
+            .expect("добавить без fetch");
+        let source = actor.state.source_id.expect("источник");
+        actor.routing_repository().commit_snapshot(source, 1, 0, yonik_linux::SnapshotInput {
+            body: b"vless://00000000-0000-0000-0000-000000000001@example.org:443?security=tls&sni=edge.example#reconnect".to_vec(),
+            metadata: b"{}".to_vec(), validators: None,
+        }).await.expect("snapshot");
+        actor.page().await.expect("проекция");
+        let profile = actor
+            .service()
+            .select_profile(actor.state.profiles[0].id, actor.state.revision)
+            .await
+            .expect("цель");
+        actor.startup_select_profile(profile).await.expect("выбор");
+        actor.state.ready = true;
+        send(&mut actor, simple("all", true, false, false, 0, 1))
+            .await
+            .expect("всё через VPN");
+        // Сессию отмечает так же Connect: ревизия и отпечаток черновика.
+        actor.state.can_stop = true;
+        actor.state.active_routing_revision = actor.routing_revision;
+        actor.state.active_routing_fingerprint = Some(actor.state.routing.effective_fingerprint());
+        actor.emit();
+        assert!(!actor.state.routing_reconnect_needed);
+        assert!(actor.state.reconnect_blocker.is_none());
+
+        // Своё правило в «Всё через VPN» не действует: ревизия новая, а
+        // политика сессии прежняя.
+        send(
+            &mut actor,
+            serde_json::json!({"command":"edit_routing","expected_revision":1,"request_id":2,
+                "create":true,"confirm_broad":false,"rule":{"id":1,"enabled":true,
+                "executables":["/fixture/app"],"domains":[],"destinations":[],"action":"direct"}}),
+        )
+        .await
+        .expect("правило");
+        actor.emit();
+        assert_ne!(actor.state.active_routing_revision, actor.routing_revision);
+        assert!(!actor.state.routing_reconnect_needed);
+
+        // «По правилам» включает правило по приложению вместе с LAN: helper
+        // такую сессию отклонит, причина видна до Stop.
+        send(&mut actor, simple("rules", true, false, false, 2, 3))
+            .await
+            .expect("по правилам");
+        actor.emit();
+        assert!(actor.state.routing_reconnect_needed);
+        assert_eq!(
+            actor.state.connect_blocker,
+            Some(ConnectBlocker::Busy.dto())
+        );
+        assert_eq!(
+            actor.state.reconnect_blocker,
+            Some(ConnectBlocker::RoutingExclusionsAppRules.dto())
+        );
+        let snapshot = serde_json::to_value(&actor.state).expect("снимок");
+        assert_eq!(snapshot["routing_reconnect_needed"], true);
+        assert_eq!(
+            snapshot["reconnect_blocker"]["code"],
+            "routing_exclusions_app_rules"
+        );
+
+        // Без исключений переподключиться можно.
+        send(&mut actor, simple("rules", false, false, false, 3, 4))
+            .await
+            .expect("без LAN");
+        actor.emit();
+        assert!(actor.state.routing_reconnect_needed);
+        assert!(actor.state.reconnect_blocker.is_none());
+
+        // Возврат к применённой политике снимает предложение, без сессии его нет.
+        send(&mut actor, simple("all", true, false, false, 4, 5))
+            .await
+            .expect("обратно");
+        actor.emit();
+        assert!(!actor.state.routing_reconnect_needed);
+        send(&mut actor, simple("rules", false, false, false, 5, 6))
+            .await
+            .expect("по правилам");
+        actor.state.can_stop = false;
+        actor.emit();
+        assert!(!actor.state.routing_reconnect_needed);
+        assert!(actor.state.reconnect_blocker.is_none());
         drop(actor);
         drop(lock);
         std::fs::remove_dir_all(path).expect("fixture");

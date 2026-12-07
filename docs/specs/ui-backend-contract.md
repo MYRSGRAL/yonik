@@ -66,7 +66,10 @@ ID правила маршрутизации, `target` — раздел, где 
 `routing_mode` (`all` или `rules`), `routing_lan_direct`,
 `routing_local_vpn_direct`, `routing_ru_direct` и `active_routing_revision` —
 ревизию маршрутизации, с которой подключена текущая сессия (`null` без сессии и
-для полного профиля Xray). Команда `routing_simple {expected_revision,
+для полного профиля Xray). `routing_reconnect_needed` — подключённая сессия
+исполняет не ту политику, что задаёт черновик; при нём `reconnect_blocker`
+(форма `connect_blocker`) называет причину, по которой переподключение будет
+отклонено без учёта самой сессии, иначе `null`. Команда `routing_simple {expected_revision,
 request_id, mode, lan, ru_direct, local_vpn}` сохраняет полное желаемое
 состояние одной ревизией и подтверждается `routing_ack`; устаревшая ревизия
 даёт `routing_stale`. Команда `routing_local_vpn` снята. Подробности —

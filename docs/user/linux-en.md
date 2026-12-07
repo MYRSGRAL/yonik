@@ -158,8 +158,10 @@ with Rule-based and all three exceptions on. Custom rules, “Other traffic”, 
 custom Russian list and the route check live in the collapsed **Custom rules**
 block. Per-application rules can’t be combined with the local network and other
 VPN exceptions yet: turn one of them off. Changes apply when connecting; while a
-session runs, the section offers **Reconnect to apply**. A full Xray profile sets
-its own routing.
+session runs and the changes affect routing, the section offers **Reconnect to
+apply**. If the new settings would prevent connecting (for example, an
+application rule together with the exceptions), the section names the reason and
+the current connection keeps running. A full Xray profile sets its own routing.
 
 Do not roll back to the previous version after installing this one: if you
 changed the mode or exceptions, the previous version cannot read the routing

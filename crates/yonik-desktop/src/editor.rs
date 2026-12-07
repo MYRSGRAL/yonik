@@ -153,6 +153,48 @@ impl Draft {
             .filter(|reference| reference.enabled)
             .filter(|_| self.effective_mode() == RoutingMode::Rules)
     }
+    /// Отпечаток того, что подключение реально исполняет: действующие правила,
+    /// «Остальной трафик», RU Direct и исключения. Сохранённые, но не
+    /// действующие части (выключенные правила, правила и RU Direct в «Всё через
+    /// VPN») в него не входят: их правка не требует переподключения.
+    pub fn effective_fingerprint(&self) -> u64 {
+        #[derive(Serialize)]
+        struct Effective<'a> {
+            lan: bool,
+            local_vpn: bool,
+            rules: Option<Rules<'a>>,
+        }
+        #[derive(Serialize)]
+        struct Rules<'a> {
+            default_action: &'a str,
+            preset: Option<&'a str>,
+            rules: Vec<&'a RuleInput>,
+        }
+        struct Hashing(std::hash::DefaultHasher);
+        impl std::io::Write for Hashing {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                std::hash::Hasher::write(&mut self.0, bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let effective = Effective {
+            lan: self.effective_lan(),
+            local_vpn: self.local_vpn_direct,
+            rules: (self.effective_mode() == RoutingMode::Rules).then(|| Rules {
+                default_action: &self.default_action,
+                preset: self
+                    .active_preset()
+                    .map(|reference| reference.snapshot.as_str()),
+                rules: self.rules.iter().filter(|rule| rule.enabled).collect(),
+            }),
+        };
+        let mut hashing = Hashing(std::hash::DefaultHasher::new());
+        serde_json::to_writer(&mut hashing, &effective).expect("DTO без fallible полей");
+        std::hash::Hasher::finish(&hashing.0)
+    }
     /// Ограниченный отчёт без исходных селекторов и персональных данных.
     pub fn diagnostics(&self) -> serde_json::Value {
         if let Ok(policy) = self.policy() {

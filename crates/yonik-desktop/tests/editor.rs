@@ -714,3 +714,63 @@ fn адрес_возможного_исключения_не_объясняет�
         "имя без DNS не объясняется"
     );
 }
+
+#[test]
+fn отпечаток_меняется_только_с_действующей_политикой() {
+    use yonik_desktop::editor::{PresetReference, RoutingMode};
+    let mut draft = Draft {
+        mode: Some(RoutingMode::Rules),
+        ..Draft::default()
+    };
+    draft
+        .put(
+            RuleInput {
+                transport: None,
+                platform_sources: None,
+                id: 7,
+                enabled: true,
+                executables: vec![],
+                domains: vec![],
+                destinations: vec!["192.0.2.0/24".into()],
+                action: "direct".into(),
+            },
+            false,
+        )
+        .expect("правило");
+    let rules = draft.effective_fingerprint();
+    assert_eq!(draft.clone().effective_fingerprint(), rules);
+    // Выключенное правило не действует: его правка политику не меняет.
+    let mut disabled = draft.clone();
+    disabled.rules[0].enabled = false;
+    let without = disabled.effective_fingerprint();
+    assert_ne!(without, rules);
+    disabled.rules[0].destinations = vec!["198.51.100.0/24".into()];
+    assert_eq!(disabled.effective_fingerprint(), without);
+    // «Остальной трафик», RU Direct и исключения действуют.
+    let mut changed = draft.clone();
+    changed.default_action = "block".into();
+    assert_ne!(changed.effective_fingerprint(), rules);
+    let mut changed = draft.clone();
+    changed.ru_direct = Some(PresetReference {
+        snapshot: "c".repeat(64),
+        enabled: true,
+    });
+    assert_ne!(changed.effective_fingerprint(), rules);
+    let mut changed = draft.clone();
+    changed.lan_direct = Some(false);
+    assert_ne!(changed.effective_fingerprint(), rules);
+    // «Всё через VPN» не применяет правила и RU Direct, но исключения — да.
+    let mut all = draft.clone();
+    all.mode = Some(RoutingMode::All);
+    let everything = all.effective_fingerprint();
+    assert_ne!(everything, rules);
+    all.rules.clear();
+    all.ru_direct = Some(PresetReference {
+        snapshot: "c".repeat(64),
+        enabled: true,
+    });
+    all.default_action = "direct".into();
+    assert_eq!(all.effective_fingerprint(), everything);
+    all.local_vpn_direct = true;
+    assert_ne!(all.effective_fingerprint(), everything);
+}
