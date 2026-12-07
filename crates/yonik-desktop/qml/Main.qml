@@ -1039,6 +1039,26 @@ ApplicationWindow {
                         text: window.routingSummary()
                         onClicked: window.openRouting()
                     }
+                    // Строка показывает выбор, а сессия ещё работает с прежним:
+                    // без подсказки режим на главном экране расходился бы с трафиком.
+                    SmallLabel {
+                        objectName: "mainRoutingReconnectHint"
+                        Layout.fillWidth: true; horizontalAlignment: Text.AlignHCenter
+                        visible: window.routingReconnectNeeded || window.routingReconnectPending
+                        Layout.topMargin: visible ? 8 : 0
+                        text: window.tr("Новые настройки маршрутизации применятся после переподключения", "New routing settings apply after reconnecting")
+                    }
+                    // С причиной отказа новой сессии кнопки нет: причину показывает раздел.
+                    ActionButton {
+                        objectName: "mainRoutingReconnectButton"
+                        Layout.alignment: Qt.AlignHCenter
+                        Layout.maximumWidth: homeScroll.availableWidth
+                        Layout.topMargin: visible ? 6 : 0
+                        visible: window.routingReconnectPending || (window.routingReconnectNeeded && !window.state.reconnect_blocker)
+                        text: window.routingReconnectPending ? window.tr("Переподключение…", "Reconnecting…") : window.tr("Переподключиться", "Reconnect")
+                        enabled: window.routingReconnectNeeded && !window.state.reconnect_blocker && !window.routingReconnectPending && !window.routingPending && !window.state.system_busy
+                        onClicked: window.reconnectRouting()
+                    }
                     SmallLabel {
                         objectName: "selectedNextServerLabel"
                         Layout.fillWidth: true; horizontalAlignment: Text.AlignHCenter
