@@ -61,6 +61,8 @@ ApplicationWindow {
     // Строка каталога "xray" выбирается как полный профиль либо как сервер-кандидат.
     function catalogKind(kind) { return kind === "xray_servers" ? "xray" : kind }
     readonly property bool fullProfileSelected: catalogKind(state.selected_kind) === "xray"
+    // Обновление подписки удалило выбранный сервер: причина вместо общего приглашения выбрать.
+    readonly property bool selectionRemoved: !!state.connect_blocker && state.connect_blocker.code === "profile_removed"
     readonly property bool selectionConfirmed: (desiredProfileId === null || state.selected_profile === desiredProfileId && catalogKind(state.selected_kind) === desiredProfileKind && state.selected_catalog_page === desiredProfilePage)
         && (desiredSourceId === null || state.source_id === desiredSourceId)
     property bool subscriptionImport: false
@@ -324,17 +326,22 @@ ApplicationWindow {
     }
     property int startupSequence: 0
     property string startupPending: ""
-    function saveStartup(capture, autostart, autoconnect) {
+    function saveStartup(autostart, autoconnect) {
         if (startupPending || !state.ready || !state.startup || startupSequence >= 2147483647) return
         startupSequence += 1
         startupPending = String(startupSequence)
         const command = Object.create(null)
-        command.command = capture ? "autoconnect_target_set" : "startup_preferences_set"
+        command.command = "startup_preferences_set"
         command.request_id = startupPending
         command.expected_revision = state.startup.revision
-        if (!capture) { command.autostart_into_tray = autostart; command.autoconnect = autoconnect }
+        command.autostart_into_tray = autostart
+        command.autoconnect = autoconnect
         send(command)
     }
+    // Причина, по которой автоподключение при запуске не выполнено; видна на
+    // главном экране до первого успешного подключения.
+    readonly property string startupBlockedReason: state.startup && state.startup.blocked_reason
+        && state.startup.blocked_reason !== "cancelled" ? state.startup.blocked_reason : ""
     function readSnapshot() {
         try {
             const raw = backend.snapshot_json
@@ -543,6 +550,7 @@ ApplicationWindow {
             "import": ["Не удалось распознать профили подписки.", "Could not parse subscription profiles."],
             review_required: ["Сначала подтвердите или отмените текущий импорт.", "Approve or discard the current import first."],
             profile_required: ["Сначала выберите профиль.", "Select a profile first."],
+            profile_removed: ["Выбранного сервера больше нет в обновлённой подписке. Выберите другой сервер.", "The selected server is no longer in the updated subscription. Choose another server."],
             profile_unavailable: ["Профиль недоступен или список изменился. Выберите профиль заново.", "The profile is unavailable or the list has changed. Select the profile again."],
             system_unsupported: ["Системное подключение не поддерживается в текущей конфигурации сети. Подробности — в журнале службы yonik-helper.", "The system connection is not supported in the current network configuration. See the yonik-helper service log for details."],
             system_policy_unsupported: ["Текущие правила маршрутизации нельзя применить в системном подключении. Измените или отключите их.", "The current routing rules cannot be applied to the system connection. Change or disable them."],
@@ -581,9 +589,15 @@ ApplicationWindow {
         const startupMessages = {
             preferences_conflict: ["Настройки изменены другим writer. Показаны актуальные значения; проверьте их и повторите действие явно.", "Settings changed by another writer. Current values are shown; review them and explicitly retry."],
             startup_conflict: ["Настройки изменились. Проверьте актуальные значения и повторите действие.", "Settings changed. Review current values and retry."],
-            startup_binding: ["Цель или владелец недоступны. При замене БД или владельца перезапустите приложение; выберите сохранённый профиль и подтвердите цель заново.", "Target or owner unavailable. If the database or owner changed, restart the application; select a saved profile and confirm the target again."],
-            startup_timeout: ["Время ожидания startup истекло. Автоподключение не повторяется в этом запуске.", "Startup timed out. Autoconnect will not retry in this run."],
-            startup_admission: ["Автоподключение заблокировано текущим состоянием. Автоматического unlock или другого режима нет.", "Autoconnect blocked by current state. No automatic unlock or alternative mode."],
+            startup_binding: ["Сервер автоподключения или хранилище недоступны. Если вы заменяли базу или хранилище ключей, перезапустите приложение и подключитесь к серверу вручную.", "The autoconnect server or storage is unavailable. If you replaced the database or the key storage, restart the application and connect to a server manually."],
+            startup_target_missing: ["Автоподключению пока не к чему подключаться. Подключитесь к серверу один раз — приложение запомнит его.", "Autoconnect has no server yet. Connect to a server once and the app will remember it."],
+            startup_profile_missing: ["Сервера, к которому вы подключались последним, больше нет в подписке. Выберите сервер и подключитесь — он станет новым для автоподключения.", "The server you last connected to is no longer in the subscription. Choose a server and connect; it becomes the new autoconnect server."],
+            startup_timeout: ["Система слишком долго не отвечала при запуске приложения. Подключитесь вручную.", "The system took too long to respond while the app was starting. Connect manually."],
+            startup_save_timeout: ["Настройки не сохранены: система слишком долго не отвечала. Повторите.", "Settings not saved: the system took too long to respond. Try again."],
+            startup_admission: ["Не удалось проверить состояние сети. Подключитесь вручную.", "Could not check the network state. Connect manually."],
+            startup_network_locked: ["Сеть заблокирована после прошлого сеанса. Разблокируйте сеть или подключитесь вручную.", "The network is blocked after the previous session. Unblock the network or connect manually."],
+            startup_session_active: ["Подключение в этот момент уже было установлено.", "A connection was already active at that moment."],
+            startup_review_pending: ["В этот момент сохранялось обновление подписки. Подключитесь вручную.", "A subscription update was being saved at that moment. Connect manually."],
             startup_xdg: ["Настройки сохранены, но применение записи XDG не подтверждено. Чужие файлы сохранены.", "Settings saved, but XDG entry application is unconfirmed. Foreign files are preserved."],
             startup_xdg_unknown: ["Запись XDG опубликована, надёжность записи неизвестна. Автоподключение в этом запуске заблокировано.", "XDG entry published; durability unknown. Autoconnect blocked in this run."]
         }
@@ -994,6 +1008,17 @@ ApplicationWindow {
                         text: window.state.network_lock ? window.errorText(window.state.network_lock) : ""
                     }
                     SmallLabel {
+                        // Автоподключение при запуске не выполнено: конкретная причина, пока
+                        // пользователь не подключился сам.
+                        objectName: "mainStartupLabel"
+                        visible: window.state.ready && !window.state.can_stop && !!window.startupBlockedReason
+                        maximumLineCount: 3; elide: Text.ElideRight
+                        Layout.fillWidth: true; Layout.topMargin: visible ? (window.height < 720 ? 8 : 10) : 0
+                        horizontalAlignment: Text.AlignHCenter
+                        color: window.warning
+                        text: visible ? window.tr("Автоподключение не выполнено. ", "Autoconnect did not run. ") + window.errorText(window.startupBlockedReason) : ""
+                    }
+                    SmallLabel {
                         objectName: "mainErrorLabel"
                         maximumLineCount: 3; elide: Text.ElideRight
                         Layout.fillWidth: true; Layout.topMargin: window.height < 720 ? 8 : 10
@@ -1003,6 +1028,8 @@ ApplicationWindow {
                             : window.state.selected_name ? (!window.selectionConfirmed ? window.tr("Применяем выбор сервера…", "Applying server selection…")
                                 : window.state.connect_blocker ? window.blockerText(window.state.connect_blocker)
                                 : window.tr("Нажмите, чтобы подключиться", "Press to connect"))
+                            : window.selectionRemoved ? window.blockerText(window.state.connect_blocker)
+                            : window.state.sources.length > 0 ? window.tr("Выберите сервер", "Choose a server")
                             : window.tr("Добавьте подписку и выберите сервер", "Add a subscription and choose a server"))
                     }
                     ActionButton {
@@ -1011,7 +1038,7 @@ ApplicationWindow {
                         Layout.alignment: Qt.AlignHCenter
                         Layout.maximumWidth: homeScroll.availableWidth
                         Layout.topMargin: visible ? 10 : 0
-                        visible: window.state.ready && !window.state.can_stop && !!window.state.selected_name && window.selectionConfirmed && !!blocker && !!blocker.target
+                        visible: window.state.ready && !window.state.can_stop && (!!window.state.selected_name && window.selectionConfirmed || window.selectionRemoved) && !!blocker && !!blocker.target
                         text: window.blockerActionText(blocker ? blocker.target : "")
                         onClicked: window.openBlockerTarget(blocker)
                     }
@@ -1288,7 +1315,7 @@ ApplicationWindow {
                         SettingsRow { objectName: "settingsConnectionButton"; text: window.tr("Подключение", "Connection"); description: window.tr("Системный помощник и блокировка сети", "System helper and network lock"); symbol: "◎"; network: true; onClicked: window.settingsSection = "connection" }
                         SettingsRow { objectName: "settingsDiagnosticsButton"; text: window.tr("Диагностика", "Diagnostics"); description: window.tr("Доступность TCP и журнал", "TCP reachability and logs"); symbol: "≋"; network: true; onClicked: window.settingsSection = "diagnostics" }
                         SettingsRow { objectName: "settingsMaintenanceButton"; text: window.tr("Резервная копия", "Backup"); description: window.tr("Зашифрованная копия и восстановление в новый файл", "Encrypted backup and restore to a new file"); symbol: "⇩"; onClicked: window.settingsSection = "maintenance" }
-                        SettingsRow { objectName: "settingsScheduleButton"; text: window.tr("Запуск и обновления", "Startup and updates"); description: window.tr("Автозапуск, цель подключения, подписки", "Autostart, connection target, subscriptions"); symbol: "↻"; onClicked: window.settingsSection = "schedule" }
+                        SettingsRow { objectName: "settingsScheduleButton"; text: window.tr("Запуск", "Startup"); description: window.tr("Запуск при входе и автоподключение", "Start at login and autoconnect"); symbol: "↻"; onClicked: window.settingsSection = "schedule" }
                         SettingsRow { objectName: "settingsAppearanceButton"; text: window.tr("Интерфейс", "Appearance"); description: window.tr("Язык приложения", "Application language"); symbol: "Aa"; onClicked: window.settingsSection = "appearance" }
                         SettingsRow { objectName: "settingsAboutButton"; text: window.tr("О приложении", "About"); description: window.tr("Сборка и поведение окна", "Build and window behavior"); symbol: "i"; onClicked: window.settingsSection = "about" }
                     }
@@ -1782,15 +1809,7 @@ ApplicationWindow {
         id: schedulePanel
         ColumnLayout {
             spacing: 10
-            PlainLabel { text: window.tr("Запуск и обновления", "Startup and updates"); font.pixelSize: 19; font.weight: Font.DemiBold }
-            SettingsTabs {
-                id: scheduleTabs
-                pages: [
-                    {id: "startupTab", label: window.tr("Запуск", "Startup")},
-                    {id: "updatesTab", label: window.tr("Подписки", "Subscriptions")}
-                ]
-                onCurrentIndexChanged: if (startupScroll.contentItem) startupScroll.contentItem.contentY = 0
-            }
+            PlainLabel { text: window.tr("Запуск", "Startup"); font.pixelSize: 19; font.weight: Font.DemiBold }
             PanelScroll {
                 id: startupScroll
                 Layout.fillWidth: true
@@ -1799,59 +1818,36 @@ ApplicationWindow {
                     width: startupScroll.availableWidth
                     spacing: 10
                     SettingsGroup {
-                        visible: scheduleTabs.currentIndex === 0
                         MintSwitch {
                             objectName: "autostartIntoTray"
                             enabled: window.state.ready && !window.startupPending && !window.state.preferences_warning
-                            text: window.tr("Автозапуск в трей при входе", "Start in tray at login")
+                            text: window.tr("Запускать при входе в систему", "Start at login")
                             checked: !!window.state.startup && window.state.startup.autostart_into_tray
-                            onClicked: window.saveStartup(false, checked, window.state.startup.autoconnect)
+                            onClicked: window.saveStartup(checked, window.state.startup.autoconnect)
                         }
+                        PlainLabel { Layout.fillWidth: true; wrapMode: Text.Wrap; text: window.tr("Приложение запускается свёрнутым в трей.", "The app starts minimized to the tray.") }
                         MintSwitch {
                             objectName: "startupAutoconnect"
                             enabled: window.state.ready && !window.startupPending && !window.state.preferences_warning
-                            text: window.tr("Автоподключение при запуске", "Connect at startup")
+                            text: window.tr("Подключаться автоматически", "Connect automatically")
                             checked: !!window.state.startup && window.state.startup.autoconnect
-                            onClicked: window.saveStartup(false, window.state.startup.autostart_into_tray, checked)
+                            onClicked: window.saveStartup(window.state.startup.autostart_into_tray, checked)
                         }
-                        PlainLabel { Layout.fillWidth: true; wrapMode: Text.Wrap; text: window.state.startup && window.state.startup.target ? window.tr("Цель: ", "Target: ") + window.state.startup.target : window.tr("Цель не подтверждена", "No confirmed target") }
-                        PlainLabel { Layout.fillWidth: true; wrapMode: Text.Wrap; text: window.tr("Выбрано: ", "Selected: ") + (window.state.selected_name || "—") + " · " + (window.state.engine || "—") }
-                        ActionButton {
-                            objectName: "confirmStartupTarget"
-                            text: window.tr("Подтвердить текущую цель", "Confirm current target")
-                            enabled: !window.fullProfileSelected && window.state.ready && !!window.state.selected_profile && !window.state.ephemeral && !window.startupPending && !window.state.preferences_warning
-                            onClicked: window.saveStartup(true, false, false)
+                        PlainLabel {
+                            objectName: "startupTargetLabel"
+                            Layout.fillWidth: true; wrapMode: Text.Wrap
+                            // Цель запоминается после любого успешного подключения, поэтому
+                            // обещание подключиться при запуске зависит от переключателя.
+                            text: !window.state.startup || !window.state.startup.has_target
+                                ? window.tr("Подключитесь к серверу один раз — приложение запомнит его для автоподключения.", "Connect to a server once and the app remembers it for autoconnect.")
+                                : window.state.startup.autoconnect
+                                ? window.tr("При запуске приложение подключится к серверу, к которому вы подключались последним.", "At startup the app connects to the server you connected to last.")
+                                : window.tr("Если включить, приложение при запуске подключится к серверу, к которому вы подключались последним.", "When enabled, the app connects at startup to the server you connected to last.")
                         }
-                        PlainLabel { Layout.fillWidth: true; wrapMode: Text.Wrap; text: window.tr("Подтвердите сервер и параметры для следующих запусков. Приложение подключится при запуске, если включено автоподключение.", "Confirm the server and settings for future launches. The app connects at startup when autoconnect is enabled.") }
                         PlainLabel {
                             Layout.fillWidth: true; wrapMode: Text.Wrap; color: window.warning
                             text: window.startupPending ? window.tr("Сохранение…", "Saving…") : window.state.startup && window.state.startup.xdg === "error" ? window.errorText("startup_xdg") : window.state.startup && window.state.startup.error ? window.errorText(window.state.startup.error) : window.state.startup && (window.state.startup.save === "durability_unknown" || window.state.startup.xdg === "durability_unknown") ? window.tr("Файл опубликован, надёжность записи неизвестна. Автоматические действия не выполняются.", "File published; durability unknown. No automatic actions performed.") : window.state.startup && window.state.startup.attempt === "blocked" ? window.tr("Автоподключение заблокировано до следующего запуска.", "Autoconnect blocked until the next launch.") : window.state.startup && window.state.startup.save === "durable" ? window.tr("Настройки сохранены", "Settings saved") : ""
                         }
-                    }
-                    SettingsGroup {
-                        visible: scheduleTabs.currentIndex === 1
-                        Layout.fillWidth: true
-                        Layout.minimumWidth: 0
-                        PlainLabel { text: window.tr("Обновления подписок", "Subscription updates"); font.pixelSize: 19; font.weight: Font.DemiBold }
-                        PlainLabel { text: window.tr("Интервал в часах (не менее 24)", "Interval in hours (at least 24)") }
-                        SpinBox {
-                            id: scheduleHours
-                            objectName: "subscriptionInterval"
-                            enabled: window.state.source_local === false
-                            from: 24; to: 1193046
-                            value: Math.ceil((window.state.subscription_interval_seconds || 86400) / 3600)
-                            editable: true
-                            onValueModified: window.send({command: "set_subscription_schedule", interval_seconds: value * 3600, background: window.state.subscription_background === true})
-                            Accessible.name: window.tr("Интервал обновлений в часах", "Update interval in hours")
-                        }
-                        MintSwitch {
-                            objectName: "subscriptionBackground"
-                            enabled: window.state.source_local === false
-                            text: window.tr("Разрешить обновления в фоне", "Allow background updates")
-                            checked: window.state.subscription_background === true
-                            onClicked: window.send({command: "set_subscription_schedule", interval_seconds: window.state.subscription_interval_seconds || 86400, background: checked})
-                        }
-                        PlainLabel { Layout.fillWidth: true; wrapMode: Text.Wrap; text: window.tr("Общее фоновое окно — 60 секунд. В неизвестной или лимитной сети и при экономии энергии обновления отложены. Отчёт обновления требует подтверждения.", "The shared background window is 60 seconds. Updates are deferred on unknown or metered networks and in power saving mode. The update report requires confirmation.") }
                         PlainLabel { Layout.fillWidth: true; wrapMode: Text.Wrap; visible: window.connectionError === "preferences_write"; color: window.warning; text: visible ? window.errorText(window.connectionError) : "" }
                     }
                 }

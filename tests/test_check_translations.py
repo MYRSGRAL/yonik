@@ -31,8 +31,8 @@ class TranslationTests(unittest.TestCase):
         self.assertGreater(checker.check_scoped_ui(source), 15)
         for old, new in [
             (
-                'window.tr("Обновления подписок", "Subscription updates")',
-                '"Обновления подписок"',
+                'window.tr("Подключаться автоматически", "Connect automatically")',
+                '"Подключаться автоматически"',
             ),
             (
                 'window.tr("Проверить правило", "Explain saved draft")',

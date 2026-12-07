@@ -163,6 +163,14 @@
       "retryable": false
     },
     {
+      "code": "PROFILE_REMOVED",
+      "message_key": "profile_removed",
+      "ru": "Выбранного сервера больше нет в обновлённой подписке. Выберите другой сервер.",
+      "en": "The selected server is no longer in the updated subscription. Choose another server.",
+      "stage": "operation",
+      "retryable": false
+    },
+    {
       "code": "PROFILE_UNAVAILABLE",
       "message_key": "profile_unavailable",
       "ru": "Профиль недоступен или список изменился. Выберите профиль заново.",
@@ -733,24 +741,72 @@
     {
       "code": "STARTUP_BINDING",
       "message_key": "startup_binding",
-      "ru": "Цель или владелец недоступны. При замене БД или владельца перезапустите приложение; выберите сохранённый профиль и подтвердите цель заново.",
-      "en": "Target or owner unavailable. If the database or owner changed, restart the application; select a saved profile and confirm the target again.",
+      "ru": "Сервер автоподключения или хранилище недоступны. Если вы заменяли базу или хранилище ключей, перезапустите приложение и подключитесь к серверу вручную.",
+      "en": "The autoconnect server or storage is unavailable. If you replaced the database or the key storage, restart the application and connect to a server manually.",
+      "stage": "operation",
+      "retryable": false
+    },
+    {
+      "code": "STARTUP_TARGET_MISSING",
+      "message_key": "startup_target_missing",
+      "ru": "Автоподключению пока не к чему подключаться. Подключитесь к серверу один раз — приложение запомнит его.",
+      "en": "Autoconnect has no server yet. Connect to a server once and the app will remember it.",
+      "stage": "operation",
+      "retryable": false
+    },
+    {
+      "code": "STARTUP_PROFILE_MISSING",
+      "message_key": "startup_profile_missing",
+      "ru": "Сервера, к которому вы подключались последним, больше нет в подписке. Выберите сервер и подключитесь — он станет новым для автоподключения.",
+      "en": "The server you last connected to is no longer in the subscription. Choose a server and connect; it becomes the new autoconnect server.",
       "stage": "operation",
       "retryable": false
     },
     {
       "code": "STARTUP_TIMEOUT",
       "message_key": "startup_timeout",
-      "ru": "Время ожидания startup истекло. Автоподключение не повторяется в этом запуске.",
-      "en": "Startup timed out. Autoconnect will not retry in this run.",
+      "ru": "Система слишком долго не отвечала при запуске приложения. Подключитесь вручную.",
+      "en": "The system took too long to respond while the app was starting. Connect manually.",
+      "stage": "operation",
+      "retryable": false
+    },
+    {
+      "code": "STARTUP_SAVE_TIMEOUT",
+      "message_key": "startup_save_timeout",
+      "ru": "Настройки не сохранены: система слишком долго не отвечала. Повторите.",
+      "en": "Settings not saved: the system took too long to respond. Try again.",
       "stage": "operation",
       "retryable": false
     },
     {
       "code": "STARTUP_ADMISSION",
       "message_key": "startup_admission",
-      "ru": "Автоподключение заблокировано текущим состоянием. Автоматического unlock или другого режима нет.",
-      "en": "Autoconnect blocked by current state. No automatic unlock or alternative mode.",
+      "ru": "Не удалось проверить состояние сети. Подключитесь вручную.",
+      "en": "Could not check the network state. Connect manually.",
+      "stage": "operation",
+      "retryable": false
+    },
+    {
+      "code": "STARTUP_NETWORK_LOCKED",
+      "message_key": "startup_network_locked",
+      "ru": "Сеть заблокирована после прошлого сеанса. Разблокируйте сеть или подключитесь вручную.",
+      "en": "The network is blocked after the previous session. Unblock the network or connect manually.",
+      "stage": "operation",
+      "retryable": false
+    },
+    {
+      "code": "STARTUP_SESSION_ACTIVE",
+      "message_key": "startup_session_active",
+      "ru": "Подключение в этот момент уже было установлено.",
+      "en": "A connection was already active at that moment.",
+      "stage": "operation",
+      "retryable": false
+    },
+    {
+      "code": "STARTUP_REVIEW_PENDING",
+      "message_key": "startup_review_pending",
+      "ru": "В этот момент сохранялось обновление подписки. Подключитесь вручную.",
+      "en": "A subscription update was being saved at that moment. Connect manually.",
       "stage": "operation",
       "retryable": false
     },

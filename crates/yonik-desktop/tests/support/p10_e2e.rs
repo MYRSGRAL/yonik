@@ -259,14 +259,28 @@ fn expected(online: bool, metered: bool, saver: bool, visible: bool) -> Subscrip
 fn start(dir: &Directory) -> (Harness, Observations) {
     start_with_hook(dir, |_| {})
 }
+/// Барьер политики проверяется без фонового окна: иначе скрытое окно в
+/// здоровой сети законно начинает загрузку. Фон проверяет `start_background`.
 fn start_with_hook(
     dir: &Directory,
+    hook: impl Fn(&str) + Send + Sync + 'static,
+) -> (Harness, Observations) {
+    start_configured(dir, false, hook)
+}
+/// Фоновые обновления включены, как в продукте (ADR-016).
+fn start_background(dir: &Directory) -> (Harness, Observations) {
+    start_configured(dir, true, |_| {})
+}
+fn start_configured(
+    dir: &Directory,
+    background: bool,
     hook: impl Fn(&str) + Send + Sync + 'static,
 ) -> (Harness, Observations) {
     let (tx, rx) = mpsc::channel();
     let config = dir
         .config()
         .with_system_subscription_policy(true)
+        .with_background_updates(background)
         .with_schedule_observer(move |policy, loaded| {
             let _ = tx.send((policy, loaded));
         });
@@ -466,9 +480,7 @@ fn worker() {
     reopened.close();
     assert!(clients_closed(&runtime, &provider));
     сделать_overdue(&dir);
-    let (mut background, background_obs) = start(&dir);
-    background_obs.wait(expected(true, false, false, false));
-    background.send(json!({"command":"set_subscription_schedule", "interval_seconds":172800, "background":true}));
+    let (mut background, background_obs) = start_background(&dir);
     let mut window = expected(true, false, false, false);
     window.background_window = true;
     background_obs.wait(window); // Применённая policy, schedule loaded, реальный DesktopHost.
@@ -486,17 +498,13 @@ fn worker() {
     held.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
     let mut request = [0; 4096];
     assert!(held.read(&mut request).unwrap() > 0);
-    background.send(json!({"command":"set_subscription_schedule", "interval_seconds":172800, "background":false}));
-    background_obs.wait(expected(true, false, false, false)); // После closing ACK.
+    // Выключателя фона нет: окно закрывает выход, held-соединение закрыто к closed.
+    background.close();
     assert_eq!(
         held.read(&mut request).unwrap(),
         0,
-        "held socket закрыт к ACK"
+        "held socket закрыт к closed"
     );
-    background.close();
-    let saved: serde_json::Value =
-        serde_json::from_slice(&fs::read(dir.0.join("preferences.json")).unwrap()).unwrap();
-    assert_eq!(saved["subscription_interval_seconds"], 172800);
     bounded(&runtime, async {
         let repo = yonik_linux::EncryptedSubscriptionRepository::open(
             dir.0.join("subscriptions.sqlite"),
@@ -512,17 +520,17 @@ fn worker() {
             .remove(0)
             .state
             .unwrap();
-        assert_eq!(state.due_wall.unwrap() - state.recorded_wall, 172800);
+        // Интервал фиксирован (ADR-016): 24 часа.
+        assert_eq!(state.due_wall.unwrap() - state.recorded_wall, 86400);
         service.close().await.unwrap();
     });
     let (mut restart, restart_obs) = start(&dir);
     restart_obs.wait(expected(true, false, false, false));
     restart.close();
     сделать_overdue(&dir);
-    let (mut expiry, expiry_obs) = start(&dir);
-    expiry_obs.wait(expected(true, false, false, false));
+    // Окно открывается сразу при запуске: фон включён всегда (ADR-016).
     let opened = Instant::now();
-    expiry.send(json!({"command":"set_subscription_schedule", "interval_seconds":172800, "background":true}));
+    let (mut expiry, expiry_obs) = start_background(&dir);
     expiry_obs.wait(window);
     let review = serve_review(&listener, &mut expiry, 1);
     expiry_obs.wait_for(expected(true, false, false, false), Duration::from_secs(70)); // Реальное истечение 60 секунд при удержанном review.
@@ -534,9 +542,7 @@ fn worker() {
     expiry.send(json!({"command":"discard_refresh"}));
     expiry.wait(|v| v["pending"].is_null());
     expiry.close();
-    println!(
-        "Фоновое окно: hidden fetch, policy barrier, closing ACK, persisted 48h/restart: GREEN"
-    );
+    println!("Фоновое окно: hidden fetch, policy barrier, закрытие при выходе, 24h/restart: GREEN");
     drop(provider);
     bus.kill().unwrap();
     bus.wait().unwrap();

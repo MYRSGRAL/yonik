@@ -77,7 +77,7 @@ tests = """
          let all = texts(window).join("\\n")
          verify(all.indexOf("secret-native-reason") < 0)
          if (lang === "en") verify(!/[А-Яа-яЁё]/.test(all), all)
-         else verify(all.indexOf("Обновления подписок") >= 0)
+         else verify(all.indexOf("Подключаться автоматически") >= 0)
        }
      }
      let explanation = findChild(window, "routingExplanation")

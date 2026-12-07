@@ -1359,18 +1359,19 @@ fn cancel_refresh_checks_id_retains_busy_until_terminal_and_preserves_sources() 
 }
 
 #[test]
-fn preferences_reopen_applies_language_and_keeps_legacy_fields() {
+fn preferences_reopen_applies_language_and_drops_legacy_fields() {
     let directory = Directory::new();
     let mut first = Harness::new(directory.config());
     first.wait(|v| v["ready"] == true);
     first.send(json!({"command":"set_language","language":"en"}));
     first.wait(|v| v["language"] == "en");
     first.close();
-    // Настройки, сохранённые версией с локальным прокси и Fake DNS (ADR-017):
-    // читаются без блокировки, на подключение не влияют и не стираются.
+    // Настройки версии 3 с локальным прокси и Fake DNS: читаются без
+    // блокировки и на подключение не влияют (ADR-016, ADR-017).
     let preference_path = directory.0.join("preferences.json");
     let mut legacy: Value = serde_json::from_slice(&fs::read(&preference_path).expect("настройки"))
         .expect("legacy JSON");
+    legacy["version"] = json!(3);
     legacy["engine"] = json!("sing-box");
     legacy["port"] = json!(18889);
     legacy["proxy_fetch_dns"] = json!("127.0.0.1:5353");
@@ -1391,13 +1392,14 @@ fn preferences_reopen_applies_language_and_keeps_legacy_fields() {
     for removed in ["system_fake_dns", "port", "proxy_fetch_dns", "probe_custom"] {
         assert!(state.get(removed).is_none(), "{removed}");
     }
-    // Запись другой настройки сохраняет legacy-поля как были.
+    // Первая запись другой настройки сохраняет версию 4 без снятых полей.
     second.send(json!({"command":"set_language","language":"ru"}));
     second.wait(|v| v["language"] == "ru");
     second.close();
     let raw: Value =
         serde_json::from_slice(&fs::read(&preference_path).expect("настройки")).expect("JSON");
     assert_eq!(raw["language"], "ru");
+    assert_eq!(raw["version"], 4);
     for field in [
         "engine",
         "port",
@@ -1407,7 +1409,7 @@ fn preferences_reopen_applies_language_and_keeps_legacy_fields() {
         "system_fake_dns",
         "system_fake_dns_policy_resolver",
     ] {
-        assert_eq!(raw[field], legacy[field], "{field}");
+        assert!(raw.get(field).is_none(), "{field}");
     }
 }
 
@@ -1490,6 +1492,78 @@ fn scheduled_clean_import_requires_review_before_commit_or_discard() {
         let done =
             app.wait(|v| v["pending"].is_null() && v["total"] == if approve { 1 } else { 0 });
         assert!(done["error"].is_null());
+        app.close();
+        server.join().expect("loopback fixture");
+    }
+}
+
+/// Плановое обновление с полным профилем Xray (всегда с отчётом) при окне в
+/// трее: автоматический approve и discard выбор и `can_connect` сохраняют,
+/// исчезнувший профиль снимает выбор с названной причиной.
+#[test]
+fn scheduled_review_in_tray_keeps_selected_profile() {
+    let profile = |remarks: &str, address: &str| {
+        json!([{"remarks":remarks,"outbounds":[{
+            "tag":"proxy", "protocol":"vless", "settings":{"vnext":[{
+                "address":address, "port":443,
+                "users":[{"id":"11111111-1111-4111-8111-111111111111","encryption":"none"}]
+            }]}, "streamSettings":{"network":"tcp","security":"tls",
+                "tlsSettings":{"serverName":address,"enableSessionResumption":false}}
+        }, {"tag":"direct","protocol":"freedom"}]}])
+        .to_string()
+    };
+    let first = profile("JSON-сервер", "example.invalid");
+    for (approve, second, kept) in [
+        (true, first.clone(), true),
+        (false, first.clone(), true),
+        (true, profile("Другой", "other.invalid"), false),
+    ] {
+        let dir = Directory::new();
+        let (url, server) = fixture(vec![first.clone(), second]);
+        let mut seed = Harness::new(dir.config());
+        seed.wait(|v| v["ready"] == true);
+        seed.send(json!({"command":"import_source","name":"JSON","url":url,"local_exception":true,"route":"direct"}));
+        seed.wait(|v| v["pending"]["native_json"] == true && v["busy"] == false);
+        seed.send(json!({"command":"approve_refresh"}));
+        seed.wait(|v| v["total"] == 1 && v["pending"].is_null());
+        seed.close();
+        сделать_overdue(&dir);
+        // Окно свёрнуто в трей: subscription_visibility не отправляется.
+        let mut app = Harness::new(dir.config());
+        let loaded = app.wait(|v| v["ready"] == true && v["total"] == 1);
+        let id = loaded["profiles"][0]["id"].clone();
+        app.send(
+            json!({"command":"select_catalog","kind":"xray","id":id,"page":loaded["catalog_page"]}),
+        );
+        let selected = app.wait(|v| v["selected_profile"] == id && v["can_connect"] == true);
+        assert_eq!(selected["selected_kind"], "xray_servers");
+        app.host
+            .set_subscription_policy(yonik_linux::SubscriptionPolicy {
+                online: true,
+                ..Default::default()
+            })
+            .expect("доверенный тестовый policy provider");
+        let review = app.wait(|v| v["pending"].is_object());
+        assert_eq!(review["selected_profile"], id);
+        assert_eq!(review["source_id"], loaded["source_id"]);
+        app.send(json!({"command": if approve {"approve_refresh"} else {"discard_refresh"}}));
+        let done = app.wait(|v| {
+            v["pending"].is_null()
+                && v["busy"] == false
+                && (v["can_connect"] == true || !v["connect_blocker"].is_null())
+                && v["connect_blocker"]["code"] != "review_required"
+        });
+        assert!(done["error"].is_null(), "{done}");
+        if kept {
+            assert_eq!(done["selected_profile"], id);
+            assert_eq!(done["can_connect"], true);
+        } else {
+            assert!(done["selected_profile"].is_null());
+            assert_eq!(
+                done["connect_blocker"],
+                json!({"code":"profile_removed","target":"servers"})
+            );
+        }
         app.close();
         server.join().expect("loopback fixture");
     }
@@ -1799,30 +1873,47 @@ fn stop_cancels_queued_logs_without_waiting_for_a_page() {
 }
 
 #[test]
-fn настройки_расписания_сохраняются_и_отклоняют_короткий_интервал() {
+fn расписание_подписок_без_настроек_и_снятых_команд() {
+    // Интервал 24 ч и фоновые обновления фиксированы (ADR-016): команд,
+    // полей снимка и полей preferences для них нет.
     let dir = Directory::new();
     let mut app = Harness::new(dir.config());
-    app.wait(|v| v["ready"] == true);
-    app.send(
-        json!({"command":"set_subscription_schedule", "interval_seconds":86399, "background":true}),
-    );
-    let rejected = app.wait(|v| v["connection_error"] == "invalid_input");
-    assert_eq!(rejected["subscription_interval_seconds"], 86400);
-    assert_eq!(rejected["subscription_background"], false);
-    app.send(json!({"command":"set_subscription_schedule", "interval_seconds":172800, "background":true}));
-    app.wait(|v| {
-        v["subscription_interval_seconds"] == 172800 && v["subscription_background"] == true
-    });
+    let ready = app.wait(|v| v["ready"] == true);
+    for removed in ["subscription_interval_seconds", "subscription_background"] {
+        assert!(ready.get(removed).is_none(), "{removed}");
+    }
+    assert!(ready["startup"].get("target").is_none());
+    assert_eq!(ready["startup"]["has_target"], false);
+    for removed in [
+        json!({"command":"set_subscription_schedule", "interval_seconds":172800, "background":true}),
+        json!({"command":"autoconnect_target_set", "request_id":"1", "expected_revision":"0"}),
+    ] {
+        assert!(
+            app.host.dispatch(&removed.to_string()).is_err(),
+            "{removed}"
+        );
+    }
+    app.send(json!({"command":"set_language", "language":"en"}));
+    app.wait(|v| v["language"] == "en");
     app.close();
-    let mut reopened = Harness::new(dir.config());
-    let state = reopened.wait(|v| v["ready"] == true);
-    assert_eq!(state["subscription_interval_seconds"], 172800);
-    assert_eq!(state["subscription_background"], true);
-    reopened.close();
+    let stored: Value =
+        serde_json::from_slice(&fs::read(dir.0.join("preferences.json")).expect("настройки"))
+            .expect("JSON");
+    assert_eq!(stored["version"], 4);
+    for removed in [
+        "subscription_interval_seconds",
+        "subscription_background",
+        "engine",
+        "port",
+        "probe_url",
+        "probe_status",
+    ] {
+        assert!(stored.get(removed).is_none(), "{removed}");
+    }
 }
 
 #[test]
-fn ручной_fetch_резервирует_настроенный_интервал_до_запроса() {
+fn ручной_fetch_резервирует_интервал_24_часа_до_запроса() {
     let dir = Directory::new();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/held", listener.local_addr().unwrap());
@@ -1839,8 +1930,6 @@ fn ручной_fetch_резервирует_настроенный_интерв
     });
     let mut app = Harness::new(dir.config());
     app.wait(|v| v["ready"] == true);
-    app.send(json!({"command":"set_subscription_schedule", "interval_seconds":172800, "background":false}));
-    app.wait(|v| v["subscription_interval_seconds"] == 172800);
     app.send(json!({"command":"add_source", "name":"Ручной", "url":url, "local_exception":true, "route":"direct"}));
     let id = app.wait(|v| v["source_id"].is_i64())["source_id"]
         .as_i64()
@@ -1868,7 +1957,8 @@ fn ручной_fetch_резервирует_настроенный_интерв
                 .unwrap()
                 .state
                 .unwrap();
-            assert_eq!(state.due_wall.unwrap() - state.recorded_wall, 172800);
+            // Интервал фиксирован (ADR-016): 24 часа.
+            assert_eq!(state.due_wall.unwrap() - state.recorded_wall, 86400);
             service.close().await.unwrap();
         });
 }
@@ -2073,13 +2163,6 @@ fn local_text_partial_approval_reopen_and_network_controls_fail_closed() {
     assert_eq!(saved["source_local"], true);
     app.send(json!({"command":"rename_source", "id":id, "name":"Локальный переименован"}));
     app.wait(|v| v["source_name"] == "Локальный переименован" && v["source_local"] == true);
-    app.send(json!({"command":"set_subscription_schedule", "interval_seconds":172800, "background":true}));
-    let denied = app.wait(|v| v["error"] == "invalid_input");
-    assert_eq!(
-        denied["subscription_interval_seconds"],
-        saved["subscription_interval_seconds"]
-    );
-    assert_eq!(denied["revision"], saved["revision"]);
     app.send(json!({"command":"refresh"}));
     let rejected = app.wait(|v| v["error"] == "invalid_input");
     assert_eq!(rejected["revision"], saved["revision"]);

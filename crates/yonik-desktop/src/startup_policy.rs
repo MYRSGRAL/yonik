@@ -2,41 +2,99 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Ядро цели версий настроек 1–3: читается, не записывается и на подключение
+/// не влияет (ядро desktop — всегда Xray, ADR-016).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Engine {
     Xray,
     SingBox,
 }
+/// Режим цели версий настроек 1–3. Цель локального прокси при чтении
+/// сбрасывается: она не переводится молча в системный TUN (ADR-011).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
     Local,
     System,
 }
+/// Вид профиля цели: сервер подписки или полный профиль Xray. Идентификаторы
+/// двух видов независимы, поэтому вид входит в идентичность цели.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileKind {
+    #[default]
+    Server,
+    FullProfile,
+}
 
-/// Только метаданные явно подтверждённого target в том же repository.
-/// Совпадение полей не доказывает identity repository и не заменяет resolve.
+/// Цель автоподключения — последний успешно подключённый профиль (ADR-016).
+/// Идентичность устойчива к обновлению подписки: repository сохраняет `id`
+/// профиля, пока сервер с тем же отпечатком остаётся в источнике, и удаляет
+/// его вместе с сервером. Совпадение полей не доказывает identity repository
+/// и не заменяет resolve.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Target {
     pub source_id: i64,
     pub profile_id: i64,
-    pub source_generation: i64,
-    pub snapshot_generation: i64,
-    pub snapshot_revision: i64,
-    pub routing_revision: i64,
-    pub engine: Engine,
-    pub mode: Mode,
+    #[serde(default)]
+    pub kind: ProfileKind,
+    // Поля цели версий 1–3 привязывали её к ревизиям снимка и маршрутизации,
+    // поэтому цель ломалась после любого обновления. Читаются, не записываются.
+    #[serde(default, skip_serializing)]
+    source_generation: Option<i64>,
+    #[serde(default, skip_serializing)]
+    snapshot_generation: Option<i64>,
+    #[serde(default, skip_serializing)]
+    snapshot_revision: Option<i64>,
+    #[serde(default, skip_serializing)]
+    routing_revision: Option<i64>,
+    #[serde(default, skip_serializing)]
+    engine: Option<Engine>,
+    #[serde(default, skip_serializing)]
+    mode: Option<Mode>,
 }
 impl Target {
+    pub fn new(source_id: i64, profile_id: i64, kind: ProfileKind) -> Self {
+        Self {
+            source_id,
+            profile_id,
+            kind,
+            source_generation: None,
+            snapshot_generation: None,
+            snapshot_revision: None,
+            routing_revision: None,
+            engine: None,
+            mode: None,
+        }
+    }
     pub fn valid(&self) -> bool {
         self.source_id > 0
             && self.profile_id > 0
-            && self.source_generation >= 0
-            && self.snapshot_generation >= 0
-            && self.snapshot_revision >= 0
-            && self.routing_revision >= 0
+            && [
+                self.source_generation,
+                self.snapshot_generation,
+                self.snapshot_revision,
+                self.routing_revision,
+            ]
+            .into_iter()
+            .flatten()
+            .all(|value| value >= 0)
+    }
+    /// Цель в формате v4: без полей прежних версий.
+    pub fn current(&self) -> bool {
+        *self == Self::new(self.source_id, self.profile_id, self.kind)
+    }
+    /// Цель прежнего локального прокси.
+    pub fn local(&self) -> bool {
+        self.mode == Some(Mode::Local)
+    }
+    /// Перенос цели версий 1–3: остаётся только устойчивая идентичность.
+    /// Цель локального прокси сбрасывается: новую запишет следующее успешное
+    /// подключение через TUN.
+    pub fn migrated(self) -> Option<Self> {
+        (!self.local()).then(|| Self::new(self.source_id, self.profile_id, self.kind))
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,7 +168,7 @@ impl Planner {
         }
         match (&input.target, &input.resolved) {
             // Цель локального прокси (до ADR-011) не переводится молча в TUN.
-            (Some(target), _) if target.mode == Mode::Local => Decision::Blocked(Reason::Binding),
+            (Some(target), _) if target.local() => Decision::Blocked(Reason::Binding),
             (Some(target), Some(resolved)) if target.valid() && target == resolved => {
                 Decision::Connect(target.clone())
             }
@@ -121,19 +179,10 @@ impl Planner {
 
 #[cfg(test)]
 mod tests {
-    use super::{Admission, Custody, Decision, Engine, Input, Mode, Planner, Reason, Target};
+    use super::{Admission, Custody, Decision, Input, Planner, ProfileKind, Reason, Target};
 
     fn target() -> Target {
-        Target {
-            source_id: 1,
-            profile_id: 2,
-            source_generation: 3,
-            snapshot_generation: 4,
-            snapshot_revision: 5,
-            routing_revision: 6,
-            engine: Engine::Xray,
-            mode: Mode::System,
-        }
+        Target::new(1, 2, ProfileKind::Server)
     }
     fn input() -> Input {
         Input {
@@ -145,6 +194,15 @@ mod tests {
             generation: 7,
             current_generation: 7,
         }
+    }
+    /// Цель версии 3 в том виде, в каком её записывала прежняя сборка.
+    fn v3(mode: &str, engine: &str) -> Target {
+        serde_json::from_value(serde_json::json!({
+            "source_id": 1, "profile_id": 2, "source_generation": 3,
+            "snapshot_generation": 4, "snapshot_revision": 5, "routing_revision": 6,
+            "engine": engine, "mode": mode
+        }))
+        .expect("цель v3")
     }
     #[test]
     fn попытка_одна_stop_на_весь_host() {
@@ -162,9 +220,21 @@ mod tests {
         );
     }
     #[test]
-    fn цель_local_блокируется_без_перевода_в_tun() {
-        let mut local = target();
-        local.mode = Mode::Local;
+    fn цель_v3_переносится_по_идентичности_а_local_сбрасывается() {
+        // Ревизии, ядро и режим прежней цели отбрасываются: остаётся сервер.
+        for engine in ["xray", "sing_box"] {
+            let migrated = v3("system", engine).migrated().expect("цель TUN");
+            assert_eq!(migrated, target());
+            assert!(migrated.current());
+            assert_eq!(
+                serde_json::to_value(&migrated).expect("JSON"),
+                serde_json::json!({"source_id": 1, "profile_id": 2, "kind": "server"})
+            );
+        }
+        let local = v3("local", "xray");
+        assert!(local.valid() && !local.current() && local.local());
+        assert_eq!(local.clone().migrated(), None);
+        // Несмигрированная цель локального прокси не подключается и через TUN.
         for resolved in [Some(local.clone()), Some(target()), None] {
             let mut i = input();
             i.target = Some(local.clone());
@@ -174,12 +244,31 @@ mod tests {
             // Отказ окончателен: повтор с исправленной целью уже не подключает.
             assert_eq!(p.decide(&input()), Decision::Noop);
         }
-        // Старый формат цели с `mode: local` по-прежнему читается.
-        let stored = serde_json::to_string(&local).expect("цель");
-        assert!(stored.contains(r#""mode":"local""#));
+        let mut raw = serde_json::json!({
+            "source_id": 1, "profile_id": 2, "source_generation": -1,
+            "snapshot_generation": 4, "snapshot_revision": 5, "routing_revision": 6,
+            "engine": "xray", "mode": "system"
+        });
+        assert!(
+            !serde_json::from_value::<Target>(raw.clone())
+                .expect("форма")
+                .valid()
+        );
+        raw["unknown"] = true.into();
+        assert!(serde_json::from_value::<Target>(raw).is_err());
+    }
+    #[test]
+    fn вид_профиля_входит_в_идентичность() {
+        let full = Target::new(1, 2, ProfileKind::FullProfile);
         assert_eq!(
-            serde_json::from_str::<Target>(&stored).expect("старая цель"),
-            local
+            serde_json::to_value(&full).expect("JSON")["kind"],
+            "full_profile"
+        );
+        let mut i = input();
+        i.resolved = Some(full);
+        assert_eq!(
+            Planner::default().decide(&i),
+            Decision::Blocked(Reason::Binding)
         );
     }
     #[test]
@@ -190,7 +279,7 @@ mod tests {
         assert_eq!(p.decide(&i), Decision::Noop);
         assert_eq!(p.decide(&input()), Decision::Noop);
         i = input();
-        i.target.as_mut().expect("target").source_id = 0;
+        i.target = Some(Target::new(0, 2, ProfileKind::Server));
         i.resolved = i.target.clone();
         assert_eq!(
             Planner::default().decide(&i),
@@ -236,19 +325,13 @@ mod tests {
             Planner::default().decide(&i),
             Decision::Blocked(Reason::Binding)
         );
-        for n in 0..8 {
+        for resolved in [
+            Target::new(2, 2, ProfileKind::Server),
+            Target::new(1, 3, ProfileKind::Server),
+            Target::new(1, 2, ProfileKind::FullProfile),
+        ] {
             let mut i = input();
-            let t = i.resolved.as_mut().expect("target");
-            match n {
-                0 => t.source_id += 1,
-                1 => t.profile_id += 1,
-                2 => t.source_generation += 1,
-                3 => t.snapshot_generation += 1,
-                4 => t.snapshot_revision += 1,
-                5 => t.routing_revision += 1,
-                6 => t.engine = Engine::SingBox,
-                _ => t.mode = Mode::Local,
-            }
+            i.resolved = Some(resolved);
             assert_eq!(
                 Planner::default().decide(&i),
                 Decision::Blocked(Reason::Binding)
