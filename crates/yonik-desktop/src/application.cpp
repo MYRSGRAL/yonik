@@ -67,8 +67,11 @@ TrayState trayState(const QJsonObject& snapshot, bool english)
     if (status == QStringLiteral("TunnelStarting"))
         return {"connected", TrayIcon::Connected,
             english ? QStringLiteral("Connected") : QStringLiteral("Подключено")};
-    // Блокировка kill switch после Stop или найденные старые правила: сеть
-    // закрыта, и это нельзя показывать ни подключением, ни отключением.
+    // Блокировка kill switch без сессии (обрыв, сбой Unlock, прошлый запуск):
+    // сеть закрыта, это не подключение и не отключение (ADR-018).
+    if (!snapshot.value(QStringLiteral("network_lock")).toString().isEmpty())
+        return {"attention", TrayIcon::Attention,
+            english ? QStringLiteral("Network blocked") : QStringLiteral("Сеть заблокирована")};
     if (status == QStringLiteral("RecoveryRequired"))
         return {"attention", TrayIcon::Attention,
             english ? QStringLiteral("Network recovery required") : QStringLiteral("Требуется восстановление сети")};
@@ -370,11 +373,17 @@ int run_application(const QString& dataDir, bool smokeTest, const QString& scree
         bridge->dispatch(QStringLiteral("{\"command\":\"connect\"}"));
     });
     QObject::connect(stopAction, &QAction::triggered, bridge, [bridge] {
-        bridge->dispatch(QStringLiteral("{\"command\":\"stop\"}"));
+        // «Отключить» = Stop, затем Unlock в backend; без сессии то же действие
+        // снимает оставшуюся блокировку сети (ADR-018).
+        const auto snapshot = QJsonDocument::fromJson(bridge->getSnapshot_json().toUtf8()).object();
+        bridge->dispatch(snapshot.value(QStringLiteral("can_stop")).toBool()
+                ? QStringLiteral("{\"command\":\"stop\"}")
+                : QStringLiteral("{\"command\":\"system_unlock\"}"));
     });
     connectAction->setEnabled(false);
     stopAction->setEnabled(false);
     bool cleanupConfirmed = false;
+    bool unlockFailureShown = false;
     const auto advanceSmokeStep = [&, bridge, window] {
         if (!smokeTest || stepIndex >= steps.size() || smokeFailed || stepDispatchPending) return;
         const auto snapshot = QJsonDocument::fromJson(bridge->getSnapshot_json().toUtf8()).object();
@@ -444,13 +453,23 @@ int run_application(const QString& dataDir, bool smokeTest, const QString& scree
         [&, bridge, window, smokeTest, screenshot] {
             const auto snapshot = QJsonDocument::fromJson(bridge->getSnapshot_json().toUtf8()).object();
             connectAction->setEnabled(snapshot.value(QStringLiteral("can_connect")).toBool());
-            stopAction->setEnabled(snapshot.value(QStringLiteral("can_stop")).toBool());
+            const bool networkLocked = !snapshot.value(QStringLiteral("network_lock")).toString().isEmpty();
+            stopAction->setEnabled(snapshot.value(QStringLiteral("can_stop")).toBool()
+                || (networkLocked && !snapshot.value(QStringLiteral("system_busy")).toBool()));
             updateTrayLabels();
             // После неудачного выхода диагностика должна быть доступна даже из трея.
             if (snapshot.value(QStringLiteral("error")).toString() == QStringLiteral("cleanup_failed")
                 && !snapshot.value(QStringLiteral("closed")).toBool()) {
                 showAction->trigger();
             }
+            // Явное отключение или выход не скрывают оставшуюся блокировку:
+            // окно с карточкой «Сеть заблокирована» показывается один раз на сбой.
+            const bool unlockFailed = snapshot.value(QStringLiteral("network_lock")).toString()
+                == QStringLiteral("network_unlock_failed");
+            if (unlockFailed && !unlockFailureShown && !snapshot.value(QStringLiteral("closed")).toBool()) {
+                showAction->trigger();
+            }
+            unlockFailureShown = unlockFailed;
             const auto startupState = snapshot.value(QStringLiteral("startup")).toObject();
             if (startupState.value(QStringLiteral("attempt")).toString() == QStringLiteral("blocked")
                 || !startupState.value(QStringLiteral("error")).toString().isEmpty()

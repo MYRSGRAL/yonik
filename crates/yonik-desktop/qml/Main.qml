@@ -363,6 +363,13 @@ ApplicationWindow {
         const pair = values[status]
         return pair ? tr(pair[0], pair[1]) : tr("Состояние недоступно", "State unavailable")
     }
+    // Главный экран говорит языком пользователя: блокировка без сессии —
+    // «Сеть заблокирована», а отсутствие правил helper — «Отключено» (ADR-018).
+    function mainStatusText() {
+        if (!state.ready) return tr("Инициализация…", "Initializing…")
+        if (state.network_lock) return tr("Сеть заблокирована", "Network blocked")
+        return statusText(state.status === "NoManagedPolicy" ? "Disconnected" : state.status)
+    }
     function tcpStatusText(status) {
         const values = {
             reachable: ["TCP доступен", "TCP reachable"],
@@ -493,7 +500,10 @@ ApplicationWindow {
             check_failed: ["Прокси работает, но доступность интернета не подтверждена.", "The proxy is running, but internet access is unconfirmed."],
             tcp_failed: ["Не удалось выполнить TCP-проверку. Повторите попытку.", "Could not complete the TCP check. Try again."],
             cancelled: ["Операция отменена.", "Operation cancelled."],
-            cleanup_failed: ["Не удалось завершить отключение. Повторите остановку перед выходом.", "Cleanup failed. Retry stopping before quitting."]
+            cleanup_failed: ["Не удалось завершить отключение. Повторите остановку перед выходом.", "Cleanup failed. Retry stopping before quitting."],
+            network_locked: ["Сеть заблокирована после прошлого подключения, чтобы трафик не ушёл мимо VPN. Подключитесь или разблокируйте сеть.", "The network is blocked after the previous connection so that traffic does not bypass the VPN. Connect or unblock the network."],
+            network_lock_connection_lost: ["Подключение прервалось. Сеть заблокирована, чтобы трафик не ушёл мимо VPN. Подключитесь снова или разблокируйте сеть.", "The connection was interrupted. The network is blocked so that traffic does not bypass the VPN. Connect again or unblock the network."],
+            network_unlock_failed: ["Не удалось снять блокировку сети: интернет недоступен. Повторите «Разблокировать сеть» или подключитесь.", "Could not remove the network block: the internet is unavailable. Retry “Unblock network” or connect."]
         }
         const startupMessages = {
             preferences_conflict: ["Настройки изменены другим writer. Показаны актуальные значения; проверьте их и повторите действие явно.", "Settings changed by another writer. Current values are shown; review them and explicitly retry."],
@@ -891,16 +901,25 @@ ApplicationWindow {
                         Layout.alignment: Qt.AlignHCenter; Layout.maximumWidth: homeScroll.availableWidth; Layout.topMargin: window.height < 720 ? 20 : 26; spacing: 9
                         Rectangle {
                             implicitWidth: 7; implicitHeight: 7; radius: 4
-                            color: window.state.status === "RecoveryRequired" ? window.warning : window.accent
+                            color: window.state.status === "RecoveryRequired" || !!window.state.network_lock ? window.warning : window.accent
                         }
                         PlainLabel {
                             objectName: "mainStatusLabel"
                             Layout.fillWidth: true; horizontalAlignment: Text.AlignHCenter
                             font.pixelSize: 22; font.weight: Font.Medium
-                            text: !window.state.ready ? window.tr("Инициализация…", "Initializing…") : window.statusText(window.state.status)
-                            color: window.state.status === "RecoveryRequired" ? window.warning : window.ink
+                            text: window.mainStatusText()
+                            color: window.state.status === "RecoveryRequired" || !!window.state.network_lock ? window.warning : window.ink
                             Accessible.role: Accessible.StaticText
                         }
+                    }
+                    SmallLabel {
+                        objectName: "mainNetworkLockLabel"
+                        visible: window.state.ready && !!window.state.network_lock
+                        maximumLineCount: 4; elide: Text.ElideRight
+                        Layout.fillWidth: true; Layout.topMargin: visible ? (window.height < 720 ? 8 : 10) : 0
+                        horizontalAlignment: Text.AlignHCenter
+                        color: window.warning
+                        text: window.state.network_lock ? window.errorText(window.state.network_lock) : ""
                     }
                     SmallLabel {
                         objectName: "mainErrorLabel"
@@ -923,6 +942,17 @@ ApplicationWindow {
                         visible: window.state.ready && !window.state.can_stop && !!window.state.selected_name && window.selectionConfirmed && !!blocker && !!blocker.target
                         text: window.blockerActionText(blocker ? blocker.target : "")
                         onClicked: window.openBlockerTarget(blocker)
+                    }
+                    ActionButton {
+                        // «Подключить» остаётся на основной кнопке: блокировка Connect не запрещает.
+                        objectName: "mainUnlockButton"
+                        Layout.alignment: Qt.AlignHCenter
+                        Layout.maximumWidth: homeScroll.availableWidth
+                        Layout.topMargin: visible ? 10 : 0
+                        visible: window.state.ready && !window.state.closed && !!window.state.network_lock
+                        enabled: !window.state.system_busy
+                        text: window.tr("Разблокировать сеть", "Unblock network")
+                        onClicked: window.send({command: "system_unlock"})
                     }
                     SmallLabel {
                         objectName: "selectedNextServerLabel"
@@ -1514,7 +1544,7 @@ ApplicationWindow {
                         text: window.statusText(window.state.system_state || "Unknown")
                     }
                     ActionButton { objectName: "systemStateButton"; enabled: !window.state.system_busy; text: window.tr("Проверить состояние", "Check state"); onClicked: window.send({command: "system_state"}) }
-                    ActionButton { objectName: "systemUnlockButton"; enabled: !!window.state.can_unlock && !window.state.system_busy && !window.state.can_stop; visible: !!window.state.can_unlock; Layout.fillWidth: true; text: window.tr("Снять блокировку сети", "Unlock network protection"); onClicked: window.send({command: "system_unlock"}) }
+                    ActionButton { objectName: "systemUnlockButton"; enabled: !!window.state.can_unlock && !window.state.system_busy && !window.state.can_stop; visible: !!window.state.can_unlock; Layout.fillWidth: true; text: window.tr("Разблокировать сеть", "Unblock network"); onClicked: window.send({command: "system_unlock"}) }
                 }
                 PlainLabel { Layout.fillWidth: true; visible: !!window.connectionError; color: window.warning; text: window.connectionError ? window.errorText(window.connectionError) : "" }
             }
