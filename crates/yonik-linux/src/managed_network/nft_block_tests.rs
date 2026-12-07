@@ -1117,6 +1117,77 @@ fn public_direct_renders_as_text_and_matches_normalized_listing() {
     assert_eq!(check(&kernel, &table, &policy), Ok(()));
 }
 
+/// Исключение LAN выпускает только on-link трафик: следующий узел обязан лежать
+/// в том же префиксе, иначе устаревшее исключение после смены сети на том же
+/// линке отдало бы старую LAN чужому шлюзу мимо TUN.
+#[test]
+fn lan_exception_requires_on_link_nexthop_in_text_and_listing() {
+    let prefix = |address: &str, length| IpPrefix::new(address.parse().unwrap(), length).unwrap();
+    // Без TUN: охрану DNS вида `meta oif != TUN` текстовый рендер не принимает.
+    let policy = PublicBlockPolicy::new(
+        1,
+        None,
+        vec![],
+        vec![
+            LanException::new(prefix("192.168.1.0", 24), 7).unwrap(),
+            LanException::new(prefix("fd00:1::", 64), 7).unwrap(),
+            LanException::new(prefix("224.0.0.251", 32), 7).unwrap(),
+            LanException::new(prefix("ff02::fb", 128), 7).unwrap(),
+        ],
+        vec![],
+        vec![],
+    )
+    .unwrap();
+    let table = block_table(owner(), 2, 5, &policy);
+    assert_eq!(check(&listing(&table, &policy), &table, &policy), Ok(()));
+    let script =
+        String::from_utf8(text::render(&policy.commands(&table.name), None).unwrap()).unwrap();
+    for line in [
+        "meta nfproto ipv4 ip daddr 192.168.1.0/24 rt ip nexthop 192.168.1.0/24 meta oif 7 accept",
+        "meta nfproto ipv6 ip6 daddr fd00:1::/64 rt ip6 nexthop fd00:1::/64 meta oif 7 accept",
+        "meta nfproto ipv4 ip daddr 224.0.0.251/32 rt ip nexthop 224.0.0.251/32 meta oif 7 accept",
+        "meta nfproto ipv6 ip6 daddr ff02::fb/128 rt ip6 nexthop ff02::fb/128 meta oif 7 accept",
+    ] {
+        assert!(script.contains(line), "{line}\n{script}");
+    }
+    // Форма `nft -j list` (проверено на nft 1.0.9): без nfproto, oif именем,
+    // полная длина префикса — одиночным адресом.
+    let mut kernel = listing(&table, &policy);
+    for item in kernel["nftables"].as_array_mut().unwrap() {
+        let Some(expr) = item.pointer_mut("/rule/expr").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        if !expr
+            .iter()
+            .any(|entry| entry.pointer("/match/left/rt").is_some())
+        {
+            continue;
+        }
+        expr.retain(|entry| entry.pointer("/match/left/meta/key") != Some(&json!("nfproto")));
+        for entry in expr.iter_mut() {
+            if entry.pointer("/match/left/meta/key") == Some(&json!("oif")) {
+                entry["match"]["right"] = json!("test-dhcp");
+            }
+            if let Some(full) = entry
+                .pointer("/match/right/prefix")
+                .filter(|prefix| matches!(prefix["len"].as_u64(), Some(32 | 128)))
+                .map(|prefix| prefix["addr"].clone())
+            {
+                entry["match"]["right"] = full;
+            }
+        }
+    }
+    assert_eq!(check(&kernel, &table, &policy), Ok(()));
+    // Исключение без привязки к next hop (прежняя форма) не принимается.
+    let mut stale = listing(&table, &policy);
+    for item in stale["nftables"].as_array_mut().unwrap() {
+        if let Some(expr) = item.pointer_mut("/rule/expr").and_then(Value::as_array_mut) {
+            expr.retain(|entry| entry.pointer("/match/left/rt").is_none());
+        }
+    }
+    assert!(check(&stale, &table, &policy).is_err());
+}
+
 /// Публичный Direct: worker выходит к публичным адресам только через шлюз
 /// маршрута по умолчанию; не публичные назначения, connected-сети, другой
 /// шлюз, DNS/DoT, чужой uid или метка сбрасываются.

@@ -3,7 +3,7 @@
 use super::{
     ARPHRD_ETHER, Backend, GuardArtifact, IFF_LOOPBACK, IFF_UP, IpPrefix, Journal, Ownership,
     PreparedContext, ProtectionState, PublicBlockPolicy, PublicPolicyRecovery, ServiceError,
-    compile_protection, stale, unavailable,
+    compile_protection, physical_links, stale, unavailable,
 };
 use crate::helper::session_supervisor::SessionSupervisor;
 use crate::helper::{
@@ -12,7 +12,8 @@ use crate::helper::{
     service::{SystemProfileRequest, UnsupportedReason},
     session_fake_dns::{self, ActiveFakeDns, PreparedFakeDns, PublicationHorizon},
     session_network::{
-        ExternalTopologyCheck, FIRST_RESOLVER_RULE, FIRST_THROW_ROUTE, LAST_RESOLVER_RULE,
+        ExternalTopologyCheck, FIRST_LAN_DNS_ROUTE, FIRST_LAN_DNS_RULE, FIRST_RESOLVER_RULE,
+        FIRST_THROW_ROUTE, LAST_LAN_DNS_ROUTE, LAST_LAN_DNS_RULE, LAST_RESOLVER_RULE,
         LAST_THROW_ROUTE,
     },
 };
@@ -22,8 +23,8 @@ use crate::{
     managed_network::{
         PublicPolicyPhase, QuarantineIntent, Resource, Scope,
         firewall::{
-            BoundDirect, DirectExit, MAX_BOUND_DIRECT, PrivateRoute, PublicDirect, ResolverTls,
-            prefixes_overlap,
+            BoundDirect, BoundTransport, DirectExit, LanException, MAX_BOUND_DIRECT, PolicyError,
+            PrivateRoute, PublicDirect, ResolverTls, prefixes_overlap,
         },
         tun::TunExecutor,
     },
@@ -41,11 +42,14 @@ pub(in crate::helper) mod native_owner;
 mod session_bootstrap;
 #[path = "session_dhcp.rs"]
 mod session_dhcp;
+#[path = "session_exclusions.rs"]
+mod session_exclusions;
 #[path = "session_journal.rs"]
 mod session_journal;
 #[path = "session_link_dns.rs"]
 mod session_link_dns;
 use session_bootstrap::BootstrapAddress;
+use session_exclusions::LocalExclusionPlan;
 use session_link_dns::TunnelLinkDns;
 use sha2::Digest;
 use std::{
@@ -423,6 +427,8 @@ pub(super) struct SessionArtifact {
     /// Хост с systemd-resolved: Apply публикует DNS на TUN-линке
     /// (`session_link_dns`), иначе запросы resolved минуют перехват.
     tunnel_link_dns: bool,
+    /// Исключения LAN и других VPN; throw и правила DNS уже в `plan`.
+    exclusions: LocalExclusionPlan,
 }
 
 struct ResolvedTlsEgress {
@@ -601,17 +607,9 @@ impl SessionArtifact {
             {
                 return Err(stale());
             }
-            let protocol = match captured.protocol {
-                crate::TransportProtocol::Tcp => {
-                    crate::managed_network::firewall::TransportProtocol::Tcp
-                }
-                crate::TransportProtocol::Udp => {
-                    crate::managed_network::firewall::TransportProtocol::Udp
-                }
-            };
-            let bound = crate::managed_network::firewall::BoundTransport::new(
+            let bound = BoundTransport::new(
                 captured.endpoint,
-                protocol,
+                firewall_protocol(captured.protocol),
                 captured.port,
                 index,
                 self.route_uid(captured),
@@ -1133,6 +1131,56 @@ impl ProfileRoutes {
         result
     }
 }
+/// Политика блокировки сессии до надстроек Fake DNS: единая для Apply и
+/// пробной сборки в Prepare.
+#[allow(clippy::too_many_arguments)]
+fn session_block_policy(
+    loopback: u32,
+    tun: u32,
+    controls: Vec<u32>,
+    private_routes: Vec<PrivateRoute>,
+    lan: Vec<LanException>,
+    transports: Vec<BoundTransport>,
+    dns: Vec<BoundTransport>,
+    direct_egress: &DirectEgress,
+) -> Result<PublicBlockPolicy, PolicyError> {
+    PublicBlockPolicy::new(loopback, Some(tun), private_routes, lan, transports, dns)
+        .and_then(|policy| policy.with_link_control(controls))
+        .and_then(|policy| match direct_egress {
+            DirectEgress::Bound(entries) => policy.with_bound_direct(entries.clone()),
+            DirectEgress::Public(public) => policy.with_public_direct(Some(public.clone())),
+        })
+}
+
+/// Ошибка сборки политики с исключениями — свойство сети, а не сбой helper.
+fn exclusion_refusal(error: PolicyError) -> ServiceError {
+    match error {
+        PolicyError::Limit => ServiceError::Refused(UnsupportedReason::LocalExclusionLimit),
+        PolicyError::PrivateTransport | PolicyError::ConflictingPrivateRoute => {
+            ServiceError::Refused(UnsupportedReason::LocalExclusionOverlap)
+        }
+        other => unavailable(other),
+    }
+}
+
+fn baseline_loopback(baseline: &LinuxTopology) -> Result<u32, ServiceError> {
+    Ok(baseline
+        .links
+        .iter()
+        .find(|link| link.flags & IFF_LOOPBACK != 0)
+        .ok_or(ServiceError::Unavailable)?
+        .index)
+}
+
+fn firewall_protocol(
+    protocol: crate::TransportProtocol,
+) -> crate::managed_network::firewall::TransportProtocol {
+    match protocol {
+        crate::TransportProtocol::Tcp => crate::managed_network::firewall::TransportProtocol::Tcp,
+        crate::TransportProtocol::Udp => crate::managed_network::firewall::TransportProtocol::Udp,
+    }
+}
+
 /// Системный UID читается из фиксированного локального файла. NSS, shell и
 /// произвольные программы здесь не участвуют; неоднозначная запись запрещена.
 fn worker_uid() -> Result<u32, ServiceError> {
@@ -2006,6 +2054,7 @@ impl Backend {
             resolver_tls: None,
             bootstrap: None,
             tunnel_link_dns: false,
+            exclusions: LocalExclusionPlan::default(),
         };
         artifact.revalidate_routes(cancel, None).await?;
         let mut nonce = [0; 32];
@@ -2161,6 +2210,7 @@ impl Backend {
             fake_dns_policy_resolver: None,
             engine: intent.engine,
             kill_switch: intent.requirements.kill_switch,
+            exclusions: crate::helper::LocalExclusions::default(),
             peer: request.peer,
         };
         self.prepare_profile_inner(uid, profile, Some(bundle), cancel)
@@ -2216,6 +2266,13 @@ impl Backend {
         let attribution_required = policy
             .as_ref()
             .is_some_and(|policy| policy.requires_attribution());
+        // Исключения из захвата есть только в основном пути без Fake DNS:
+        // Fake DNS и атрибуция держат собственные гарантии для приватных сетей.
+        if !request.exclusions.is_empty()
+            && (request.fake_dns_domains.is_some() || attribution_required || bundle.is_some())
+        {
+            return Err(ServiceError::Refused(UnsupportedReason::Policy));
+        }
         let direct_egress_supported =
             request.fake_dns_domains.is_some() || (!attribution_required && bundle.is_none());
         // Без прямого выхода worker Direct по имени был бы молча сброшен nft.
@@ -2415,6 +2472,29 @@ impl Backend {
             cancel.check().map_err(|_| ServiceError::Cancelled)?;
         }
         let (endpoint, route, route_capture) = selected.ok_or(selection.refusal())?;
+        let exclusions = if request.exclusions.is_empty() {
+            LocalExclusionPlan::default()
+        } else {
+            let mut networks: Vec<_> = plan.tun_prefixes().collect();
+            networks.extend(session_fake_dns::POOLS.iter().copied());
+            let mut endpoints = vec![endpoint];
+            endpoints.extend(bootstrap.iter().flat_map(BootstrapAddress::resolver_peers));
+            LocalExclusionPlan::compute(
+                &baseline,
+                request.exclusions,
+                &session_exclusions::Reserved {
+                    networks: &networks,
+                    endpoints: &endpoints,
+                },
+            )?
+        };
+        let plan = if exclusions.is_empty() {
+            plan
+        } else {
+            plan.with_throw_routes(&exclusions.throw_prefixes())
+                .and_then(|plan| plan.with_lan_dns(&baseline, &exclusions.lan_dns_prefixes()))
+                .map_err(unavailable)?
+        };
         // Порт probe занят на время сборки и освобождается до проверки worker.
         let probe = policy
             .as_ref()
@@ -2507,6 +2587,43 @@ impl Backend {
                     capture,
                 });
             }
+        }
+        if !exclusions.is_empty() {
+            // Пробная сборка политики сессии: лимит nft и пересечения видны
+            // здесь как отказ с причиной, а не как сбой Apply.
+            let transports = routes
+                .iter()
+                .map(|captured| {
+                    let index = checked_route(&captured.route, owner, plan.routing_table())?;
+                    BoundTransport::new(
+                        captured.endpoint,
+                        firewall_protocol(captured.protocol),
+                        captured.port,
+                        index,
+                        worker_uid,
+                        plan.socket_mark(),
+                    )
+                    .map_err(unavailable)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let placeholder_tun = baseline
+                .links
+                .iter()
+                .map(|link| link.index)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1);
+            session_block_policy(
+                baseline_loopback(&baseline)?,
+                placeholder_tun,
+                physical_links(&baseline).into_iter().collect(),
+                exclusions.private_routes().map_err(unavailable)?,
+                exclusions.lan_exceptions().map_err(unavailable)?,
+                transports,
+                vec![],
+                &direct_egress,
+            )
+            .map_err(exclusion_refusal)?;
         }
         let block = compile_protection(&baseline, false)?;
         self.executor(owner)?
@@ -2662,6 +2779,7 @@ impl Backend {
             resolver_tls,
             bootstrap,
             tunnel_link_dns,
+            exclusions,
         };
         Ok(GuardArtifact {
             bytes,
@@ -2788,13 +2906,15 @@ impl Backend {
         output: Option<crate::output_transport::ValidatedWriters>,
         cancel: &mut Cancellation,
     ) -> Result<ProtectionState, ServiceError> {
-        let private_routes = artifact
+        let mut private_routes = artifact
             .fake_dns
             .iter()
             .flat_map(|dns| dns.protected_prefixes.keys().copied())
             .map(|prefix| PrivateRoute::new(prefix, None))
             .collect::<Result<Vec<_>, _>>()
             .map_err(unavailable)?;
+        private_routes.extend(artifact.exclusions.private_routes().map_err(unavailable)?);
+        let lan = artifact.exclusions.lan_exceptions().map_err(unavailable)?;
         self.policy(owner, compile_protection(&artifact.baseline, false)?)
             .await?;
         cancel.check().map_err(|_| ServiceError::Cancelled)?;
@@ -2816,38 +2936,16 @@ impl Backend {
             .find(|link| link.index == index)
             .ok_or(ServiceError::Unavailable)?
             .clone();
-        let loopback = artifact
-            .baseline
-            .links
-            .iter()
-            .find(|link| link.flags & IFF_LOOPBACK != 0)
-            .ok_or(ServiceError::Unavailable)?
-            .index;
-        let controls = artifact
-            .baseline
-            .links
-            .iter()
-            .filter(|link| {
-                link.flags & IFF_UP != 0
-                    && link.flags & IFF_LOOPBACK == 0
-                    && link.link_type == ARPHRD_ETHER
-                    && !matches!(link.kind.as_deref(), Some(b"tun" | b"wireguard"))
-            })
-            .map(|link| link.index)
-            .collect();
-        let mut policy = PublicBlockPolicy::new(
-            loopback,
-            Some(index),
+        let mut policy = session_block_policy(
+            baseline_loopback(&artifact.baseline)?,
+            index,
+            physical_links(&artifact.baseline).into_iter().collect(),
             private_routes,
-            vec![],
+            lan,
             transports,
             dns,
+            &artifact.direct_egress,
         )
-        .and_then(|policy| policy.with_link_control(controls))
-        .and_then(|policy| match &artifact.direct_egress {
-            DirectEgress::Bound(entries) => policy.with_bound_direct(entries.clone()),
-            DirectEgress::Public(public) => policy.with_public_direct(Some(public.clone())),
-        })
         .map_err(unavailable)?;
         let mut dhcp_interface = None;
         if let Some(fake_dns) = &artifact.fake_dns {
@@ -3458,7 +3556,14 @@ async fn cleanup_records(owner: Ownership, journal: &mut Journal) -> Result<(), 
             (16, Resource::Tun { .. })
                 | (17 | 18, Resource::Address { tun_id: 16, .. })
                 | (19 | 20, Resource::Route { .. })
-                | (21 | 22, Resource::TunRule { tun_id: 16, .. })
+                | (
+                    21 | 22,
+                    Resource::TunRule {
+                        tun_id: 16,
+                        dns: None,
+                        ..
+                    }
+                )
                 | (
                     FIRST_RESOLVER_RULE..=LAST_RESOLVER_RULE,
                     Resource::ResolverRule { tun_id: 16, .. }
@@ -3466,6 +3571,18 @@ async fn cleanup_records(owner: Ownership, journal: &mut Journal) -> Result<(), 
                 | (
                     FIRST_THROW_ROUTE..=LAST_THROW_ROUTE,
                     Resource::ThrowRoute { tun_id: 16, .. }
+                )
+                | (
+                    FIRST_LAN_DNS_ROUTE..=LAST_LAN_DNS_ROUTE,
+                    Resource::Route { .. }
+                )
+                | (
+                    FIRST_LAN_DNS_RULE..=LAST_LAN_DNS_RULE,
+                    Resource::TunRule {
+                        tun_id: 16,
+                        dns: Some(_),
+                        ..
+                    }
                 )
         )
     }) {

@@ -631,6 +631,98 @@ fn policy_profile_closed_codec() {
 }
 
 #[test]
+fn исключения_передаются_только_флагами_и_закрытой_схемой() {
+    let mut frame: serde_json::Value = serde_json::from_str(&profile_frame()).unwrap();
+    frame["mode"] = serde_json::json!("system_profile_policy");
+    frame["policy"] = serde_json::json!({"version":1,"default_action":"proxy","user_rules":[],"preset_rules":[],"lan":[],"private_networks":[],"private_domains":[]});
+    let exclusions = |frame: &serde_json::Value| match parse(&prepare_message(&frame.to_string())) {
+        Ok(Request::PrepareProfile(request)) => Ok(request.exclusions),
+        Ok(_) => panic!("Prepare политики декодируется как профиль"),
+        Err(error) => Err(error),
+    };
+    assert_eq!(exclusions(&frame), Ok(super::LocalExclusions::default()));
+    frame["exclusions"] = serde_json::json!({"lan": true, "local_vpn": true});
+    assert_eq!(
+        exclusions(&frame),
+        Ok(super::LocalExclusions {
+            lan: true,
+            local_vpn: true
+        })
+    );
+    frame["exclusions"] = serde_json::json!({"local_vpn": true});
+    assert_eq!(
+        exclusions(&frame),
+        Ok(super::LocalExclusions {
+            lan: false,
+            local_vpn: true
+        })
+    );
+    // CIDR от клиента не принимаются ни в каком виде.
+    for invalid in [
+        serde_json::json!({"lan": true, "prefixes": ["0.0.0.0/1"]}),
+        serde_json::json!({"lan": "yes"}),
+        serde_json::json!(["lan"]),
+        serde_json::json!(null),
+    ] {
+        frame["exclusions"] = invalid;
+        assert_eq!(exclusions(&frame), Err(ServiceError::InvalidRequest));
+    }
+    // Fake DNS принимает поле, чтобы host отказал причиной `policy`.
+    let mut fake = frame.clone();
+    fake["mode"] = serde_json::json!("system_profile_fake_dns");
+    fake["fake_dns_domains"] = serde_json::json!(["example.test"]);
+    fake["exclusions"] = serde_json::json!({"lan": true});
+    assert_eq!(
+        exclusions(&fake),
+        Ok(super::LocalExclusions {
+            lan: true,
+            local_vpn: false
+        })
+    );
+    // Устаревший режим без политики исключений не знает.
+    let mut legacy: serde_json::Value = serde_json::from_str(&profile_frame()).unwrap();
+    legacy["exclusions"] = serde_json::json!({"lan": true});
+    assert!(matches!(
+        parse(&prepare_message(&legacy.to_string())),
+        Err(ServiceError::InvalidRequest)
+    ));
+}
+
+#[test]
+fn клиент_отправляет_исключения_только_когда_они_включены() {
+    let frame: serde_json::Value = serde_json::from_str(&profile_frame()).unwrap();
+    let server = yonik_import::ServerIntent::parse_json(&frame["server"].to_string()).unwrap();
+    let policy = yonik_engine::policy_wire::SystemPolicy::parse(
+        r#"{"version":1,"default_action":"proxy","user_rules":[],"preset_rules":[],"lan":[],"private_networks":[],"private_domains":[]}"#,
+    )
+    .unwrap();
+    let request = |exclusions| {
+        crate::system_client::profile_policy_request(
+            &server,
+            yonik_engine::Engine::Xray,
+            true,
+            &policy,
+            exclusions,
+        )
+        .unwrap()
+    };
+    let plain = request(super::LocalExclusions::default());
+    assert!(!plain.contains("exclusions"));
+    let Ok(Request::PrepareProfile(decoded)) = parse(&prepare_message(&plain)) else {
+        panic!("Запрос клиента без исключений принимается helper");
+    };
+    assert!(decoded.exclusions.is_empty());
+    let both = super::LocalExclusions {
+        lan: true,
+        local_vpn: true,
+    };
+    let Ok(Request::PrepareProfile(decoded)) = parse(&prepare_message(&request(both))) else {
+        panic!("Запрос клиента с исключениями принимается helper");
+    };
+    assert_eq!(decoded.exclusions, both);
+}
+
+#[test]
 fn fake_dns_keeps_the_supplied_inline_policy_and_suffixes() {
     let mut frame: serde_json::Value = serde_json::from_str(&profile_frame()).unwrap();
     frame["mode"] = serde_json::json!("system_profile_fake_dns");

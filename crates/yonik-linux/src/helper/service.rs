@@ -65,10 +65,16 @@ pub enum UnsupportedReason {
     EngineConfigRejected,
     /// Не удалось опубликовать DNS туннеля при Apply.
     DnsPublication,
+    /// Подсеть другого VPN слишком широка для исключения из TUN.
+    LocalExclusionTooBroad,
+    /// Подсеть другого VPN пересекает адреса туннеля, прокси или DNS.
+    LocalExclusionOverlap,
+    /// Исключений LAN или других VPN больше, чем допускает helper.
+    LocalExclusionLimit,
 }
 
 impl UnsupportedReason {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 14] = [
         Self::Policy,
         Self::AttributionUnavailable,
         Self::ServerEndpoint,
@@ -80,6 +86,9 @@ impl UnsupportedReason {
         Self::DnsRoute,
         Self::EngineConfigRejected,
         Self::DnsPublication,
+        Self::LocalExclusionTooBroad,
+        Self::LocalExclusionOverlap,
+        Self::LocalExclusionLimit,
     ];
 
     /// Стабильный wire-идентификатор (snake_case).
@@ -96,6 +105,9 @@ impl UnsupportedReason {
             Self::DnsRoute => "dns_route",
             Self::EngineConfigRejected => "engine_config_rejected",
             Self::DnsPublication => "dns_publication",
+            Self::LocalExclusionTooBroad => "local_exclusion_too_broad",
+            Self::LocalExclusionOverlap => "local_exclusion_overlap",
+            Self::LocalExclusionLimit => "local_exclusion_limit",
         }
     }
 
@@ -223,6 +235,25 @@ fn error_body(error: ServiceError) -> String {
     .to_string()
 }
 
+/// Намерение исключить из захвата TUN локальную сеть и подсети других VPN.
+///
+/// Клиент передаёт только флаги: префиксы helper вычисляет сам из своего
+/// снимка сети, иначе непривилегированный клиент вывел бы произвольный CIDR
+/// из-под kill switch (ADR-015).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalExclusions {
+    #[serde(default)]
+    pub lan: bool,
+    #[serde(default)]
+    pub local_vpn: bool,
+}
+impl LocalExclusions {
+    pub fn is_empty(&self) -> bool {
+        !self.lan && !self.local_vpn
+    }
+}
+
 /// Проверенные transport-поля; UID приходит только из доверенного D-Bus transport.
 /// JSON разбирается закрытым bounded контрактом до создания этого значения.
 pub struct SystemProfileRequest {
@@ -230,6 +261,8 @@ pub struct SystemProfileRequest {
     pub engine: yonik_engine::Engine,
     pub kill_switch: bool,
     pub policy: Option<yonik_engine::policy_wire::SystemPolicy>,
+    /// Исключения действуют только в пути без Fake DNS и без атрибуции.
+    pub exclusions: LocalExclusions,
     pub(super) fake_dns_domains: Option<Vec<String>>,
     pub(super) fake_dns_policy_resolver: Option<SocketAddr>,
     pub(crate) peer: Option<Arc<crate::attribution::PeerProcess>>,
@@ -383,6 +416,8 @@ struct PolicyProfilePrepareRequest<'a> {
     server: &'a serde_json::value::RawValue,
     #[serde(borrow)]
     policy: &'a serde_json::value::RawValue,
+    #[serde(default)]
+    exclusions: LocalExclusions,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -398,6 +433,9 @@ struct FakeDnsProfilePrepareRequest<'a> {
     fake_dns_policy_resolver: Option<SocketAddr>,
     #[serde(default, borrow)]
     policy: Option<&'a serde_json::value::RawValue>,
+    /// Принимается, чтобы отказ был `policy`, а не `invalid_request`.
+    #[serde(default)]
+    exclusions: LocalExclusions,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -519,71 +557,73 @@ fn parse(message: &Message) -> Result<Request, ServiceError> {
                     Ok(Request::Prepare(dto.allow_lan))
                 }
                 "system_profile" | "system_profile_policy" | "system_profile_fake_dns" => {
-                    let (dto, policy, fake_dns_domains, fake_dns_policy_resolver) = if route.mode
-                        == "system_profile_policy"
-                    {
-                        if !yonik_engine::policy_wire::bounded_depth(json, 6)
-                            || !json.trim_start().starts_with('{')
-                        {
-                            return Err(ServiceError::InvalidRequest);
-                        }
-                        let dto: PolicyProfilePrepareRequest<'_> =
-                            serde_json::from_str(json).map_err(|_| ServiceError::InvalidRequest)?;
-                        let policy =
-                            yonik_engine::policy_wire::SystemPolicy::parse(dto.policy.get())
+                    let (dto, policy, fake_dns_domains, fake_dns_policy_resolver, exclusions) =
+                        if route.mode == "system_profile_policy" {
+                            if !yonik_engine::policy_wire::bounded_depth(json, 6)
+                                || !json.trim_start().starts_with('{')
+                            {
+                                return Err(ServiceError::InvalidRequest);
+                            }
+                            let dto: PolicyProfilePrepareRequest<'_> =
+                                serde_json::from_str(json)
+                                    .map_err(|_| ServiceError::InvalidRequest)?;
+                            let policy =
+                                yonik_engine::policy_wire::SystemPolicy::parse(dto.policy.get())
+                                    .map_err(|_| ServiceError::InvalidRequest)?;
+                            (
+                                ProfilePrepareRequest {
+                                    version: dto.version,
+                                    mode: dto.mode,
+                                    engine: dto.engine,
+                                    kill_switch: dto.kill_switch,
+                                    server: dto.server,
+                                },
+                                Some(policy),
+                                None,
+                                None,
+                                dto.exclusions,
+                            )
+                        } else if route.mode == "system_profile_fake_dns" {
+                            let dto: FakeDnsProfilePrepareRequest<'_> = serde_json::from_str(json)
                                 .map_err(|_| ServiceError::InvalidRequest)?;
-                        (
-                            ProfilePrepareRequest {
-                                version: dto.version,
-                                mode: dto.mode,
-                                engine: dto.engine,
-                                kill_switch: dto.kill_switch,
-                                server: dto.server,
-                            },
-                            Some(policy),
-                            None,
-                            None,
-                        )
-                    } else if route.mode == "system_profile_fake_dns" {
-                        let dto: FakeDnsProfilePrepareRequest<'_> =
-                            serde_json::from_str(json).map_err(|_| ServiceError::InvalidRequest)?;
-                        if dto.policy.is_none() && !cfg!(feature = "test-support") {
-                            return Err(ServiceError::Unsupported);
-                        }
-                        if dto.policy.is_none() && dto.fake_dns_policy_resolver.is_some() {
-                            return Err(ServiceError::InvalidRequest);
-                        }
-                        let policy_resolver = dto
-                            .fake_dns_policy_resolver
-                            .map(crate::forward::PolicyProxyResolver::validate_upstream)
-                            .transpose()
-                            .map_err(|_| ServiceError::InvalidRequest)?;
-                        let domains =
-                            super::session_fake_dns::canonical_suffixes(&dto.fake_dns_domains)?;
-                        let policy = dto
-                            .policy
-                            .map(|policy| {
-                                yonik_engine::policy_wire::SystemPolicy::parse(policy.get())
-                            })
-                            .transpose()
-                            .map_err(|_| ServiceError::InvalidRequest)?;
-                        (
-                            ProfilePrepareRequest {
-                                version: dto.version,
-                                mode: dto.mode,
-                                engine: dto.engine,
-                                kill_switch: dto.kill_switch,
-                                server: dto.server,
-                            },
-                            policy,
-                            Some(domains),
-                            policy_resolver,
-                        )
-                    } else {
-                        let dto: ProfilePrepareRequest<'_> =
-                            serde_json::from_str(json).map_err(|_| ServiceError::InvalidRequest)?;
-                        (dto, None, None, None)
-                    };
+                            if dto.policy.is_none() && !cfg!(feature = "test-support") {
+                                return Err(ServiceError::Unsupported);
+                            }
+                            if dto.policy.is_none() && dto.fake_dns_policy_resolver.is_some() {
+                                return Err(ServiceError::InvalidRequest);
+                            }
+                            let policy_resolver = dto
+                                .fake_dns_policy_resolver
+                                .map(crate::forward::PolicyProxyResolver::validate_upstream)
+                                .transpose()
+                                .map_err(|_| ServiceError::InvalidRequest)?;
+                            let domains =
+                                super::session_fake_dns::canonical_suffixes(&dto.fake_dns_domains)?;
+                            let policy = dto
+                                .policy
+                                .map(|policy| {
+                                    yonik_engine::policy_wire::SystemPolicy::parse(policy.get())
+                                })
+                                .transpose()
+                                .map_err(|_| ServiceError::InvalidRequest)?;
+                            (
+                                ProfilePrepareRequest {
+                                    version: dto.version,
+                                    mode: dto.mode,
+                                    engine: dto.engine,
+                                    kill_switch: dto.kill_switch,
+                                    server: dto.server,
+                                },
+                                policy,
+                                Some(domains),
+                                policy_resolver,
+                                dto.exclusions,
+                            )
+                        } else {
+                            let dto: ProfilePrepareRequest<'_> = serde_json::from_str(json)
+                                .map_err(|_| ServiceError::InvalidRequest)?;
+                            (dto, None, None, None, LocalExclusions::default())
+                        };
                     let dto: ProfilePrepareRequest<'_> = dto;
                     if dto.version != 1 || dto.mode != route.mode {
                         return Err(ServiceError::InvalidRequest);
@@ -603,6 +643,7 @@ fn parse(message: &Message) -> Result<Request, ServiceError> {
                         engine,
                         kill_switch: dto.kill_switch,
                         policy,
+                        exclusions,
                         fake_dns_domains,
                         fake_dns_policy_resolver,
                         peer: None,

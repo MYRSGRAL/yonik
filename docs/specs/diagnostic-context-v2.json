@@ -249,6 +249,36 @@
     ],
     "generation_required": true
   },
+  "helper_local_exclusion_too_broad": {
+    "code": "SYSTEM_LOCAL_EXCLUSION_TOO_BROAD",
+    "message_key": "system_local_exclusion_too_broad",
+    "stage": "helper_prepare",
+    "slots": [
+      "error",
+      "connection"
+    ],
+    "generation_required": true
+  },
+  "helper_local_exclusion_overlap": {
+    "code": "SYSTEM_LOCAL_EXCLUSION_OVERLAP",
+    "message_key": "system_local_exclusion_overlap",
+    "stage": "helper_prepare",
+    "slots": [
+      "error",
+      "connection"
+    ],
+    "generation_required": true
+  },
+  "helper_local_exclusion_limit": {
+    "code": "SYSTEM_LOCAL_EXCLUSION_LIMIT",
+    "message_key": "system_local_exclusion_limit",
+    "stage": "helper_prepare",
+    "slots": [
+      "error",
+      "connection"
+    ],
+    "generation_required": true
+  },
   "helper_denied": {
     "code": "SYSTEM_DENIED",
     "message_key": "system_denied",

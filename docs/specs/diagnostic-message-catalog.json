@@ -243,6 +243,30 @@
       "retryable": false
     },
     {
+      "code": "SYSTEM_LOCAL_EXCLUSION_TOO_BROAD",
+      "message_key": "system_local_exclusion_too_broad",
+      "ru": "Подсеть другого VPN слишком широкая, чтобы пустить её мимо туннеля. Выключите «Сети других VPN напрямую» или сузьте маршруты этого VPN.",
+      "en": "Another VPN's subnet is too broad to bypass the tunnel. Turn off “Other VPN networks direct” or narrow that VPN's routes.",
+      "stage": "operation",
+      "retryable": false
+    },
+    {
+      "code": "SYSTEM_LOCAL_EXCLUSION_OVERLAP",
+      "message_key": "system_local_exclusion_overlap",
+      "ru": "Подсеть другого VPN пересекает адрес прокси, его DNS или туннеля. Выключите «Сети других VPN напрямую» или отключите этот VPN.",
+      "en": "Another VPN's subnet overlaps the proxy, its DNS or the tunnel address. Turn off “Other VPN networks direct” or disconnect that VPN.",
+      "stage": "operation",
+      "retryable": false
+    },
+    {
+      "code": "SYSTEM_LOCAL_EXCLUSION_LIMIT",
+      "message_key": "system_local_exclusion_limit",
+      "ru": "Слишком много локальных сетей или сетей других VPN, чтобы пустить их мимо туннеля. Выключите «Локальная сеть напрямую» или «Сети других VPN напрямую».",
+      "en": "Too many local or other VPN networks to bypass the tunnel. Turn off “Local network direct” or “Other VPN networks direct”.",
+      "stage": "operation",
+      "retryable": false
+    },
+    {
       "code": "ROUTING_LOCAL_VPN_SYSTEM",
       "message_key": "routing_local_vpn_system",
       "ru": "«IP-подсети локальных VPN напрямую» пока не работает с системным подключением. Выключите пункт в «Маршрутизация → Пресеты».",

@@ -128,7 +128,9 @@ pub enum Resource {
         prefix_len: u8,
         priority: u32,
     },
-    /// Фиксированное RPDB-правило собственного TUN: invert, полная маска, protocol 253.
+    /// Фиксированное RPDB-правило собственного TUN, protocol 253. Без `dns` —
+    /// захват (invert, полная маска); с `dns` — DNS к префиксу LAN в таблицу
+    /// TUN без исключений (без invert, маска метки worker, порт 53).
     TunRule {
         tun_id: u64,
         ifindex: u32,
@@ -136,6 +138,8 @@ pub enum Resource {
         table: u32,
         mark: u32,
         ipv6: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dns: Option<tun::LanDnsSelector>,
     },
     /// Физический маршрут исходного резолвера. В журнале хранится отпечаток селекторов.
     ResolverRule {
@@ -251,14 +255,13 @@ impl Resource {
                 priority,
                 table,
                 mark,
-                ..
+                ipv6,
+                dns,
             } => {
                 *tun_id != 0
                     && *ifindex != 0
                     && *ifindex <= i32::MAX as u32
-                    && (1..32766).contains(priority)
-                    && (256..u32::MAX).contains(table)
-                    && (1..=i32::MAX as u32).contains(mark)
+                    && tun::TunRule::recorded(*priority, *table, *mark, *ipv6, *dns).is_ok()
             }
             Self::ResolverRule {
                 tun_id,

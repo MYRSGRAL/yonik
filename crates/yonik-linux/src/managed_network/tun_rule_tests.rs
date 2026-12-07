@@ -89,6 +89,122 @@ fn matcher_rejects_every_additional_selector_and_metadata() {
     }
 }
 
+fn lan_dns_fixture(ipv6: bool) -> (LinuxRule, TunRule) {
+    let (destination, length) = if ipv6 {
+        ("2001:db8:1::".parse().unwrap(), 64)
+    } else {
+        ("192.168.1.0".parse().unwrap(), 24)
+    };
+    let mut kernel = fixture(ipv6);
+    kernel.destination = IpPrefix {
+        address: destination,
+        length,
+    };
+    kernel.flags = 0;
+    // Нулевую метку ядро не выводит в дампе: остаётся только маска.
+    kernel.fwmark = None;
+    kernel.fwmask = Some(47);
+    kernel.ip_protocol = Some(17);
+    kernel.destination_ports = Some((53, 53));
+    let rule = TunRule::lan_dns(
+        100,
+        1001,
+        47,
+        destination,
+        length,
+        crate::TransportProtocol::Udp,
+    )
+    .unwrap();
+    (kernel, rule)
+}
+
+#[test]
+fn lan_dns_matcher_accepts_only_exact_kernel_shape() {
+    for ipv6 in [false, true] {
+        let (original, expected) = lan_dns_fixture(ipv6);
+        assert!(rule_matches(&original, expected));
+        let mut zero_mark = original.clone();
+        zero_mark.fwmark = Some(0);
+        assert!(rule_matches(&zero_mark, expected));
+        let mut port_mask = original.clone();
+        port_mask.unknown.push(NetworkAttribute {
+            kind: 29,
+            value: u16::MAX.to_ne_bytes().to_vec(),
+        });
+        assert!(rule_matches(&port_mask, expected));
+        // Правило захвата и правило DNS не подменяют друг друга.
+        assert!(!rule_matches(&fixture(ipv6), expected));
+        assert!(!rule_matches(
+            &original,
+            TunRule::new(100, 1001, 47, ipv6).unwrap()
+        ));
+        let changes: [fn(&mut LinuxRule); 16] = [
+            |r| r.flags = 2,
+            |r| r.destination.length -= 1,
+            |r| r.fwmark = Some(47),
+            |r| r.fwmask = Some(u32::MAX),
+            |r| r.fwmask = None,
+            |r| r.ip_protocol = Some(6),
+            |r| r.ip_protocol = None,
+            |r| r.destination_ports = Some((53, 54)),
+            |r| r.destination_ports = Some((853, 853)),
+            |r| r.destination_ports = None,
+            |r| r.source_ports = Some((53, 53)),
+            |r| r.uid_range = Some((0, 0)),
+            |r| r.table = 1002,
+            |r| r.priority = Some(101),
+            |r| r.protocol = None,
+            |r| {
+                r.unknown.push(NetworkAttribute {
+                    kind: 29,
+                    value: 0_u16.to_ne_bytes().to_vec(),
+                })
+            },
+        ];
+        for (index, change) in changes.iter().enumerate() {
+            let mut changed = original.clone();
+            change(&mut changed);
+            assert!(!rule_matches(&changed, expected), "поле {index}");
+        }
+    }
+}
+
+#[test]
+fn lan_dns_rule_record_is_validated_like_a_new_rule() {
+    let (_, rule) = lan_dns_fixture(false);
+    let resource = rule.resource(1, 7);
+    let json = serde_json::to_value(&resource).unwrap();
+    assert_eq!(
+        json["dns"],
+        serde_json::json!({"destination":"192.168.1.0","prefix_len":24,"protocol":17})
+    );
+    let decoded: Resource = serde_json::from_value(json.clone()).unwrap();
+    assert!(decoded == resource);
+    // Журнал прежнего формата (без `dns`) остаётся правилом захвата.
+    let capture = TunRule::new(100, 1001, 47, false).unwrap().resource(1, 7);
+    let json = serde_json::to_value(&capture).unwrap();
+    assert!(json.get("dns").is_none());
+    let mut legacy = json.clone();
+    legacy.as_object_mut().unwrap().remove("dns");
+    assert!(serde_json::from_value::<Resource>(legacy).unwrap() == capture);
+    let selector = |destination: &str, length: u8, protocol: u8| {
+        serde_json::from_value::<LanDnsSelector>(serde_json::json!({
+            "destination": destination, "prefix_len": length, "protocol": protocol
+        }))
+        .unwrap()
+    };
+    for (selector, ipv6) in [
+        (selector("192.168.1.1", 24, 17), false),
+        (selector("192.168.1.0", 0, 17), false),
+        (selector("192.168.1.0", 24, 1), false),
+        (selector("192.168.1.0", 24, 17), true),
+        (selector("2001:db8::", 129, 6), true),
+    ] {
+        assert!(TunRule::recorded(100, 1001, 47, ipv6, Some(selector)).is_err());
+    }
+    assert!(TunRule::recorded(100, 1001, 47, false, Some(selector("192.168.1.0", 24, 6))).is_ok());
+}
+
 struct Area(std::path::PathBuf);
 impl Area {
     fn new() -> Self {
@@ -174,6 +290,7 @@ fn references_require_confirmed_rule_and_complete_parent_anchor() {
         table: 1001,
         mark: 47,
         ipv6: false,
+        dns: None,
     };
     journal.intent(owner, Scope::Session, 2, resource).unwrap();
     assert_eq!(
@@ -452,6 +569,7 @@ async fn real_namespace_owned_rpdb_and_cleanup() {
                 table: 1001,
                 mark: 47,
                 ipv6: false,
+                dns: None,
             },
         )
         .unwrap();

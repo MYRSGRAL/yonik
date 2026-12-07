@@ -13,6 +13,7 @@ mod lookup;
 mod nft_cgroup;
 pub(crate) use equivalence::RouteCapture;
 pub use local_vpn::local_vpn_split_cidrs;
+pub(crate) use local_vpn::split_routes as local_vpn_split_routes;
 pub(crate) use lookup::{lookup_route_captured, reread_changed_route};
 mod read;
 mod route;

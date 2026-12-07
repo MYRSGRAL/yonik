@@ -40,7 +40,7 @@ mod tests;
 mod write;
 pub use config::{TunAddress, TunRoute};
 pub use resolver_rule::ResolverRouteRule;
-pub use rule::TunRule;
+pub use rule::{LanDnsSelector, TunRule};
 
 const DEADLINE: Duration = Duration::from_secs(5);
 const MAX_OUTPUT: usize = 256 * 1024;
