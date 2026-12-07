@@ -7776,7 +7776,8 @@ fn helper_cause(error: ClientError) -> Cause {
         ClientError::InvalidRequest => Cause::HelperInvalidRequest,
         ClientError::InvalidHandle => Cause::HelperInvalidHandle,
         ClientError::Stale => Cause::HelperStale,
-        ClientError::Protocol => Cause::HelperProtocol,
+        // Старый helper отверг поле нового клиента — тот же рассинхрон версий.
+        ClientError::Protocol | ClientError::Outdated => Cause::HelperProtocol,
         ClientError::Unavailable => Cause::HelperUnavailable,
     }
 }
@@ -7808,7 +7809,7 @@ fn system_error(error: ClientError) -> &'static str {
         ClientError::Busy => "busy",
         ClientError::OwnerLost => "system_owner_lost",
         ClientError::Deadline | ClientError::Timeout => "system_timeout",
-        ClientError::Protocol => "system_version_mismatch",
+        ClientError::Protocol | ClientError::Outdated => "system_version_mismatch",
         _ => "system_unavailable",
     }
 }
@@ -7866,6 +7867,35 @@ mod helper_refusal_tests {
         assert_eq!(context.code, "SYSTEM_VERSION_MISMATCH");
         assert_eq!(system_error(ClientError::Unavailable), "system_unavailable");
     }
+
+    /// Helper до исключений отвергает `exclusions` кодом `invalid_request`:
+    /// пользователь получает совет перезапустить помощник, а не проверку
+    /// службы, которая работает (ADR-017, O-16).
+    #[test]
+    fn старый_helper_отвергший_исключения_даёт_рассинхрон_версий() {
+        let context = crate::diagnostics::context::ErrorContext::new(
+            Slot::Error,
+            helper_cause(ClientError::Outdated),
+            None,
+        );
+        assert_eq!(
+            system_error(ClientError::Outdated),
+            "system_version_mismatch"
+        );
+        assert_eq!(context.message_key, system_error(ClientError::Outdated));
+        assert_eq!(context.code, "SYSTEM_VERSION_MISMATCH");
+        // Отказ Prepare ничего не установил: сессия не остаётся.
+        assert!(!flight_may_be_active(
+            true,
+            true,
+            &Err(ClientError::Outdated)
+        ));
+        // Прочие отказы запроса остаются прежними.
+        assert_eq!(
+            system_error(ClientError::InvalidRequest),
+            "system_unavailable"
+        );
+    }
 }
 
 /// Может ли после ошибки мутирующей операции остаться сессия helper. Отказы
@@ -7884,6 +7914,7 @@ fn flight_may_be_active(
         Err(ClientError::Unsupported(_)
             | ClientError::Denied
             | ClientError::InvalidRequest
+            | ClientError::Outdated
             | ClientError::Busy)
     )
 }
@@ -8036,6 +8067,7 @@ mod system_recovery_tests {
             ClientError::Unsupported(None),
             ClientError::Denied,
             ClientError::InvalidRequest,
+            ClientError::Outdated,
             ClientError::Busy,
         ] {
             assert!(!flight_may_be_active(true, true, &Err(refusal)));

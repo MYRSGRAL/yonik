@@ -46,6 +46,11 @@ pub enum ClientError {
     Deadline,
     OwnerLost,
     Protocol,
+    /// Helper отверг необязательное поле, которое этот клиент отправляет:
+    /// работает helper старше клиента, обычно не перезапущенный после
+    /// обновления пакета (ADR-017, O-16). Как и `InvalidRequest`, ничего не
+    /// меняет на хосте.
+    Outdated,
 }
 impl fmt::Display for ClientError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -759,7 +764,16 @@ impl SystemClient {
         cancel: Cancellation,
     ) -> Result<Prepared, ClientError> {
         let request = profile_policy_request(server, engine, kill_switch, policy, exclusions)?;
-        let reply: PreparedReply = decode(&self.call("Prepare", request, deadline, cancel).await?)?;
+        // Лимит проверяется до RPC: после него `invalid_request` приходит
+        // только от helper.
+        if request.len() > MAX_JSON {
+            return Err(ClientError::InvalidRequest);
+        }
+        let reply = self
+            .call("Prepare", request, deadline, cancel)
+            .await
+            .map_err(|error| outdated_helper(error, exclusions))?;
+        let reply: PreparedReply = decode(&reply)?;
         version(reply.version)?;
         Ok(Prepared {
             handle: reply.handle,
@@ -897,6 +911,16 @@ impl SystemClient {
 pub mod output;
 
 pub use output::PreparedOutput;
+
+/// Корректный запрос этого клиента helper того же пакета не отвергает, а
+/// helper до исключений (`deny_unknown_fields`) отвечает на поле
+/// `exclusions` кодом `invalid_request`: это рассинхрон версий.
+fn outdated_helper(error: ClientError, exclusions: LocalExclusions) -> ClientError {
+    match error {
+        ClientError::InvalidRequest if !exclusions.is_empty() => ClientError::Outdated,
+        error => error,
+    }
+}
 
 pub(crate) fn profile_policy_request(
     server: &yonik_import::ServerIntent,
